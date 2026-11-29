@@ -43,20 +43,34 @@
 // to T inside L. If C lies inside O, the line meets O from the front: blocked
 // going that way. The other way needs a face with T in front and S, W behind.
 // C inside O is decided without polygon booleans: O's outline is the edges of
-// its faces that no other face of O shares (collinear edges going opposite ways
-// cancel where they overlap). If no outline edge comes within EPS_COVER of C and
-// one point of C lies in a face of O, all of C is inside O (C is connected and
-// crosses no outline). Outline edges that lie on a bounding plane of L, with O
-// on L's side, are not counted when C was clipped to L: C cannot cross them
-// without leaving L (this is what lets a detail wall built flush against the
-// hall's structural walls block). A face whose vertices are not all within
-// EPS_FLAT of its plane is tested over the slab its vertices span instead
-// (C is then the projection of conv n slab), with no leaf clip.
+// its faces that no other face of O shares exactly (same two vertex positions,
+// opposite directions). If no outline edge comes within EPS_COVER of C and one
+// point of C lies in a face of O, all of C is inside O (C is connected and
+// crosses no outline). Outline edges that lie on a bounding line of the leaf
+// region C was clipped to, or outside it (no tolerance), with O on its side,
+// are not counted: C cannot cross them without leaving it (this is what lets
+// a detail wall built flush against the hall's structural walls block).
+//
+// Faces are not exactly flat: their vertices are float32, so they sit up to
+// about 1e-3 off their plane. So "the plane" above is the slab |dist| <= delta
+// that the component's vertices span (delta 0 when they all lie on it): S and
+// W must clear the slab in front, T behind; C is the projection of the
+// segments' part inside the slab (CrossSection over the slab), and the leaf
+// region is the projection of the leaf's slab part (each bounding line moved
+// out by delta times how far the leaf plane tilts toward P). The faces of a
+// component lie in the slab and meet along exactly shared edges, so over the
+// inside of its outline they form one continuous surface that separates the
+// slab's front from its back; a line that passes through the slab with its
+// whole passage over that inside meets the surface, from its front. Two
+// conditions keep that true and are checked per face when the faces are read:
+// the face lies within EPS_SLAB_MAX of its plane (rounding, not a bent face),
+// and every triangle of its fan faces the plane's way (no fold).
 //
 // Displacements (heightfields). A displacement whose vertices move only along
 // its base face's normal ("up") is a surface over its base quad; a group of
-// coplanar displacements sewn edge to edge (equal heights along the shared
-// edge) is one continuous surface over the union of their quads, drawn on its
+// coplanar displacements sewn edge to edge (the shared edge's vertices at
+// exactly the same positions) is one continuous surface over the union of
+// their quads, drawn on its
 // upper side. If the projection of conv(S u T) onto the base plane lies inside
 // that union, S and T lie strictly above the surface, and a plane Q containing
 // "up" and separating S from T meets conv(S u T) only strictly under the
@@ -87,6 +101,7 @@
 #include "tier1/utlbuffer.h"
 #include "tier1/strtools.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -109,13 +124,19 @@ namespace {
 
 const double EPS_SIDE = 0.05;  // a window must clear an occluder plane by this
 const double EPS_COVER = 0.1;  // an outline edge must stay this far from C
-const double EPS_FLAT = 1e-4;  // vertices this close to the plane: planar face
-const double EPS_WALL = 2e-3;  // an outline edge this close to a leaf plane lies on it
-const double EPS_LINE = 1e-3;  // collinear edges this close share a line (vbsp
-                               // welds vertices closer than 0.1)
+// A face counts only when its vertices lie within this of its plane. The
+// tools' coordinates stay within +-16384, where float32 spacing is at most
+// 2^-9 (0.00195), so a vertex rounded to float32 is at most about 0.001 per
+// axis, 0.0017 in all, off the true plane; twice that leaves room for the
+// rounding of the plane itself. A face farther off is not a flat face with
+// rounded vertices, and the slab test (see the header) is not used on it.
+const double EPS_SLAB_MAX = 0.004;
+const double EPS_BOUNDS = 2e-3; // slack of the bounds pre-check only (a reject
+                               // test: slack there never decides a block)
 const double EPS_H = 0.1;      // displacement height margin
-const double EPS_SEW = 0.05;   // heights along a shared displacement edge match
 const double EPS_LATERAL = 0.01; // largest sideways move of a displacement vertex
+// (no sewing tolerance: two displacements count as one surface only where the
+// vertices of their shared edge are at exactly the same positions)
 
 // ---------------------------------------------------------------------------
 // geometry
@@ -296,6 +317,7 @@ struct MatFacts {
   bool translucent = false, alphatest = false, additive = false;
   bool alphaBelowOne = false, vertexAlpha = false, distanceAlpha = false;
   bool decal = false, nocull = false, alphaProxy = false;
+  bool depthBlend = false, softEdges = false;
   bool toolNodraw = false, toolWater = false, toolSky = false;
   bool toolTrigger = false, toolClip = false, toolHintSkip = false;
   bool toolInvisible = false, toolOther = false;
@@ -364,6 +386,12 @@ const MatRule s_MatRules[] = {
     {"$vertexalpha", [](const MatInput &i) { return i.m->vertexAlpha; }, OCC_NONE},
     {"$distancealpha", [](const MatInput &i) { return i.m->distanceAlpha; }, OCC_NONE},
     {"$decal", [](const MatInput &i) { return i.m->decal; }, OCC_NONE},
+    // $depthblend fades alpha near the geometry behind (SpriteCard; listed so
+    // no shader that honours it can pass); $softedges blends the edge of a
+    // distance-field alpha cutout (with $distancealpha, listed in case a
+    // shader applies it without)
+    {"$depthblend", [](const MatInput &i) { return i.m->depthBlend; }, OCC_NONE},
+    {"$softedges", [](const MatInput &i) { return i.m->softEdges; }, OCC_NONE},
     {"a proxy that drives alpha", [](const MatInput &i) { return i.m->alphaProxy; }, OCC_NONE},
     {"shader not known to be opaque", [](const MatInput &i) { return !ShaderIsOpaque(i.m->shader); }, OCC_NONE},
     {"$nocull: opaque, drawn from both sides", [](const MatInput &i) { return i.m->nocull; }, OCC_TWO_SIDED},
@@ -406,7 +434,11 @@ bool ReadVmtFile(const char *pszPath, CUtlBuffer &buf) {
   return true;
 }
 
-bool KeyOn(KeyValues *k) { return k->GetFloat(NULL, 0.0f) != 0.0f; }
+// A key's own value. The (const char *) cast matters: a bare NULL is the
+// integer 0 and picks the GetFloat(int keySymbol, ...) overload, which looks
+// up symbol 0 and returns the default, so every flag read as off (the first
+// build did that; vvis_occluder_check.py's own material table caught it).
+bool KeyOn(KeyValues *k) { return k->GetFloat((const char *)NULL, 0.0f) != 0.0f; }
 
 // OR-s the flags of every key under kv (all depths) into f.
 void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
@@ -419,7 +451,7 @@ void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
     if (inProxies) {
       // a proxy that writes $alpha or $translucent (AlphaFade, a fade with
       // resultvar $alpha, ...) can make the surface see-through at run time
-      const char *val = k->GetString(NULL, "");
+      const char *val = k->GetString((const char *)NULL, "");
       if (Q_stristr(name, "alpha") || Q_stristr(val, "alpha") ||
           Q_stristr(val, "$translucent"))
         f.alphaProxy = true;
@@ -432,13 +464,17 @@ void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
     else if (!Q_stricmp(name, "$additive"))
       f.additive |= KeyOn(k);
     else if (!Q_stricmp(name, "$alpha"))
-      f.alphaBelowOne |= k->GetFloat(NULL, 1.0f) < 1.0f;
+      f.alphaBelowOne |= k->GetFloat((const char *)NULL, 1.0f) < 1.0f;
     else if (!Q_stricmp(name, "$vertexalpha"))
       f.vertexAlpha |= KeyOn(k);
     else if (!Q_stricmp(name, "$distancealpha"))
       f.distanceAlpha |= KeyOn(k);
     else if (!Q_stricmp(name, "$decal"))
       f.decal |= KeyOn(k);
+    else if (!Q_stricmp(name, "$depthblend"))
+      f.depthBlend |= KeyOn(k);
+    else if (!Q_stricmp(name, "$softedges"))
+      f.softEdges |= KeyOn(k);
     else if (!Q_stricmp(name, "$nocull"))
       f.nocull |= KeyOn(k);
     else if (!Q_stricmp(name, "%compilenodraw") || !Q_stricmp(name, "$no_draw"))
@@ -525,6 +561,11 @@ struct Comp {
   std::vector<V2> poly;
 };
 
+// The half-thickness of the slab a component is tested over: the largest
+// distance of one of its vertices from its plane, padded; 0 when every vertex
+// lies exactly on it.
+double SlabDelta(const Comp &c) { return c.delta > 0 ? c.delta + 1e-6 : 0.0; }
+
 // A component as one cluster sees it: the cluster's leaf clipped to the
 // component's plane (empty when the cluster is not one leaf, or the component
 // is not flat), and the outline edges that lie on that leaf's walls.
@@ -542,6 +583,7 @@ struct DispMember {
   int n;                 // vertices per side
   V3 corner[4];          // base quad, in grid order (corner 0 = start)
   std::vector<double> h; // heights above the base plane, [i * n + j]
+  std::vector<V3> pos;   // the vertices, [i * n + j]
   std::vector<V2> flat;  // grid points on the base plane in the group's 2D
   V2 quad[4];            // the base quad in 2D, counter-clockwise
   double hmin, hmax;
@@ -604,12 +646,6 @@ V3 FaceVertex(const dface_t &f, int k) {
   return ToV3(dvertexes[v].point);
 }
 
-struct Edge2 {
-  int inst;
-  V2 a, b;
-  double ang, off, t0, t1; // canonical direction angle, offset, extent
-  int sgn;                 // +1 along the canonical direction
-};
 
 int FindRoot(std::vector<int> &p, int i) {
   while (p[i] != i) {
@@ -619,7 +655,12 @@ int FindRoot(std::vector<int> &p, int i) {
   return i;
 }
 
-// Builds the components of one oriented plane's face instances.
+// Builds the components of one oriented plane's face instances. Two faces
+// join only along an edge they share exactly: the same two vertex positions,
+// in opposite directions. Then the drawn triangles meet along that edge with
+// no crack, and the union of the faces is one continuous surface. An edge
+// that is not shared exactly (a partial overlap, a T-junction, a near miss)
+// stays on the outline: a line may pass through the slit there.
 void BuildPlaneComponents(const std::vector<FaceInst> &all,
                           const std::vector<int> &ids,
                           std::vector<std::vector<int>> &instComps) {
@@ -632,69 +673,44 @@ void BuildPlaneComponents(const std::vector<FaceInst> &all,
 
   int ni = (int)ids.size();
   std::vector<std::vector<V2>> polys(ni);
-  std::vector<Edge2> edges;
+  std::vector<std::vector<V3>> pts3(ni);
+  // directed edges by their exact endpoints
+  typedef std::array<double, 6> EdgeKey;
+  std::map<EdgeKey, std::vector<std::pair<int, int>>> directed; // -> (inst, edge)
+  auto key = [](const V3 &a, const V3 &b) {
+    return EdgeKey{{a.x, a.y, a.z, b.x, b.y, b.z}};
+  };
   for (int k = 0; k < ni; k++) {
     const FaceInst &fi = all[ids[k]];
+    pts3[k] = fi.pts;
     for (const V3 &p : fi.pts)
       polys[k].push_back(fr.To2(p));
-    if (SignedArea2(polys[k]) < 0)
+    if (SignedArea2(polys[k]) < 0) {
       std::reverse(polys[k].begin(), polys[k].end());
-    const std::vector<V2> &pl = polys[k];
-    for (size_t e = 0; e < pl.size(); e++) {
-      V2 a = pl[e], b = pl[(e + 1) % pl.size()];
-      V2 dd = b - a;
-      double len = std::sqrt(dd.x * dd.x + dd.y * dd.y);
-      if (len < 1e-6)
-        continue;
-      V2 c = {dd.x / len, dd.y / len};
-      int sgn = 1;
-      if (c.x < 0 || (c.x == 0 && c.y < 0)) {
-        c = {-c.x, -c.y};
-        sgn = -1;
-      }
-      Edge2 ed;
-      ed.inst = k;
-      ed.a = a;
-      ed.b = b;
-      ed.sgn = sgn;
-      ed.ang = std::atan2(c.y, c.x);
-      ed.off = c.x * a.y - c.y * a.x;
-      double ta = c.x * a.x + c.y * a.y, tb = c.x * b.x + c.y * b.y;
-      ed.t0 = std::min(ta, tb);
-      ed.t1 = std::max(ta, tb);
-      edges.push_back(ed);
+      std::reverse(pts3[k].begin(), pts3[k].end());
     }
+    size_t n = pts3[k].size();
+    for (size_t e = 0; e < n; e++)
+      directed[key(pts3[k][e], pts3[k][(e + 1) % n])].push_back({k, (int)e});
   }
 
-  // bucket edges by line; a pair that falls into neighbouring buckets is
-  // simply not cancelled (conservative)
-  std::map<std::pair<long long, long long>, std::vector<int>> buckets;
-  for (int i = 0; i < (int)edges.size(); i++) {
-    long long ka = (long long)std::floor(edges[i].ang / 1e-4);
-    long long ko = (long long)std::floor(edges[i].off / 0.05);
-    buckets[{ka, ko}].push_back(i);
-  }
-
-  // components: instances joined by overlapping opposite edges on one line
+  // an edge is interior when it occurs exactly once each way
   std::vector<int> parent(ni);
   for (int k = 0; k < ni; k++)
     parent[k] = k;
-  auto sameLine = [&](const Edge2 &x, const Edge2 &y) {
-    double c1x = std::cos(x.ang), c1y = std::sin(x.ang);
-    double c2x = std::cos(y.ang), c2y = std::sin(y.ang);
-    return std::fabs(c1x * c2y - c1y * c2x) < 1e-6 &&
-           std::fabs(x.off - y.off) < EPS_LINE;
-  };
-  for (auto &kv : buckets) {
-    std::vector<int> &b = kv.second;
-    for (size_t i = 0; i < b.size(); i++)
-      for (size_t j = i + 1; j < b.size(); j++) {
-        const Edge2 &x = edges[b[i]], &y = edges[b[j]];
-        if (x.sgn == y.sgn || x.inst == y.inst || !sameLine(x, y))
-          continue;
-        if (std::min(x.t1, y.t1) - std::max(x.t0, y.t0) > 1e-6)
-          parent[FindRoot(parent, x.inst)] = FindRoot(parent, y.inst);
-      }
+  std::vector<std::vector<char>> interior(ni);
+  for (int k = 0; k < ni; k++)
+    interior[k].assign(pts3[k].size(), 0);
+  for (auto &kv : directed) {
+    const EdgeKey &f = kv.first;
+    auto it = directed.find(EdgeKey{{f[3], f[4], f[5], f[0], f[1], f[2]}});
+    if (it == directed.end() || kv.second.size() != 1 || it->second.size() != 1)
+      continue;
+    int a = kv.second[0].first, b = it->second[0].first;
+    if (a == b)
+      continue;
+    interior[a][kv.second[0].second] = 1;
+    parent[FindRoot(parent, a)] = FindRoot(parent, b);
   }
 
   std::map<int, int> rootToComp;
@@ -717,71 +733,19 @@ void BuildPlaneComponents(const std::vector<FaceInst> &all,
     c.polyStart.push_back((int)c.poly.size());
     for (const V2 &p : polys[k])
       c.poly.push_back(p);
-    for (const V3 &p : all[ids[k]].pts) {
+    size_t n = pts3[k].size();
+    for (size_t e = 0; e < n; e++) {
+      // outline: counter-clockwise edges, the component on their left
+      if (!interior[k][e]) {
+        c.seg.push_back(polys[k][e]);
+        c.seg.push_back(polys[k][(e + 1) % n]);
+      }
+      const V3 &p = pts3[k][e];
       c.delta = std::max(c.delta, std::fabs(fr.Dist(p)));
       double q[3] = {p.x, p.y, p.z};
       for (int a = 0; a < 3; a++) {
         c.bb3[a] = std::min(c.bb3[a], q[a]);
         c.bb3[a + 3] = std::max(c.bb3[a + 3], q[a]);
-      }
-    }
-  }
-
-  // outlines: per bucket and component, the pieces of the line covered on
-  // exactly one side
-  for (auto &kv : buckets) {
-    std::map<int, std::vector<int>> byComp;
-    for (int ei : kv.second)
-      byComp[rootToComp[FindRoot(parent, edges[ei].inst)]].push_back(ei);
-    for (auto &bc : byComp) {
-      Comp &c = s_Comps[bc.first];
-      std::vector<int> &le = bc.second;
-      bool consistent = true;
-      for (size_t i = 1; i < le.size(); i++)
-        consistent = consistent && sameLine(edges[le[0]], edges[le[i]]);
-      if (le.size() == 1 || !consistent) {
-        for (int ei : le) {
-          c.seg.push_back(edges[ei].a);
-          c.seg.push_back(edges[ei].b);
-        }
-        continue;
-      }
-      const Edge2 &e0 = edges[le[0]];
-      double cx = std::cos(e0.ang), cy = std::sin(e0.ang);
-      // keep the canonical direction exact where the first edge gives it
-      V2 dd = e0.b - e0.a;
-      double len = std::sqrt(dd.x * dd.x + dd.y * dd.y);
-      cx = dd.x / len * e0.sgn;
-      cy = dd.y / len * e0.sgn;
-      std::vector<double> ts;
-      for (int ei : le) {
-        ts.push_back(edges[ei].t0);
-        ts.push_back(edges[ei].t1);
-      }
-      std::sort(ts.begin(), ts.end());
-      ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
-      auto at = [&](double t) {
-        return V2{cx * t - cy * e0.off, cy * t + cx * e0.off};
-      };
-      for (size_t i = 0; i + 1 < ts.size(); i++) {
-        double lo = ts[i], hi = ts[i + 1];
-        if (hi - lo < 1e-9)
-          continue;
-        double mid = 0.5 * (lo + hi);
-        int fwd = 0, bwd = 0;
-        for (int ei : le) {
-          if (edges[ei].t0 <= mid && mid <= edges[ei].t1)
-            (edges[ei].sgn > 0 ? fwd : bwd)++;
-        }
-        if ((fwd > 0) == (bwd > 0))
-          continue;
-        if (fwd > 0) {
-          c.seg.push_back(at(lo));
-          c.seg.push_back(at(hi));
-        } else {
-          c.seg.push_back(at(hi));
-          c.seg.push_back(at(lo));
-        }
       }
     }
   }
@@ -867,6 +831,7 @@ bool BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base) {
   m.n = (1 << di.power) + 1;
   int n = m.n;
   m.h.resize((size_t)n * n);
+  m.pos.resize((size_t)n * n);
   m.hmin = 1e300;
   m.hmax = -1e300;
   for (int a = 0; a < 3; a++) {
@@ -890,6 +855,7 @@ bool BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base) {
       V3 pos = flat + off;
       double h = base.Dist(pos);
       m.h[i * n + j] = h;
+      m.pos[i * n + j] = pos;
       m.hmin = std::min(m.hmin, h);
       m.hmax = std::max(m.hmax, h);
       double q[3] = {pos.x, pos.y, pos.z};
@@ -1033,8 +999,7 @@ void CrossSection(const Frame &f, double delta, const visvec_t *X, int nx,
 bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
                  int nm, const visvec_t *B, int nb, bool forward) {
   const Comp &c = s_Comps[u.comp];
-  bool flat = c.delta <= EPS_FLAT;
-  double delta = flat ? 0.0 : c.delta + 1e-6;
+  double delta = SlabDelta(c);
   double m = EPS_SIDE + delta;
   if (!AllBeyond(c.f, A, na, m, true) || !AllBeyond(c.f, B, nb, m, false))
     return false;
@@ -1058,7 +1023,7 @@ bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
   // the crossing is between W and T inside the current leaf when M is
   // strictly on its side, or when there is no separate M (first step: the
   // base portal is the way into the current leaf)
-  if ((mOk || same) && flat && u.lCount >= 3) {
+  if ((mOk || same) && u.lCount >= 3) {
     sc.b.assign(s_LPoly.begin() + u.lStart,
                 s_LPoly.begin() + u.lStart + u.lCount);
     ClipConvex(sc.a, sc.b, sc.tmp);
@@ -1069,7 +1034,7 @@ bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
     return false; // nothing robust to cover: keep the window
   double cb[4];
   Bounds2(C, cb);
-  double tol = useLeaf ? EPS_WALL : 0.0;
+  double tol = useLeaf ? EPS_BOUNDS : 0.0;
   if (cb[0] < c.bb2[0] - tol || cb[1] < c.bb2[1] - tol ||
       cb[2] > c.bb2[2] + tol || cb[3] > c.bb2[3] + tol)
     return false;
@@ -1110,7 +1075,10 @@ bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
 // --- heightfields
 
 // The part of 3D polygon p over the convex 2D quad q (counter-clockwise) of
-// frame f, grown by 1e-3 so neighbouring cells overlap (conservative).
+// frame f, grown by EPS_LATERAL + 1e-3: a vertex may sit up to EPS_LATERAL
+// sideways of its grid point, so the triangles over a point can belong to any
+// cell whose quad comes that close; growing every cell by more than that tests
+// the point against all of them (conservative).
 void ClipOverQuad(const Frame &f, const V2 *q, int nq, std::vector<V3> &p,
                   std::vector<V3> &tmp) {
   for (int e = 0; e < nq && p.size() >= 1; e++) {
@@ -1122,7 +1090,7 @@ void ClipOverQuad(const Frame &f, const V2 *q, int nq, std::vector<V3> &p,
     double nx = -ed.y / len, ny = ed.x / len; // inward
     V3 N = f.u * nx + f.v * ny;
     V3 A3 = f.o + f.u * a.x + f.v * a.y;
-    double dist = Dot(N, A3) - 1e-3;
+    double dist = Dot(N, A3) - (EPS_LATERAL + 1e-3);
     tmp.clear();
     size_t n = p.size();
     for (size_t i = 0; i < n; i++) {
@@ -1375,7 +1343,7 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
 
 // ---------------------------------------------------------------------------
 
-int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0;
+int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0, s_nUnusable = 0;
 
 } // namespace
 
@@ -1480,6 +1448,26 @@ void Occluders_Init(const char *dumpPath) {
     a.key = f.planenum;
     for (int k = 0; k < f.numedges; k++)
       a.pts.push_back(FaceVertex(f, k));
+    // the slab test's conditions (header): within EPS_SLAB_MAX of its plane,
+    // and every fan triangle (the engine draws the face as a fan from its
+    // first vertex) turned the same way round seen along the plane: no fold.
+    // A fan triangle of zero area (three collinear vertices: VBSP adds
+    // vertices along edges where it fixes T-junctions) covers nothing and
+    // turns no way; it is allowed.
+    bool usable = true;
+    for (const V3 &p : a.pts)
+      usable = usable && std::fabs(Dot(p, a.n) - a.d) <= EPS_SLAB_MAX;
+    int pos = 0, neg = 0;
+    for (size_t k = 1; usable && k + 1 < a.pts.size(); k++) {
+      double t = Dot(Cross(a.pts[k] - a.pts[0], a.pts[k + 1] - a.pts[0]), a.n);
+      pos += t > 0;
+      neg += t < 0;
+    }
+    usable = usable && (pos == 0 || neg == 0) && pos + neg > 0;
+    if (!usable) {
+      s_nUnusable++;
+      continue;
+    }
     s_nPlanarFaces++;
     faceInsts[fi].push_back((int)insts.size());
     insts.push_back(a);
@@ -1546,7 +1534,8 @@ void Occluders_Init(const char *dumpPath) {
     bool oneLeaf = leavesInCluster[c] == 1 && clusterLeaf[c] >= 0;
     for (int ci : cc) {
       const Comp &cm = s_Comps[ci];
-      double m = EPS_SIDE + (cm.delta <= EPS_FLAT ? 0.0 : cm.delta + 1e-6);
+      double sd = SlabDelta(cm);
+      double m = EPS_SIDE + sd;
       bool behind = false, front = false;
       for (int p = 0; p < pl.portals.Count(); p++) {
         const winding_t *w = pl.portals[p]->winding;
@@ -1564,8 +1553,11 @@ void Occluders_Init(const char *dumpPath) {
       u.lCount = 0;
       u.remStart = (int)s_Removed.size();
       u.remCount = 0;
-      if (oneLeaf && cm.delta <= EPS_FLAT) {
-        // the leaf clipped to the plane, and the outline edges on its walls
+      if (oneLeaf) {
+        // the projection of the leaf's part inside the slab (a superset:
+        // each bounding plane's line on P moved out by sd * |cos|, how far
+        // the plane reaches across the slab), and the outline edges on its
+        // walls
         const std::vector<LeafPlane> &lp = leafPlanes[clusterLeaf[c]];
         Scratch &sc = MyScratch();
         sc.a = {{-1e6, -1e6}, {1e6, -1e6}, {1e6, 1e6}, {-1e6, 1e6}};
@@ -1573,7 +1565,7 @@ void Occluders_Init(const char *dumpPath) {
         std::vector<V3> lines; // 2D half-planes: x * A + y * B >= C
         for (const LeafPlane &p : lp) {
           double A = Dot(p.n, cm.f.u), B = Dot(p.n, cm.f.v);
-          double C = p.d - Dot(p.n, cm.f.o);
+          double C = p.d - Dot(p.n, cm.f.o) - sd * std::fabs(Dot(p.n, cm.f.n));
           double l2 = std::sqrt(A * A + B * B);
           if (l2 < 1e-9) {
             if (C > 1e-6)
@@ -1603,9 +1595,16 @@ void Occluders_Init(const char *dumpPath) {
             if (el < 1e-9)
               continue;
             V2 left = {-e.y / el, e.x / el};
+            // Skipped only when the whole edge lies on the wall or outside
+            // the leaf (distance into the leaf <= 0, no tolerance): C is
+            // inside the leaf, so it cannot cross such an edge. An edge even
+            // slightly inside the leaf counts, so a crack between a face
+            // and a wall, however thin, keeps the window. Axial walls with
+            // integer vertices compute exactly; elsewhere rounding can only
+            // be in the order of 1e-12 units.
             for (const V3 &ln : lines) {
-              if (std::fabs(ln.x * a.x + ln.y * a.y - ln.z) <= EPS_WALL &&
-                  std::fabs(ln.x * b.x + ln.y * b.y - ln.z) <= EPS_WALL &&
+              if (ln.x * a.x + ln.y * a.y - ln.z <= 0.0 &&
+                  ln.x * b.x + ln.y * b.y - ln.z <= 0.0 &&
                   ln.x * left.x + ln.y * left.y > 0.999) {
                 s_Removed.push_back(i);
                 u.remCount++;
@@ -1630,10 +1629,10 @@ void Occluders_Init(const char *dumpPath) {
   int nDispFaces = 0;
   std::map<int, std::vector<int>> byKey;
   std::vector<Frame> dispFrames;
-  for (int fi = 0; fi < numfaces; fi++) {
+  for (int fi = wf0; fi < wf1 && fi < numfaces; fi++) {
     const dface_t &f = dfaces[fi];
     if (f.dispinfo == -1)
-      continue;
+      continue; // world model only, as for planar faces
     nDispFaces++;
     DispMember m;
     Frame base;
@@ -1698,11 +1697,19 @@ void Occluders_Init(const char *dumpPath) {
             };
             if (!(near(a0, b1) && near(a1, b0)))
               continue;
+            // One surface only where the edge's vertices coincide exactly
+            // (both corners included): any step, however small, is a slit
+            // a line could pass through, so the edge stays an outline edge
+            // that the projection must not cross. On d2_coast_11 129 of 139
+            // coplanar shared edges match exactly, the others differ by
+            // 6e-5 to 54 units; on fightspace3 549 of 556.
             bool match = true;
             int n = A.n;
-            for (int s = 0; s < n && match; s++)
-              match = std::fabs(A.h[EdgeVertex(n, ea, s)] -
-                                B.h[EdgeVertex(n, eb, n - 1 - s)]) < EPS_SEW;
+            for (int s = 0; s < n && match; s++) {
+              const V3 &pa = A.pos[EdgeVertex(n, ea, s)];
+              const V3 &pb = B.pos[EdgeVertex(n, eb, n - 1 - s)];
+              match = pa.x == pb.x && pa.y == pb.y && pa.z == pb.z;
+            }
             if (!match)
               continue;
             parent[FindRoot(parent, a)] = FindRoot(parent, b);
@@ -1764,10 +1771,11 @@ void Occluders_Init(const char *dumpPath) {
   }
 
   Msg("Occluders: %d drawn opaque faces (%d two-sided) in %d coplanar groups "
-      "(%lld forward and %lld reverse cluster uses); %d of %d displacements in "
+      "(%lld forward and %lld reverse cluster uses), %d more not flat enough; "
+      "%d of %d displacements in "
       "%d sewn groups (%.1fs)\n",
-      s_nPlanarFaces, s_nTwoSided, (int)s_Comps.size(), nFwd, nRev, s_nDispUsed,
-      nDispFaces, (int)s_Groups.size(), Plat_FloatTime() - t0);
+      s_nPlanarFaces, s_nTwoSided, (int)s_Comps.size(), nFwd, nRev, s_nUnusable,
+      s_nDispUsed, nDispFaces, (int)s_Groups.size(), Plat_FloatTime() - t0);
 
   if (dumpPath && dumpPath[0]) {
     FILE *fp = fopen(dumpPath, "w");

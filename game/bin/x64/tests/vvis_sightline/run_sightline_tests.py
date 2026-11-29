@@ -43,9 +43,11 @@ file must have at least as many clusters as that BSP: VVIS sizes the cluster tab
 portal file, and the BSP's leaves index it after the flow (PAS, water distance, fog volumes).
 
 The "occluders" cases (issue #98) compile the maps of occluder_fixtures.py with vbsp_lmo (from
---bin) and check vvis -occluders on them: a func_detail wall that closes a hall and a displacement
-ridge between two valleys must cut the far pair, and the variants (a slot in the wall, a glass wall,
-a low ridge) must keep it.  Per fixture:
+--bin), add the fixture's pak files (materials VBSP never sees) to the BSP's pakfile, and check vvis
+-occluders on them: a func_detail wall that closes a hall, a two-sided card, a slanted wall far from
+the origin and a displacement ridge (one or two sewn) between two valleys must cut the far pair,
+and the variants (a slot in the wall, see-through or undrawn materials, a one-sided card seen from
+behind, a low or translucent ridge) must keep it.  Per fixture:
     plain   without -occluders, the two far areas' clusters see each other (else the fixture
             proves nothing; a failure here is an ERROR)
     occl    with -occluders, the pair is gone from both rows (closed wall, ridge) or still in both
@@ -53,8 +55,9 @@ a low ridge) must keep it.  Per fixture:
     merge   with -occluders -mergeflow (the other flow, its own hook), the pair is removed or kept
             the same way
     sound   .agents/scripts/vvis_occluder_check.py finds no segment between the clusters of any
-            pair -occluders removed that misses every occluder and solid (it does not trust the
-            flow's test)
+            pair -occluders removed that misses every occluder and solid, and no face vvis used
+            that its own material table calls see-through (it trusts neither the flow's test nor
+            vvis's choice of occluders)
 
 Exit code: 0 every check passed; 1 at least one check failed and nothing errored; 2 a VVIS run,
 the PVS read or a proof failed, or a usage error.  A temporary folder with a non-passing case is
@@ -64,6 +67,7 @@ from __future__ import annotations
 import os
 
 import argparse
+import io
 import json
 import re
 import shutil
@@ -71,6 +75,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 from fractions import Fraction
 from pathlib import Path
 from typing import List, Sequence, Tuple
@@ -93,7 +98,7 @@ DEFAULT_GAME = os.path.join(STEAM_COMMON, "Source SDK Base 2013 Multiplayer", "s
 VVIS_NAME = "vvis_optix.exe"
 VBSP_NAME = "vbsp_lmo.exe"
 OCCLUDER_CHECK = binpaths.REPO / ".agents" / "scripts" / "vvis_occluder_check.py"
-LUMP_ENTITIES, LUMP_VISIBILITY = 0, 4
+LUMP_ENTITIES, LUMP_VISIBILITY, LUMP_PAKFILE = 0, 4, 40
 
 
 class RunError(Exception):
@@ -259,8 +264,30 @@ def point_cluster(bsp: Path, p: Sequence[float]) -> int:
     return -1 if contents & 1 else cluster
 
 
-def run_occluder_case(name: str, vmf: Path, far, removed: bool, work: Path, args) -> List[Tuple[str, bool, str]]:
-    """One occluder_fixtures map: compile, vis without and with -occluders, check the far pair."""
+def add_pak(bsp: Path, files: dict) -> None:
+    """Adds files ({path: text}) to the BSP's pakfile lump: a stored zip with the old entries and
+    these, appended to the file (the old lump's bytes stay unreferenced; vvis rewrites the file)."""
+    data = bytearray(bsp.read_bytes())
+    ofs, length = struct.unpack_from("<ii", data, 8 + 16 * LUMP_PAKFILE)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as out:
+        if length:
+            with zipfile.ZipFile(io.BytesIO(bytes(data[ofs:ofs + length]))) as old:
+                for info in old.infolist():
+                    out.writestr(info.filename, old.read(info))
+        for name, text in files.items():
+            out.writestr(name, text.encode("utf-8"))
+    blob = buf.getvalue()
+    new_ofs = (len(data) + 3) & ~3
+    data += b"\0" * (new_ofs - len(data)) + blob
+    struct.pack_into("<iiii", data, 8 + 16 * LUMP_PAKFILE, new_ofs, len(blob), 0, 0)
+    bsp.write_bytes(bytes(data))
+
+
+def run_occluder_case(name: str, vmf: Path, far, removed: bool, pak: dict, work: Path, args
+                      ) -> List[Tuple[str, bool, str]]:
+    """One occluder_fixtures map: compile, add its pak files, vis without and with -occluders, check
+    the far pair."""
     vbsp = args.bin / VBSP_NAME
     if not vbsp.is_file():
         raise RunError(f"{VBSP_NAME} not found in {args.bin}")
@@ -272,6 +299,8 @@ def run_occluder_case(name: str, vmf: Path, far, removed: bool, work: Path, args
     src = vmf.with_suffix(".bsp")
     if proc.returncode != 0 or not src.is_file() or not src.with_suffix(".prt").is_file():
         raise RunError(f"{VBSP_NAME} exited {describe_exit(proc.returncode)} without a BSP and portal file")
+    if pak:
+        add_pak(src, pak)
     runs = {}
     for label, extra in (("plain", []), ("occl", ["-occluders", "-occluderdump", str(work / "occl.txt")]),
                          ("threads", ["-occluders", "-threads", "1"]),
@@ -304,7 +333,8 @@ def run_occluder_case(name: str, vmf: Path, far, removed: bool, work: Path, args
     if OCCLUDER_CHECK.is_file():
         try:
             proc = subprocess.run([sys.executable, "-I", str(OCCLUDER_CHECK), "--base", str(runs["plain"]),
-                                   "--occ", str(runs["occl"]), "--occluders", str(work / "occl.txt")],
+                                   "--occ", str(runs["occl"]), "--occluders", str(work / "occl.txt"),
+                                   "--game", args.game],
                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=args.timeout)
         except (subprocess.TimeoutExpired, OSError) as exc:
@@ -422,9 +452,9 @@ def main(argv=None) -> int:
                 for i, (name, prt, spec) in enumerate(cases)]
         jobs.append(("options", lambda: run_options(args, tmp / "options")))
         occ_dir = tmp / "occluder_maps"
-        for name, vmf, far, removed in occluder_fixtures.write_all(occ_dir):
-            jobs.append((name, lambda name=name, vmf=vmf, far=far, removed=removed:
-                         run_occluder_case(name, vmf, far, removed, tmp / f"occ_{name}", args)))
+        for name, vmf, far, removed, pak in occluder_fixtures.write_all(occ_dir):
+            jobs.append((name, lambda name=name, vmf=vmf, far=far, removed=removed, pak=pak:
+                         run_occluder_case(name, vmf, far, removed, pak, tmp / f"occ_{name}", args)))
         for name, job in jobs:
             print(f"  running {name}", flush=True)
             try:
