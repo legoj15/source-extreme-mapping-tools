@@ -176,6 +176,19 @@ This section supersedes the midday one where they disagree.
   - #193 and #190 items 2-4: `impl` each (starts above GLM: both are measurement loops against live VRAD compiles).
   - #187 + #188: `impl` (starts above GLM: traces and tier diffs on d1 against live bspwalk runs).
 
+## 2026-11-29, afternoon
+- Merged and pushed:
+  - #193 (59f09804): `-fast` brush faces take the full path's samples, luxels and radial (`UseFastLuxelGrid` keeps the fast grid for displacements and the incremental DLL). `-fast` vs full: dispbump 5.67 to 2.92 %, quick 1.72 to 0.87, radiosity 4.53 to 3.42, d1 16.78 to 12.28. The rest is the quarter sky rays and whole-face patches, left alone. Also fixed: `-fast -cuda` left brush faces black on master (zero normals); `-dlightmap` crashed on any face no styled light reached (slot 1 marked but never allocated; it now holds a copy of style 0); `-fast -dump` on a displacement crashed (`WriteWinding` NULL).
+  - #187/#188 (96e8ddf9): no behaviour change. #187 was already fixed by #77 round 1; now pinned by a selftest on d1's sheet. #188's three items were measured on d1 and none justified a change (largest: one face of 28,216). Follow-up #195: 9 eye clusters with no sample keep 3,889 d1 faces visible untested.
+  - #190 (243407cd): bounce visibility honours `-textureshadows` alpha on both CPU and GPU (correct light over stock; the first attempt went the stock way and was sent back). The CPU no longer counts a transparent triangle past the ray's end, and OptiX any-hit sees each triangle once (only with `-textureshadows`). New comparison test `local_textureshadows` (the map BSP must be compiled into `tests/maps`). Full VRAD suite on master: 16/16.
+- Owner decision: #190 item 1, keep the tie rule (noted on the issue).
+- Delegations:
+  - #193: `impl` (Sonnet), accepted. Reviews: glm-flash and deepseek-flash approve; Haiku PASS WITH NITS. Round 2: shop26 and glm-flash both found the `-dlightmap` NULL slot; Haiku found the `-dump` guard sat after an earlier crash. The orchestrator fixed both (under 30 lines) and adjudicated at round 3.
+  - #190: `impl` (Sonnet). Item 2 was reworked on the orchestrator's instruction. Reviews: glm-flash approve with one low and notes; shop26 timed out; Haiku FAIL on two points that were wrong (it did not know the owner's decision in this session). The orchestrator applied four small fixes.
+  - #187/#188: `impl` (Sonnet), accepted. Haiku PASS WITH NITS (doc wording); deepseek-flash low (the selftest could pass vacuously), fixed.
+  - #140 tile-major mirror loop: `impl-opus` (starts above GLM and Sonnet: the same eye-store and concurrency code the fightspace3 agent profiled, with hours-long live runs).
+  - #192: `impl` (Sonnet), running.
+
 ## Seen in passing
 - VRAD, 2026-11-27 (from the Haiku reviewer's reads; the first checked by grep): `PrintAndResetParallelFaceVectorWarnings` (`lightmap.cpp`) has no caller, so the warning about faces with parallel texture vectors that `CalcFaceVectors` counts is never printed; two lines after a `break` in the kernel's point-light loop are dead; on the CPU a point or spot light's shadow fraction multiplies only the flat dot, not the bump dots (`GatherSampleStandardLightSSE`), which differs from the kernel only where visibility is fractional (texture shadows): #175's item 14, still unmeasured.
 - VRAD's DLL path (incremental lighting), from the reviews of #185, none reachable today: `FindAmbientSkyLight` (`vraddetailprops.cpp`) caches a light pointer in a function static that nothing invalidates; the GPU light table is uploaded once in `RadWorld_Start`, so an incremental `-cuda` run would read a stale table (the DLL never sets the GPU flag); `FreeDLights` and the incremental pass free a light without its `pvs` array (a small leak per relight).
