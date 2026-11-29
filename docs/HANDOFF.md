@@ -148,6 +148,20 @@ This section supersedes the midday one where they disagree.
 - #98 built on the owner's word (2026-11-28): `impl-opus` (starts above GLM: a new subsystem in the vvis flow, checked against compiled fixtures, a ray-sampling soundness script and real maps; `brief_98.md`).
 - Running: fightspace3 bspwalk end to end on master's main-checkout build (6 h limit; scratchpad `fs1/`), to find which stage keeps it from finishing (#140, #176).
 
+## 2026-11-29, early morning
+- Merged and pushed:
+  - #77 (0ffd1ffa): two review rounds. Round-2 Haiku pass plus shop26 and glm-flash approve. The orchestrator did two review lows inline (tie overflow branch, comment). d1_02 tiers identical; suites pass. The trace in master shows witness rays 46u and 8u deep through solid brushes for faces 1159 and 14705, now hidden.
+  - VRAD #172, #173, #180, #182, #183 (373468d5).
+    - The Haiku reviewer found a real bug: the ray-stream flush skipped the shear guard (0/0 gave a false hit in the default CPU vis matrix). The orchestrator fixed it inline (9903a7e8); review_fast (shop26 and glm-flash) approves.
+    - The first master comparison failed because a vrad-only build linked a day-old raytrace.lib. `worktree_build_setup.sh` now builds src/raytrace first and relinks VRAD when the library is newer (0ef18ce4, 4f442c65). After that the suite passed 15/15.
+  - #98 (6d3d3159, opt-in): three review rounds.
+    - Round 3: the `impl-opus` agent did the eight fast-review findings.
+    - The orchestrator adjudicated the rest without another round: BOM handling as in vvis, BSP read errors exit 2, docs say which fixtures pin what.
+    - Sight-line 27/27; owner note on #98; follow-ups in #192.
+- Filed: #191 (vrad -fast displacement samples have no area), #192 (#98 follow-ups).
+- Delegation: fightspace3 stall, `impl-opus` (starts above GLM: it is profiling and fixing against hours-long live GPU runs; brief `brief_fs3_stall.md`, branch claude/fs3-stall).
+- Review lanes: shop26 timed out on two of five groups (VRAD series, #98 round 3); GLM-flash carried those.
+
 ## Seen in passing
 - VRAD, 2026-11-27 (from the Haiku reviewer's reads; the first checked by grep): `PrintAndResetParallelFaceVectorWarnings` (`lightmap.cpp`) has no caller, so the warning about faces with parallel texture vectors that `CalcFaceVectors` counts is never printed; two lines after a `break` in the kernel's point-light loop are dead; on the CPU a point or spot light's shadow fraction multiplies only the flat dot, not the bump dots (`GatherSampleStandardLightSSE`), which differs from the kernel only where visibility is fractional (texture shadows): #175's item 14, still unmeasured.
 - VRAD's DLL path (incremental lighting), from the reviews of #185, none reachable today: `FindAmbientSkyLight` (`vraddetailprops.cpp`) caches a light pointer in a function static that nothing invalidates; the GPU light table is uploaded once in `RadWorld_Start`, so an incremental `-cuda` run would read a stale table (the DLL never sets the GPU flag); `FreeDLights` and the incremental pass free a light without its `pvs` array (a small leak per relight).
