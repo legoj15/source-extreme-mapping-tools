@@ -1,37 +1,58 @@
 #!/usr/bin/env python3
 r"""Does any straight line pass through the portal chain vvis -trace dumped?
 
-vvis_optix -trace A B writes MAP.lin: the first portal chain the default flow follows from
-cluster A into cluster B, one pass winding per step. A pass winding that survives to B does not
-prove that A sees B: the flow clips each window only against the source and the previous pass,
-never against the whole chain, so it can keep a chain no line runs through (portal-flow slack).
-This script answers the question for the chain itself, on the portal file's own windings.
+vvis_optix -trace A B writes MAP.lin: the FIRST portal chain the default flow follows from
+cluster A into cluster B (one chain per direction; other chains that also reach B are not in the
+file and are not checked here), one pass winding per step. A pass winding that survives to B
+does not prove that A sees B: the flow clips each window only against the source and the
+previous pass, never against the whole chain, so it can keep a chain no line runs through
+(portal-flow slack). This script answers the question for that chain, on the portal file's own
+windings.
 
-It matches each dumped winding to the .prt portal it lies on (the one that joins the current
-cluster to the next), orients each portal toward the next cluster (checked in the BSP), and then
-asks: is there a line that pierces every portal, each toward the next cluster? For a point A
-fixed on one portal, the lines through A that pierce a convex polygon are the directions d with
-sg * side(L(A, d), E) >= 0 for each of its edges E (Plucker side test), and
-side(L(A, d), E) = d . (mE + dE x A) is linear in d, so one small LP (scipy, HiGHS) decides it
-exactly: t(A) > 0 means a line exists through A, and the LP returns it. A runs over a grid on the
-smallest portal of the chain. Prints, for the whole chain and for each prefix and suffix, the
-best t found (in units of distance times |d|, |d_i| <= 1): t > 0 is a line (printed, with
-whether the segment through the chain stays out of solid leaves); t = 0 everywhere on the grid
-means no line through the chain was found. That is a search over A, not a proof; the prefixes and
-suffixes show where the chain closes.
+Chain: each dumped winding is matched to the .prt portal it lies on that joins the current
+cluster to the next (a winding on an edge shared by two such portals is decided by which choice
+lets the next winding continue the chain, with a warning). Every portal must be convex. Each
+portal's normal toward the next cluster is taken from the .prt winding order, the way vvis
+LoadPortals takes it, and checked in the BSP: points a small offset to either side of the
+portal's centre (0.5 units, then 0.05, 0.005, 0.0005) must land in the current and the next
+cluster. A portal where the two disagree, or where no offset settles it, stops the run (exit 2):
+one misoriented portal would make every true line look infeasible.
+
+Line test: for a point A on one portal k0 (a start portal, below), the lines through A that pierce every portal
+along its normal are the directions d (scaled so d . n0 = 1) with sg * side(L(A, d), E) >= 0 for
+every edge E of every portal, k0's own included (Plucker side test;
+side(L(A, d), E) = d . (mE + dE x A) is linear in d). One LP finds the best d:
+t(A) = max over d of the smallest of those terms over |dE|, which for a line crossing portal k at
+X_k is (d . n_k) times how far X_k is inside the edge (world units when d . n_k = 1). t(A) > 0 is
+a line (checked again with the geometry); t(A) <= 0 means none through A. A branch and bound
+over k0 decides it for every A: moving A by delta changes t by at most sqrt(3) R |delta|, where
+R bounds |d| (derived from the geometry when some portal lies off k0's plane, which then covers
+every line; --slope otherwise), so a triangle of k0 is ruled out when its centre's t plus that
+bound is <= 0, and is split in four otherwise. Up to four start portals are tried, the cheapest (least area times
+R^2) first, with growing budgets; any of them settles it. The last line says which result it is: a line;
+no line, every point of k0 ruled out (exact up to floating point and the LP's 1e-7 tolerance);
+or no line found within the budgets (see --max-lps), with the largest t a missed line could have and the
+smallest cell reached. For a chain with no line, every prefix and suffix is tried too, to show
+where the chain closes. --selftest runs synthetic chains for the line search and the checks.
 
 Usage:
   python -I .agents/scripts/vvis_chain_line.py --prt MAP.prt --lin MAP.lin --bsp MAP.bsp \
-      --start A [--grid 60] [--no-parts]
+      --start A [--max-lps 200000] [--slope 1000] [--no-parts]
+  python -I .agents/scripts/vvis_chain_line.py --selftest
 
   --start    the cluster -trace started from (its first argument)
-  --grid     grid steps per triangle of the portal A runs over (default 60)
+  --max-lps  the last budget per start portal (chain, prefix or suffix); up to
+             4 start portals x (1,000 + 10,000 + max-lps) LPs in all
+  --slope    bound on |d| (d . n0 = 1) for a start portal no other portal lies off
   --no-parts only the whole chain, not every prefix and suffix
 
-Exit code: 0 a line was found through the whole chain, 1 none was found, 2 an input error.
-Needs numpy and scipy. Used for #189 (docs/vvis_mergeflow.md).
+Exit code: 0 a line was found through the whole chain, 1 no line (every start point ruled out),
+3 no line found but the search stopped first, 2 an input error or a chain that cannot be checked
+(fewer than 2 portals, a non-convex portal, an orientation the BSP does not confirm);
+--selftest: 0 all pass, 1 not. Needs numpy and scipy. Used for #189 (docs/vvis_mergeflow.md).
 """
 import argparse
+import heapq
 import sys
 from pathlib import Path
 
@@ -40,6 +61,13 @@ from scipy.optimize import linprog
 
 sys.path[:0] = [str(Path(__file__).resolve().parent)]  # python -I drops the script's folder
 import vvis_occluder_check as oc  # noqa: E402
+
+PROBE_OFFSETS = (0.5, 0.05, 0.005, 0.0005)
+TIE = 1e-3          # two portals hold a winding equally well when their margins are this close
+
+
+class ChainError(Exception):
+    """The chain cannot be checked; exit 2."""
 
 
 def read_lin(path):
@@ -66,12 +94,24 @@ def read_lin(path):
     return frames
 
 
-def plane_of(pts):
+def fan_normal(pts):
     n = np.zeros(3)
     for k in range(1, len(pts) - 1):
         n += np.cross(pts[k] - pts[0], pts[k + 1] - pts[0])
-    n /= np.linalg.norm(n)
+    return n
+
+
+def plane_of(pts):
+    n = fan_normal(pts)
+    ln = np.linalg.norm(n)
+    if ln < 1e-12:
+        raise ChainError("a portal winding has no area")
+    n /= ln
     return n, float(n @ pts[0])
+
+
+def polygon_area(p):
+    return 0.5 * np.linalg.norm(fan_normal(p))
 
 
 def margin(poly, n, x):
@@ -90,39 +130,107 @@ def margin(poly, n, x):
     return best
 
 
-def chain_portals(prt, frames, bsp, cur):
-    """[(winding, normal toward the next cluster, portal index)], cluster sequence."""
+def is_convex(pts, tol=1e-6):
+    """Every turn of the winding goes the same way round its plane (collinear points allowed)."""
+    n, _ = plane_of(pts)
+    turns = [np.cross(pts[k] - pts[k - 1], pts[(k + 1) % len(pts)] - pts[k]) @ n for k in range(len(pts))]
+    scale = max(np.linalg.norm(pts[k] - pts[k - 1]) for k in range(len(pts))) ** 2
+    return min(turns) >= -tol * scale or max(turns) <= tol * scale
+
+
+def prt_normal_into(pts, c0, c1, nxt):
+    """The normal pointing into nxt as vvis LoadPortals derives it from the .prt winding:
+    PlaneFromWinding's normal (p0 - p1) x (p2 - p1) points into c0 (the backward portal's
+    plane); the forward portal, into c1, takes its negative."""
+    n = np.cross(pts[0] - pts[1], pts[2] - pts[1])
+    if np.linalg.norm(n) < 1e-12:
+        n = -fan_normal(pts)  # PlaneFromWinding's fallback has the same orientation
+    n = n / np.linalg.norm(n)
+    return n if nxt == c0 else -n
+
+
+def orient(pts, cur, nxt, n, cluster_at):
+    """Check the normal n (toward nxt) in the BSP: the probes at the portal's centre must land
+    in nxt in front and cur behind at some offset. Returns a description; raises ChainError."""
+    cen = pts.mean(axis=0)
+    seen = []
+    for off in PROBE_OFFSETS:
+        front, back = cluster_at(cen + n * off), cluster_at(cen - n * off)
+        seen.append(f"{off:g}: front {front} back {back}")
+        if front == nxt and back == cur:
+            return f"probe {off:g}: front in {nxt}, back in {cur}"
+        if front == cur and back == nxt:
+            raise ChainError(f"the .prt winding points into {cur}, the BSP says {nxt} is in front "
+                             f"(probe {off:g})")
+    raise ChainError(f"no probe offset lands in {cur} and {nxt} ({'; '.join(seen)})")
+
+
+def holds(prt, idx, w):
+    """How far winding w lies inside .prt portal idx (None when off its plane)."""
+    pts = prt[idx][2]
+    n, d = plane_of(pts)
+    if np.max(np.abs(w @ n - d)) > 0.1:
+        return None
+    return min(margin(pts, n, p) for p in w)
+
+
+def match_chain(prt, frames, cur, warn):
+    """[(portal index, next cluster)] for the dumped windings, starting in cluster cur."""
     lo = np.array([p.min(axis=0) for _a, _b, p in prt])
     hi = np.array([p.max(axis=0) for _a, _b, p in prt])
-    out, seq = [], [cur]
-    for step, w in enumerate(frames):
+
+    def candidates(c, w):
         near = np.nonzero(np.all((lo <= w.min(axis=0) + 0.1) & (hi >= w.max(axis=0) - 0.1), axis=1))[0]
-        best = None
+        out = []
         for idx in near:
-            c0, c1, pts = prt[idx]
-            if cur not in (c0, c1):
+            c0, c1, _pts = prt[idx]
+            if c not in (c0, c1):
                 continue
-            n, d = plane_of(pts)
-            if np.max(np.abs(w @ n - d)) > 0.1:
-                continue
-            m = min(margin(pts, n, p) for p in w)
-            if m > -0.1 and (best is None or m > best[0]):
-                best = (m, idx)
-        if best is None:
-            raise ValueError(f"step {step}: no portal of cluster {cur} holds the dumped winding")
-        idx = best[1]
+            m = holds(prt, idx, w)
+            if m is not None and m > -0.1:
+                out.append((m, int(idx), c1 if c0 == c else c0))
+        return sorted(out, reverse=True)
+
+    chain = []
+    for step, w in enumerate(frames):
+        cands = candidates(cur, w)
+        if not cands:
+            raise ChainError(f"step {step}: no portal of cluster {cur} holds the dumped winding")
+        pick = cands[0]
+        tied = [c for c in cands if c[0] >= cands[0][0] - TIE]
+        if len(tied) > 1:
+            # prefer the portal whose next cluster has a portal holding the next winding
+            if step + 1 < len(frames):
+                ok = [c for c in tied if candidates(c[2], frames[step + 1])]
+            else:
+                ok = tied[:1]
+            pick = ok[0] if len(ok) == 1 else tied[0]
+            warn(f"step {step}: the winding lies on {len(tied)} portals of cluster {cur} within {TIE} "
+                 f"({', '.join(f'{i} into {c} by {m:.4g}' for m, i, c in tied)}); took {pick[1]} into "
+                 f"{pick[2]}" + ("" if len(ok) == 1 else " (the next winding does not decide it)"))
+        chain.append((pick[1], pick[2]))
+        cur = pick[2]
+    return chain
+
+
+def chain_portals(prt, frames, bsp, cur, say=print):
+    """[(winding, normal toward the next cluster, portal index)], cluster sequence."""
+    chain = match_chain(prt, frames, cur, lambda m: say(f"warning: {m}"))
+
+    def cluster_at(p):
+        leaf = bsp.leafs[bsp.point_leaf(tuple(p))]
+        return -1 if leaf[0] & oc.CONTENTS_SOLID else leaf[1]
+    polys, seq = [], [cur]
+    for step, (idx, nxt) in enumerate(chain):
         c0, c1, pts = prt[idx]
-        nxt = c1 if c0 == cur else c0
-        n, _ = plane_of(pts)
-        cen = pts.mean(axis=0)
-        plus = bsp.leafs[bsp.point_leaf(tuple(cen + n * 0.5))][1]
-        minus = bsp.leafs[bsp.point_leaf(tuple(cen - n * 0.5))][1]
-        if minus == nxt or (plus != nxt and plus == cur):
-            n = -n
-        out.append((pts, n, idx))
+        if not is_convex(pts):
+            raise ChainError(f"step {step}: portal {idx} ({c0}, {c1}) is not convex")
+        n = prt_normal_into(pts, c0, c1, nxt)
+        say(f"  step {step}: portal {idx} ({c0}, {c1}) into {nxt}: {orient(pts, cur, nxt, n, cluster_at)}")
+        polys.append((pts, n, idx))
         cur = nxt
         seq.append(cur)
-    return out, seq
+    return polys, seq
 
 
 def edge_rows(polys):
@@ -140,76 +248,303 @@ def edge_rows(polys):
     return rows
 
 
-def best_line(polys, grid):
-    """(max t over the grid, A, d) for lines through every polygon; A on the smallest one."""
-    def area(p):
-        return 0.5 * np.linalg.norm(sum(np.cross(p[j] - p[0], p[j + 1] - p[0]) for j in range(1, len(p) - 1)))
-    k0 = int(np.argmin([area(p) for p, _n, _i in polys]))
-    pts = polys[k0][0]
-    rows = [r for r in edge_rows(polys) if r[0] != k0]   # A is inside polygon k0 by construction
-    G = np.array([np.concatenate([-sg * (mE) / L, [1.0]]) for _k, sg, dE, mE, L in rows])
-    dEs = np.array([dE for _k, _s, dE, _m, _L in rows])
-    sgL = np.array([sg / L for _k, sg, _d, _m, L in rows])
-    best = (0.0, None, None)
-    for tri in range(1, len(pts) - 1):
-        for i in range(grid + 1):
-            for j in range(grid + 1 - i):
-                a, b = (i + 1 / 6) / (grid + 0.5), (j + 1 / 6) / (grid + 0.5)
-                A = pts[0] + (pts[tri] - pts[0]) * a + (pts[tri + 1] - pts[0]) * b
-                # sg * d.(mE + dE x A) >= t * L
-                Aub = G.copy()
-                Aub[:, :3] -= sgL[:, None] * np.cross(dEs, A)
-                r = linprog([0, 0, 0, -1], A_ub=Aub, b_ub=np.zeros(len(rows)),
-                            bounds=[(-1, 1)] * 3 + [(None, 1e4)], method="highs")
-                if r.status == 0 and r.x[3] > best[0] + 1e-12:
-                    best = (r.x[3], A, r.x[:3])
+def verify(A, d, polys):
+    """The smallest margin by which the line A + s d passes inside each polygon, crossing it
+    along its normal (negative when it misses one or crosses one backward)."""
+    worst = np.inf
+    for p, n, _i in polys:
+        dn = d @ n
+        if dn <= 0:
+            return -np.inf
+        worst = min(worst, margin(p, n, A + d * (((p[0] - A) @ n) / dn)))
+    return worst
+
+
+def slope_bound(polys, k0):
+    """An upper bound R on |d| for every line that crosses polygon k0 with d . n0 = 1 and also
+    passes polygon k: when k lies wholly on one side of k0's plane, at least h from it, and no
+    two vertices of k0 and k are farther apart than D, then |d| <= D / h. The smallest such bound
+    over the chain, or None when every other polygon touches k0's plane."""
+    p0, n0 = polys[k0][0], polys[k0][1]
+    best = None
+    for k, (pts, _n, _i) in enumerate(polys):
+        if k == k0:
+            continue
+        s = (pts - p0[0]) @ n0
+        h = s.min() if s.min() > 0 else (-s.max() if s.max() < 0 else 0.0)
+        if h <= 1e-9:
+            continue
+        D = max(np.linalg.norm(a - b) for a in p0 for b in pts)
+        best = D / h if best is None else min(best, D / h)
     return best
+
+
+def best_line(polys, max_lps=200000, rho_min=1e-7, slope=None, starts=4):
+    """Any line through every polygon? Searches from up to `starts` start portals (the cheapest
+    by area times R^2 first) with growing budgets, 1,000 LPs each, then 10,000, then max_lps:
+    a line found or every point ruled out from any start portal settles it. Otherwise the
+    attempt with the smallest bound is returned. The dict is search_from's, with lps the total."""
+    if len(polys) < 2:
+        raise ChainError(f"a chain of {len(polys)} portal(s) has nothing to test")
+    Rs = [slope_bound(polys, k) for k in range(len(polys))]
+    order = sorted(range(len(polys)),
+                   key=lambda k: polygon_area(polys[k][0]) * (Rs[k] or float(slope or 1000.0)) ** 2)[:starts]
+    total, best = 0, None
+    for budget in sorted({min(1000, max_lps), min(10000, max_lps), max_lps}):
+        for k0 in order:
+            res = search_from(polys, k0, Rs[k0], budget, rho_min, slope)
+            total += res["lps"]
+            res["lps"] = total
+            if res["found"] or res["bound"] <= 0:
+                return res
+            if best is None or res["bound"] < best["bound"]:
+                best = res
+    best["lps"] = total
+    return best
+
+
+def search_from(polys, k0, R, max_lps, rho_min, slope):
+    """Branch and bound over the start point A on polygon k0 (see the module text).
+
+    Cells that cannot be ruled out are split in four. For the first tenth of max_lps the next
+    cell is taken alternately as the one with the best centre (finds a line soon when there is
+    one) and the one with the largest upper bound, then only the latter (narrows the bound when
+    there is none). Returns a dict: found, t (best centre), A, d, lps, bound (the largest t a
+    missed line could have; 0 when every cell was ruled out), rho (the smallest cell radius
+    split or ruled out), R, R_exact, k0."""
+    pts, n0 = polys[k0][0], polys[k0][1]
+    R_exact = R is not None
+    if R is None:
+        R = float(slope or 1000.0)
+    R = max(R, 1.0)
+    L = np.sqrt(3.0) * R
+    rows = edge_rows(polys)
+    G = np.array([np.concatenate([-sg * mE / Le, [1.0]]) for _k, sg, _dE, mE, Le in rows])
+    dEs = np.array([dE for _k, _s, dE, _m, _L in rows])
+    sgL = np.array([sg / Le for _k, sg, _d, _m, Le in rows])
+    A_eq = np.array([[n0[0], n0[1], n0[2], 0.0]])
+    bounds = [(-R, R)] * 3 + [(None, None)]
+    res = {"found": False, "t": -np.inf, "A": None, "d": None, "lps": 0, "bound": 0.0,
+           "rho": np.inf, "R": R, "R_exact": R_exact, "k0": k0}
+
+    def solve(A):
+        Aub = G.copy()
+        Aub[:, :3] -= sgL[:, None] * np.cross(dEs, A)
+        r = linprog([0, 0, 0, -1], A_ub=Aub, b_ub=np.zeros(len(rows)), A_eq=A_eq, b_eq=[1.0],
+                    bounds=bounds, method="highs")
+        res["lps"] += 1
+        return (r.x[3], r.x[:3]) if r.status == 0 else (-np.inf, None)
+
+    by_t, by_ub, done, serial = [], [], set(), [0]
+    left = 0.0
+
+    def visit(tri):
+        c = tri.mean(axis=0)
+        rho = max(np.linalg.norm(v - c) for v in tri)
+        t, d = solve(c)
+        if t > res["t"]:
+            res["t"], res["A"], res["d"] = t, c, d
+        if t > 1e-9 and verify(c, d, polys) > 0:
+            res["found"] = True
+            return
+        ub = t + L * rho
+        if ub > 0:
+            item = (serial[0], rho, tri, ub)
+            heapq.heappush(by_t, (-t, item))
+            heapq.heappush(by_ub, (-ub, item))
+            serial[0] += 1
+        else:
+            res["rho"] = min(res["rho"], rho)
+
+    for j in range(1, len(pts) - 1):
+        visit(np.array([pts[0], pts[j], pts[j + 1]]))
+        if res["found"]:
+            return res
+    turn = 0
+    while by_t or by_ub:
+        # alternate while a line may still turn up early, then narrow the bound only
+        mixed = res["lps"] < max_lps // 10
+        heap = by_t if (mixed and turn % 2 == 0 and by_t) or not by_ub else by_ub
+        turn += 1
+        _key, (s, rho, tri, ub) = heapq.heappop(heap)
+        if s in done:
+            continue
+        done.add(s)
+        if rho < rho_min or res["lps"] >= max_lps:
+            left = max(left, ub)
+            continue
+        res["rho"] = min(res["rho"], rho)
+        a, b, c = tri
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        for sub in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)):
+            visit(np.array(sub))
+            if res["found"]:
+                return res
+    res["bound"] = left
+    return res
+
+
+def describe(res, polys):
+    k0 = res["k0"]
+    how = (f"|d| <= {res['R']:.4g} from the geometry, which every line through the chain meets"
+           if res["R_exact"] else
+           f"|d| <= {res['R']:.4g} assumed (no portal lies off the plane of portal {polys[k0][2]}): "
+           f"lines within {np.degrees(np.arcsin(1 / res['R'])):.3g} degrees of that plane are not covered")
+    if res["found"]:
+        return f"line found ({res['lps']} LPs)"
+    if res["bound"] <= 0:
+        return (f"no line: every point of portal {polys[k0][2]} ruled out ({res['lps']} LPs, cells down to "
+                f"radius {res['rho']:.3g} units; {how}; exact up to floating point and the LP tolerance)")
+    return (f"no line found, not ruled out: a line would have t <= {res['bound']:.3g} "
+            f"(the search stopped after {res['lps']} LPs, cells down to radius {res['rho']:.3g} units; {how})")
+
+
+# ---------------------------------------------------------------------------------------------
+# self-test
+
+def _quad(a, b, c, d):
+    return np.array([a, b, c, d], dtype=float)
+
+
+def _square_x(x, y0, y1, z0, z1):
+    return _quad([x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1])
+
+
+def line_cases():
+    """(name, polygons with the normal they must be crossed along, whether a line exists)."""
+    X, Z = np.array([1.0, 0, 0]), np.array([0, 0, 1.0])
+    return [
+        # the only lines run in a strip 0.0003 wide along an edge of the start portal (k0):
+        # (0, 0.00015, 0.15) -> (100, 0.50005, 0) -> (200, 0.99995, -0.15)
+        ("edge_strip", [(_square_x(0, 0, 0.3, 0, 0.3), X),
+                        (_square_x(100, 0.5, 0.5001, -1000, 1000), X),
+                        (_square_x(200, 0.9999, 1.0, -1000, 1000), X)], True),
+        # lines pass all three, but every one crosses the start portal (k0, normal +z) downward
+        ("backward_only", [(_quad([125, -5, 0], [135, -5, 0], [135, 5, 0], [125, 5, 0]), Z),
+                           (_square_x(100, -50, 50, -10, 10), X),
+                           (_square_x(200, -50, 50, -30, -20), X)], False),
+        # three aligned squares: the x axis passes them all with a unit to spare
+        ("aligned", [(_square_x(x, -1, 1, -1, 1), X) for x in (0, 100, 200)], True),
+    ]
+
+
+def selftest():
+    results = []
+
+    def check(name, ok, text):
+        results.append(ok)
+        print(f"  {'PASS' if ok else 'FAIL'} {name}: {text}")
+
+    for name, polys, want in line_cases():
+        polys = [(p, n, i) for i, (p, n) in enumerate(polys)]
+        res = best_line(polys)
+        # a "none" must be a proof here, not a search that ran out
+        check(name, res["found"] == want and (res["found"] or res["bound"] <= 0),
+              f"expected {'a line' if want else 'none'}; {describe(res, polys)}")
+
+    # one portal: nothing to test, must be an error, not "no line"
+    try:
+        best_line([(_square_x(0, -1, 1, -1, 1), np.array([1.0, 0, 0]), 0)])
+        check("one_portal", False, "no error")
+    except ChainError as e:
+        check("one_portal", True, f"error: {e}")
+
+    # orientation: a portal x = 0 from cluster 1 (x < 0) into cluster 2 (x > 0), with a third
+    # cluster 3 in a 0.1-thick slab on the far side, so the 0.5 probe lands in 3 and 0.05 decides
+    sq = _square_x(0, -1, 1, -1, 1)          # fan normal +x; vvis: into c1 is +x for (c0, c1)
+
+    def slab(p):
+        return 1 if p[0] < 0 else (2 if p[0] < 0.1 else 3)
+    n = prt_normal_into(sq, 1, 2, 2)
+    try:
+        how = orient(sq, 1, 2, n, slab)
+        check("orient_thin", n[0] > 0 and "0.05" in how, f"normal {n.round(3).tolist()}, {how}")
+    except ChainError as e:
+        check("orient_thin", False, f"error: {e}")
+    # the same portal listed the other way round in the .prt: the same normal must come out
+    n2 = prt_normal_into(sq[::-1], 2, 1, 2)
+    check("orient_reversed_winding", np.allclose(n, n2), f"normal {n2.round(3).tolist()}")
+    # a winding whose order disagrees with the BSP must stop the run
+    try:
+        orient(sq, 1, 2, -n, slab)
+        check("orient_disagrees", False, "no error")
+    except ChainError as e:
+        check("orient_disagrees", True, f"error: {e}")
+    # probes that never land in the two clusters must stop the run too
+
+    def solid(p):
+        return -1
+    try:
+        orient(sq, 1, 2, n, solid)
+        check("orient_unresolved", False, "no error")
+    except ChainError as e:
+        check("orient_unresolved", True, "error: no offset settles it")
+    # a non-convex winding is refused
+    arrow = np.array([[0, 0, 0], [0, 2, 0], [0, 1, 1], [0, 2, 2], [0, 0, 2]], dtype=float)
+    check("nonconvex", not is_convex(arrow) and is_convex(sq), "the arrow is refused, the square kept")
+    print(f"selftest: {sum(results)} of {len(results)} pass")
+    return 0 if all(results) else 1
+
+
+# ---------------------------------------------------------------------------------------------
+
+def analyse(polys, seq, bsp, args):
+    print(f"chain of {len(polys)} portals: clusters {' '.join(map(str, seq))}")
+    print(f"portals (file order): {' '.join(str(i) for _p, _n, i in polys)}")
+    kw = {"max_lps": args.max_lps, "slope": args.slope}
+    res = best_line(polys, **kw)
+    if res["found"]:
+        A, d = res["A"], res["d"] / np.linalg.norm(res["d"])
+        s = [((p.mean(axis=0) - A) @ d) for p, _n, _i in polys]
+        P, Q = A + d * (min(s) - 1), A + d * (max(s) + 1)
+        print(f"LINE through the whole chain: t {res['t']:.4g}, point {A.round(3).tolist()}, direction "
+              f"{d.round(6).tolist()}; inside every portal by at least {verify(A, d, polys):.4g}; "
+              f"segment {P.round(2).tolist()} -> {Q.round(2).tolist()} "
+              f"{'runs through solid' if bsp.segment_in_solid(tuple(P), tuple(Q)) else 'stays out of solid leaves'}")
+    else:
+        print(f"no line through the whole chain; best t at a cell centre {res['t']:.4g}")
+    if not args.no_parts and not res["found"]:
+        # where the chain closes: the longest prefix and the longest suffix that still have a line
+        N = len(polys)
+        for parts in ([(0, k) for k in range(1, N - 1)], [(k, N - 1) for k in range(N - 2, 0, -1)]):
+            for lo, hi in parts:
+                sub = polys[lo:hi + 1]
+                rp = best_line(sub, **kw)
+                print(f"  portals {lo}..{hi}: "
+                      f"{'line, t %.4g (%d LPs)' % (rp['t'], rp['lps']) if rp['found'] else describe(rp, sub)}")
+                if not rp["found"]:
+                    break
+    print(f"result: {describe(res, polys)}")
+    return 0 if res["found"] else (1 if res["bound"] <= 0 else 3)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prt", required=True)
-    ap.add_argument("--lin", required=True)
-    ap.add_argument("--bsp", required=True)
-    ap.add_argument("--start", type=int, required=True)
-    ap.add_argument("--grid", type=int, default=60)
+    ap.add_argument("--prt")
+    ap.add_argument("--lin")
+    ap.add_argument("--bsp")
+    ap.add_argument("--start", type=int)
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--max-lps", type=int, default=200000)
+    ap.add_argument("--slope", type=float, default=1000.0)
     ap.add_argument("--no-parts", action="store_true")
     args = ap.parse_args()
+    if args.selftest:
+        return selftest()
+    if None in (args.prt, args.lin, args.bsp, args.start):
+        ap.error("--prt, --lin, --bsp and --start are required (or --selftest)")
     try:
         prt = oc.read_prt(args.prt)
         frames = read_lin(args.lin)
+        if len(frames) < 2:
+            raise ChainError(f"{args.lin} holds {len(frames)} step(s); a chain needs at least 2")
         bsp = oc.Bsp(args.bsp)
+        print("orientation, per step (.prt winding order checked in the BSP):")
         polys, seq = chain_portals(prt, frames, bsp, args.start)
-    except (OSError, ValueError, IndexError) as e:
-        print(f"error: {e}", file=sys.stderr)
+        return analyse(polys, seq, bsp, args)
+    except Exception as e:  # anything after parsing is an error, never "no line"
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
-    print(f"chain of {len(polys)} portals: clusters {' '.join(map(str, seq))}")
-    print(f"portals (file order): {' '.join(str(i) for _p, _n, i in polys)}")
-    t, A, d = best_line(polys, args.grid)
-    if t > 0:
-        d = d / np.linalg.norm(d)
-        s = [((p.mean(axis=0) - A) @ d) for p, _n, _i in polys]
-        P, Q = A + d * (min(s) - 1), A + d * (max(s) + 1)
-        mg = [margin(p, n, A + d * (((p[0] - A) @ n) / (d @ n))) for p, n, _i in polys]
-        print(f"LINE through the whole chain: t {t:.4g}, point {A.round(3).tolist()}, direction "
-              f"{d.round(6).tolist()}; inside every portal by at least {min(mg):.4g}; "
-              f"segment {P.round(2).tolist()} -> {Q.round(2).tolist()} "
-              f"{'runs through solid' if bsp.segment_in_solid(tuple(P), tuple(Q)) else 'stays out of solid leaves'}")
-    else:
-        print(f"no line through the whole chain on the grid ({args.grid} steps per triangle)")
-    if not args.no_parts:
-        N = len(polys)
-        for k in range(2, N):
-            tp = best_line(polys[:k], args.grid)[0]
-            print(f"  portals 0..{k - 1}: best t {tp:.4g}")
-            if tp <= 0:
-                break
-        for k in range(2, N):
-            ts = best_line(polys[N - k:], args.grid)[0]
-            print(f"  portals {N - k}..{N - 1}: best t {ts:.4g}")
-            if ts <= 0:
-                break
-    return 0 if t > 0 else 1
 
 
 if __name__ == "__main__":
