@@ -342,6 +342,16 @@ void TouchVMFFile(void);
 extern qboolean do_extra;
 extern qboolean do_fast;
 extern qboolean do_centersamples;
+
+// -fast lays a face's samples on its luxel grid: sample j is luxel j, one for every luxel of the
+// lightmap rectangle whether the face covers it or not (its position may lie off the face), and
+// the lightmap takes the samples as they are. A brush face is lit the way a full compile does it
+// instead (#193): the samples are the cells the face reaches, clipped to it, and the lightmap is
+// their radial resampling. Only a displacement (#191) and the incremental lighting Hammer runs
+// through the DLL, which keeps its per-light values per luxel, keep the grid.
+inline bool UseFastLuxelGrid(const dface_t *f) {
+  return do_fast && (f->dispinfo != -1 || g_pIncremental);
+}
 extern int extrapasses;
 extern Vector ambient;
 extern float maxlight;

@@ -717,6 +717,10 @@ void FinalLightFace( int iThread, int facenum )
 
 	bool bDisp = ( f->dispinfo != -1 );
 
+	// -fast takes the direct light per luxel as it was sampled, without the resampling
+	// a full compile does (a brush face is resampled under -fast too, #193)
+	bool bFastGrid = UseFastLuxelGrid( f );
+
 //#define RANDOM_COLOR
 
 #ifdef RANDOM_COLOR
@@ -740,7 +744,7 @@ void FinalLightFace( int iThread, int facenum )
 		m_Green.RemoveAll();
 		m_Blue.RemoveAll();
 
-		if (!do_fast)
+		if (!bFastGrid)
 		{
 			if( !bDisp )
 			{
@@ -785,7 +789,7 @@ void FinalLightFace( int iThread, int facenum )
 			// garymct - direct lighting
 			bool baseSampleOk = true;
 
-			if (!do_fast)
+			if (!bFastGrid)
 			{
 				if( !bDisp )
 				{

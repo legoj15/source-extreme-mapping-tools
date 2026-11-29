@@ -698,6 +698,12 @@ void DumpFaces(lightinfo_t *pLightInfo, int ndxFace) {
 }
 
 //-----------------------------------------------------------------------------
+// A brush face's samples on its luxel grid: one for every luxel of the lightmap
+// rectangle, at the luxel's whole coordinate, whether the face covers it or not.
+// A brush face is lit with BuildFacesamples under -fast too (#193: the grid put
+// the cells the face does not reach beside it, in the wall or the open air, and
+// gave the lightmap point samples); this is for the incremental lighting of the
+// Hammer DLL, which keeps its per-light values per luxel (UseFastLuxelGrid).
 //-----------------------------------------------------------------------------
 bool BuildFacesamplesAndLuxels_DoFast(lightinfo_t *pLightInfo,
                                       facelight_t *pFaceLight) {
@@ -1013,7 +1019,7 @@ void CalcPoints(lightinfo_t *pLightInfo, facelight_t *pFaceLight, int ndxFace) {
   }
 
   // quick and dirty!
-  if (do_fast) {
+  if (UseFastLuxelGrid(pLightInfo->face)) {
     if (!BuildSamplesAndLuxels_DoFast(pLightInfo, pFaceLight, ndxFace)) {
       Msg("Face %d: (Fast)Error Building Samples and Luxels\n", ndxFace);
     }
@@ -2481,10 +2487,10 @@ static void AddFaceSamplesToPatches(int facenum, facelight_t *fl, int slot) {
 
   if (!bDisp) {
     // A luxel's square: the lightmap cuts the face at whole luxel coordinates (at
-    // half ones with -centersamples; -fast puts the sample on the luxel's centre
-    // the same way). A sample's area (its square clipped to the face) comes from
-    // the luxel's world area.
-    float offset = (do_fast || do_centersamples) ? 0.5f : 1.0f;
+    // half ones with -centersamples; the luxel grid -fast uses for the incremental
+    // lighting puts the sample on the luxel's centre the same way). A sample's
+    // area (its square clipped to the face) comes from the luxel's world area.
+    float offset = (UseFastLuxelGrid(f) || do_centersamples) ? 0.5f : 1.0f;
     for (int i = 0; i < fl->numsamples; i++) {
       const sample_t &s = fl->sample[i];
       Vector2D boxMaxs(s.s + offset, s.t + offset);
@@ -3416,9 +3422,14 @@ static void ClearSampleIntensities(float *pIntensity, int count) {
     pIntensity[i] = SS_NO_SAMPLE;
 }
 
+// -fast leaves the luxels beside an empty one to the gradient of their light like
+// any other: forcing them costs a sixth of its CPU time (every luxel along a
+// face's border is supersampled) and moved the lightmaps by 0.01 % of the light
+// (#193).
 static inline float LuxelGradient(float intensity, float neighbour) {
-  return (neighbour == SS_NO_SAMPLE) ? SS_EDGE_GRADIENT
-                                     : fabs(intensity - neighbour);
+  if (neighbour == SS_NO_SAMPLE)
+    return do_fast ? 0.0f : SS_EDGE_GRADIENT;
+  return fabs(intensity - neighbour);
 }
 
 //-----------------------------------------------------------------------------
