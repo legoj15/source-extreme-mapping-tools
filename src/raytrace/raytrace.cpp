@@ -507,6 +507,9 @@ void RayTracingEnvironment::Trace4Rays(
   FourVectors OneOverRayDir = rays.direction;
   OneOverRayDir.MakeReciprocalSaturate();
 
+  // how far each ray goes, before the clipping below and the traversal narrow TMax
+  const fltx4 RayLength = TMax;
+
   // now, clip rays against bounding box
   for (int c = 0; c < 3; c++) {
     fltx4 isect_min_t = MulSIMD(
@@ -668,6 +671,14 @@ void RayTracingEnvironment::Trace4Rays(
           // if the triangle is transparent
           if (tri->m_nFlags & FCACHETRI_TRANSPARENT) {
             if (pCallback) {
+              // A transparent triangle counts only where the ray goes. A big
+              // triangle can stand in a leaf the ray visits and lie beyond the
+              // end of the ray (a light between the sample and the triangle),
+              // and the plane test above does not stop at TMax (#190).
+              did_hit = AndSIMD(did_hit, CmpLtSIMD(isect_t, RayLength));
+              if (!IsAnyNegative(did_hit))
+                continue;
+
               // A ray takes a transparent triangle's alpha once. The mailbox
               // above is a 256-slot table that forgets a triangle when another
               // one with the same low bits comes along, and a triangle that
