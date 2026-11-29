@@ -27,13 +27,13 @@ Geometry (x east, y north, z up; interior bounds, 16u walls):
 
 The seam sight line: an eye of the 8u lattice at (480, y, 64) (a floor eye) and B's west side
 centroid sample (736 - 1/256, y, 40) (bspwalk lifts a sample 1/256u off its face) make a segment
-with dz/dx = -3/32 that crosses W's west side (x 512) at z = 61 - 1.1e-5, about 1.2e-4u along
+with dz/dx = -3/32 that crosses W's west side (x 512) at z = 61 - 4.6e-5, about 4.9e-4u along
 the segment from where it crosses the seam plane: inside the 1e-3u within which bspwalk ties two
 entry planes.  It runs through L from x 512 to x 528 (z 61 .. 59.5), leaves through L's nodraw
 east side into T and meets B.  Without the cover test bspwalk marks B's west side visible along
 it (a clear pair of the face pass); the d1 case is the same tie, with a curved street side.
 The mirrored case: the eye (480, 128, 56) and C's west side centroid sample (736 - 1/256, 128, 96)
-make a rising segment (dz/dx = 5/32) that crosses x 512 at z = 61 + 7.6e-5: it enters U where U's
+make a rising segment (dz/dx = 5/32) that crosses x 512 at z = 61 + 7.6e-5 (also 4.9e-4u along it from the seam plane): it enters U where U's
 drawn west side and its nodraw bottom (on L) tie, runs through U and leaves through U's nodraw east
 side into T.
 The seam plane is off the eye lattice (no eye at an odd height at any refinement level): a

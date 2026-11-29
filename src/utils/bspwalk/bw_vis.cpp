@@ -616,13 +616,12 @@ static double NearestFullOccluder( const dvec3 &o, const dvec3 &dir )
 	return best;
 }
 
-// Is p inside (or within 1e-3u of) any world brush, unshrunk? With opaqueOnly, only the opaque
-// solid ones (s_BrushRun) count.
-static bool PointInAnyBrush( const dvec3 &p, bool opaqueOnly = false )
+// Is p inside (or within 'tol' of: 1e-3u by default) any world brush, unshrunk? With opaqueOnly,
+// only the opaque solid ones (s_BrushRun) count.
+static bool PointInAnyBrush( const dvec3 &p, bool opaqueOnly = false, double tol = 1e-3 )
 {
 	if ( s_BrushBvh.nodes.empty() )
 		return false;
-	const double tol = 1e-3;
 	int stack[128];
 	int sp = 0;
 	stack[sp++] = 0;
@@ -742,58 +741,66 @@ struct DirWhy	// -traceface: how DirSegmentBlocks decided
 	bool crosses = false, viewerInSolid = false, overflow = false, drawn = false, inBrush = false;
 	double t0 = -1, entry = 0, start = 0;
 	int entering = 0, ties = 0, cluster = -1;
-	int openNodraw = 0, coveredNodraw = 0;	// tied nodraw sides with open space beyond them at the entry, and without
+	int openNodraw = 0, coveredNodraw = 0;	// tied nodraw sides crossed in their face with open space beyond, and without
+	int drawnHit = 0;						// tied drawn sides crossed in their face
 	dvec3 q;
 };
 
 // The most sides of one brush DirSegmentBlocks tells apart at the run's start; a brush with more
-// tied sides there counts each of its nodraw ones as open (the safe side).
+// tied sides there counts each of its nodraw ones as open, those past the list too: any tied
+// nodraw side then sees through, the rule before covered sides were told apart (the safe side).
 static const int DIR_TIE_MAX = 16;
 
-// Is there open space beyond nodraw side tied[a] of a world brush (s_Brush planes) at the point e
-// where the segment enters the brush, the sides tied[0 .. nt-1] all passing through e? The probe
-// stands OCC_SHRINK out from the side and OCC_SHRINK along its plane away from the other tied sides
-// (into their inner side): the open space a segment entering through this side at e would have
-// crossed. It is open when it lies in a leaf with a cluster and in no opaque brush. Where another
-// opaque brush covers the side there, a segment reaching e from open space came down the seam
-// between that brush and this brush's other tied sides, both drawn in the engine, and does not
-// enter through this side. When the other tied sides leave no direction along the plane (nearly
-// parallel to it), the side counts as open (the safe side).
-static bool DirNodrawOpen( const dvec3 &e, const int *tied, int nt, int a )
+// How far outside a brush side's other planes the segment's point on the side may lie and still
+// count as crossing the side inside its face (rounding of the crossing parameter).
+static const double DIR_FACE_TOL = 1e-5;
+// How far out from a nodraw side DirNodrawOpen looks for a brush covering it, and how close to that
+// brush the point counts as in it.
+static const double DIR_BEYOND = 1e-4;
+static const double DIR_COVER_TOL = 1e-5;
+
+// Does the segment's point x on side j of brush k (s_Brush planes) lie in that side's face: inside
+// every other plane of the brush, within DIR_FACE_TOL? Of the sides tied where the segment enters
+// the brush, those it crosses outside their face are ones it passes outside the brush (it crosses
+// them before the plane it really enters through); only the ones it crosses in their face are
+// sides it enters through (both at an exact edge).
+static bool DirCrossedInFace( int k, int j, const dvec3 &x )
 {
-	const dvec3 &nN = s_BrushPlanes[tied[a]].n;
-	dvec3 w( 0, 0, 0 );
-	for ( int b = 0; b < nt; b++ )
+	for ( int m = s_BrushOfs[k]; m < s_BrushOfs[k + 1]; m++ )
 	{
-		if ( b == a )
-			continue;
-		const dvec3 &m = s_BrushPlanes[tied[b]].n;
-		w = w - ( m - nN * DDot( m, nN ) );
+		if ( m != j && DDot( s_BrushPlanes[m].n, x ) > s_BrushPlanes[m].d + DIR_FACE_TOL )
+			return false;
 	}
-	dvec3 q = e + nN * OCC_SHRINK;
-	if ( nt > 1 )
-	{
-		const double len = DLength( w );
-		if ( len < 1e-6 )
-			return true;
-		q = q + w * ( OCC_SHRINK / len );
-	}
-	return dleafs[PointLeaf( q )].cluster >= 0 && !PointInAnyBrush( q, true );
+	return true;
+}
+
+// Is there open space beyond nodraw side j of a world brush at x, where the segment crosses the
+// side in its face? It is covered when the point DIR_BEYOND out from the side, at x, lies in an
+// opaque brush or within DIR_COVER_TOL of one: a brush resting on the side there (on
+// d1_trainstation_02 brush 73 on 74's nodraw top). A segment that reaches x from open space then
+// came down the seam between that brush and this one's tied drawn side, both drawn in the engine;
+// one that runs along the seam line itself crosses the side at the covering brush's own edge, hence
+// the tolerance (f37). Anything else is open, a gap over the side wider than DIR_BEYOND, the strip
+// a cover leaves along the side's edge (f38) and the void beyond it included (no face there either
+// way): the lenient side.
+static bool DirNodrawOpen( int j, const dvec3 &x )
+{
+	return !PointInAnyBrush( x + s_BrushPlanes[j].n * DIR_BEYOND, true, DIR_COVER_TOL );
 }
 
 // Does one-way occluder o block the view from v to p? Only when the segment runs more than
 // OCC_DEPTH through its shrunk volume, and where it came into solid on its way there it
 // came from open space through a drawn side. That entry is found by walking back from o's
-// real entry through the world brushes the segment is inside without a gap (a run): no side
-// crossed where the run starts may be a nodraw side with open space beyond it there
-// (DirNodrawOpen; a tied nodraw side is an edge: open, the safe side, unless another opaque
-// brush covers it at the entry), at least one must be drawn (unless every one is a covered
-// nodraw side: the safe side), and the point OCC_SHRINK outside them, back along the segment
-// (at most DIR_PROBE_BACK_MAX), must lie in a leaf with a cluster and in no world brush. A run
-// that starts at an open nodraw side sees through every brush in it: vbsp emits no face inside
-// solid, so a drawn side another brush covers shows nothing. Where the void lies beyond a side,
-// vbsp emits no face either. A run that reaches back to the viewer means it is in solid,
-// and sees out.
+// real entry through the world brushes the segment is inside without a gap (a run). Of the sides
+// of each brush the run starts at that the segment crosses within DIR_RUN_GAP of the start (tied),
+// those it crosses inside their own face (DirCrossedInFace; always the last one it crosses) are
+// the ones it enters through: none of them may be a nodraw side with open space beyond it there
+// (DirNodrawOpen), at least one must be drawn, and the point OCC_SHRINK outside the tied sides,
+// back along the segment (at most DIR_PROBE_BACK_MAX), must lie in a leaf with a cluster and in no
+// world brush. A run that starts at an open nodraw side sees through every brush in it: vbsp emits
+// no face inside solid, so a drawn side another brush covers shows nothing. Where the void lies
+// beyond a side, vbsp emits no face either. A run that reaches back to the viewer means it is in
+// solid, and sees out.
 // 'grow' moves the shrunk planes of the crossing test out (the #134 re-check passes
 // OCC_SHRINK less the brush's margin, RealMargin); the rest is the same.
 static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why = NULL, double grow = 0.0 )
@@ -890,8 +897,6 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 	// the sides crossed where the run starts, and the probe OCC_SHRINK outside each of
 	// them: a probe barely outside an edge's other plane would land within
 	// PointInAnyBrush's tolerance of a brush sharing that plane
-	const dvec3 e = v + u * start;
-	int drawnTies = 0;
 	double back = 0;
 	for ( int i = 0; i < n; i++ )
 	{
@@ -900,7 +905,8 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 		why->entering++;
 		int k = span[i];
 		int tied[DIR_TIE_MAX];
-		int nt = 0;
+		double tiedS[DIR_TIE_MAX];
+		int nt = 0, last = -1;
 		bool many = false;
 		for ( int j = s_BrushOfs[k]; j < s_BrushOfs[k + 1]; j++ )
 		{
@@ -913,25 +919,46 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 			{
 				why->ties++;
 				if ( nt < DIR_TIE_MAX )
+				{
+					if ( last < 0 || sj > tiedS[last] )
+						last = nt;
+					tiedS[nt] = sj;
 					tied[nt++] = j;
+				}
 				else
+				{
 					many = true;
-				drawnTies += s_BrushDrawn[j] != 0;
+					why->openNodraw += s_BrushDrawn[j] == 0;	// past the list: open, as below
+				}
 			}
 			if ( start - sj < OCC_SHRINK )
 				back = MAX( back, ( start - sj ) + OCC_SHRINK / c );
 		}
 		for ( int a = 0; a < nt; a++ )
 		{
-			if ( s_BrushDrawn[tied[a]] )
+			const int j = tied[a];
+			// past the list, every tied nodraw side is open: any one sees through (the rule before
+			// sides were told apart by where the segment crosses them)
+			if ( many )
+			{
+				if ( s_BrushDrawn[j] )
+					why->drawnHit++;
+				else
+					why->openNodraw++;
 				continue;
-			if ( many || DirNodrawOpen( e, tied, nt, a ) )
+			}
+			const dvec3 x = v + u * tiedS[a];
+			if ( a != last && !DirCrossedInFace( k, j, x ) )
+				continue;
+			if ( s_BrushDrawn[j] )
+				why->drawnHit++;
+			else if ( DirNodrawOpen( j, x ) )
 				why->openNodraw++;
 			else
 				why->coveredNodraw++;
 		}
 	}
-	why->drawn = why->openNodraw == 0 && ( drawnTies > 0 || why->coveredNodraw == 0 );
+	why->drawn = why->openNodraw == 0 && why->drawnHit > 0;
 	if ( !why->drawn )
 		return false;
 	back = MIN( back, DIR_PROBE_BACK_MAX );
@@ -2342,10 +2369,10 @@ static bool BrushHoldsAll( int b, const std::vector<dvec3> &pts )
 // also every nodraw side of a one-way occluder that one opaque brush of the s_Brush table wholly
 // covers: it holds the side's face and that face lifted OCC_SHRINK out (so the slab over it, being
 // convex). A segment then reaches the side's inside only through that brush, and its edge only
-// down the seam between that brush and the occluder's next side, where DirSegmentBlocks finds no
-// open space beyond the side (DirNodrawOpen) and the engine shows the drawn faces on both sides.
-// The fan only stops more for such a side (the face pass then decides what it no longer marks);
-// a side several brushes cover together stays nodraw (the fan lets the ray on: more marks).
+// down the seam between that brush and the occluder's next side, where the engine shows the drawn
+// faces on both sides. DirSegmentBlocks agrees: DirNodrawOpen finds that brush DIR_BEYOND out from
+// every point of the side. A side several brushes cover together, or one brush only in part, stays
+// nodraw (the fan lets the ray on: more marks; the face pass then decides).
 // Returns the sides it flags.
 static int DirFanDrawnSides()
 {
@@ -2679,12 +2706,13 @@ static void TraceSegment( int fi, const char *what, const dvec3 &a, const dvec3 
 			else if ( !why.drawn )
 				TraceF( fi, "        one-way: entered at %.4f; the solid run starts %.4f before it, at %d brush(es) through %d side(s), "
 						"%s: sees through\n", why.entry, why.entry - why.start, why.entering, why.ties,
-						why.openNodraw > 0 ? "a nodraw one with open space beyond it" : "every one a nodraw side another brush covers" );
+						why.openNodraw > 0 ? "one crossed in its face a nodraw one with open space beyond it"
+										   : "every one crossed in its face a nodraw side another brush covers" );
 			else
 				TraceF( fi, "        one-way: entered at %.4f; the solid run starts %.4f before it, at %d brush(es) through %d side(s), "
-						"none a nodraw one with open space beyond it (%d covered by another brush); "
+						"crossed in their face: %d drawn, %d nodraw another brush covers, none an open nodraw one; "
 						"probe (%.4f %.4f %.4f) cluster %d%s: %s\n", why.entry, why.entry - why.start, why.entering, why.ties,
-						why.coveredNodraw, why.q.x, why.q.y, why.q.z, why.cluster, why.inBrush ? ", inside a brush" : "",
+						why.drawnHit, why.coveredNodraw, why.q.x, why.q.y, why.q.z, why.cluster, why.inBrush ? ", inside a brush" : "",
 						blocks ? "BLOCKS" : "sides covered or facing the void, no face there" );
 		}
 	}

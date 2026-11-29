@@ -1005,6 +1005,20 @@ static void PolyClusters( int node, const EyePiece &p, std::vector<unsigned char
 			EyePiece part;
 			bool ok = side == 0 ? EyePolyClip( p, -n, -( (double)pl.dist - EYE_SPLIT_EPS ), part )
 								: EyePolyClip( p, n, (double)pl.dist + EYE_SPLIT_EPS, part );
+			// A clipped part lies inside the piece, so inside its box. EyePolyClip rebuilds the part
+			// from the planes alone, and a piece with no width (two of its planes facing each other
+			// on one line, as a column peeled down to a sheet has) is not bounded along that line by
+			// its planes: the rebuilt part then reaches thousands of units past the piece (on
+			// d1_trainstation_02 a 6u sheet over static prop node 29219 gave a part out to x -6317,
+			// which put a far corner in eye cluster 7's region with no sample there and kept 58 faces
+			// visible untested). Such a side goes on as a point set like a side that does not build:
+			// that set is the piece's own vertices and edge crossings, so no eye position is lost.
+			if ( ok )
+			{
+				const double tol = 1e-3;
+				for ( int a = 0; a < 3 && ok; a++ )
+					ok = part.mins[a] >= p.mins[a] - tol && part.maxs[a] <= p.maxs[a] + tol;
+			}
 			if ( ok )
 			{
 				PolyClusters( dn.children[side], part, clusters );
@@ -4560,15 +4574,14 @@ static void BuildFallColumns( const PlayerProfile &profile, const WalkGraph &gra
 			// (seeds, teleport destinations, ladders) are no slide node, so
 			// their top stays their own. It never jumps (FallGain), as the arc
 			// pass's walk-off arcs have it. A slide top can be under the slide's
-			// bottom: one reached from a lower slide within a step keeps that
-			// slide's level (slide to slide carries no rise), and the fall starts
-			// there, not at the bottom. (The arc pass's NodeTop lifts such a level
-			// to the bottom, so that its walk-off arcs have a launch point on the
-			// node; a fall column needs none.)
+			// bottom (one reached from a lower slide within a step keeps that
+			// slide's level): the fall then starts at the bottom, as the arc
+			// pass's NodeTop has it, since a player who steps onto the slide
+			// can stand that high.
 			double top = A.maxs.z;
 			const bool walkOff = A.slide && !SlideClimbAllowed();
 			if ( walkOff && i < (int)graph.slideTop.size() )
-				top = graph.slideTop[i] > -1e29f ? (double)graph.slideTop[i] : A.mins.z;	// no level yet: its bottom, as before
+				top = MAX( (double)graph.slideTop[i], A.mins.z );	// under its bottom: at its bottom
 			AddFallLaunch( A.mins.x, A.mins.y, A.maxs.x, A.maxs.y, top, -1, i, 0.0, A.mins.z, A.maxs.z + eyeTop, walkOff );
 		}
 	}
