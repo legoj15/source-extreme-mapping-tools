@@ -11,12 +11,14 @@
 //=============================================================================//
 
 #include <algorithm>
+#include <atomic>
 #include <queue>
 #include <set>
 #include <unordered_map>
 #include "cmdlib.h"
 #include "bsplib.h"
 #include "threads.h"
+#include "pacifier.h"
 #include "tier0/threadtools.h"
 #include "mathlib/mathlib.h"
 #include "bw_walk.h"
@@ -509,11 +511,40 @@ static void CleanWinding( DWinding &w )
 static ThreadWorkerFn s_pBatchFn;
 static int s_nBatchItems, s_nBatchSize;
 
+// The progress of the RunThreadsBatched call running now, for a watchdog on another thread
+// (BatchedProgressGet): items finished, per thread the item it is on and since when, and the
+// thread time spent in items since the last BatchedBusyTake. The dispatch-driven pacifier bar
+// reaches its end when the last block is handed out, not when it is done, so a long last item
+// would otherwise look like a finished step.
+struct alignas( 64 ) BatchThreadSlot
+{
+	std::atomic<int> item;			// the item it is on, or -1
+	std::atomic<double> since;		// Plat_FloatTime() when it started that item
+	std::atomic<double> busy;		// seconds in items, summed until BatchedBusyTake
+	BatchThreadSlot() : item( -1 ), since( 0.0 ), busy( 0.0 ) {}
+};
+static BatchThreadSlot s_BatchSlots[MAX_TOOL_THREADS + 1];
+static std::atomic<long long> s_BatchDone( 0 ), s_BatchTotal( 0 );
+static std::atomic<ThreadWorkerFn> s_BatchFnLive( (ThreadWorkerFn)NULL );
+static std::atomic<bool> s_BatchBarOpen( false );
+static bool s_bBatchQuiet;
+
 static void BatchWorker( int iThread, int block )
 {
 	int end = MIN( s_nBatchItems, ( block + 1 ) * s_nBatchSize );
+	BatchThreadSlot &slot = s_BatchSlots[MIN( MAX( iThread, 0 ), MAX_TOOL_THREADS )];
+	const double t0 = Plat_FloatTime();
+	double t = t0;
 	for ( int i = block * s_nBatchSize; i < end; i++ )
+	{
+		slot.since.store( t, std::memory_order_relaxed );
+		slot.item.store( i, std::memory_order_relaxed );
 		s_pBatchFn( iThread, i );
+		t = Plat_FloatTime();
+	}
+	slot.item.store( -1, std::memory_order_relaxed );
+	slot.busy.store( slot.busy.load( std::memory_order_relaxed ) + ( t - t0 ), std::memory_order_relaxed );
+	s_BatchDone.fetch_add( end - block * s_nBatchSize, std::memory_order_relaxed );
 }
 
 void RunThreadsBatched( int count, ThreadWorkerFn fn )
@@ -525,8 +556,67 @@ void RunThreadsBatched( int count, ThreadWorkerFn fn )
 	s_nBatchSize = MAX( 1, MIN( 1024, count / ( threads * 64 ) ) );
 	s_nBatchItems = count;
 	s_pBatchFn = fn;
+	s_BatchDone.store( 0 );
+	s_BatchTotal.store( count );
+	s_BatchFnLive.store( fn );
+	if ( !s_bBatchQuiet )
+		s_BatchBarOpen.store( true );
 	RunThreadsOnIndividual( ( count + s_nBatchSize - 1 ) / s_nBatchSize, false, BatchWorker );
+	s_BatchFnLive.store( (ThreadWorkerFn)NULL );
 	s_pBatchFn = NULL;
+}
+
+bool BatchedProgressGet( BatchedProgress &out )
+{
+	out.fn = s_BatchFnLive.load();
+	out.done = s_BatchDone.load( std::memory_order_relaxed );
+	out.total = s_BatchTotal.load( std::memory_order_relaxed );
+	out.inFlight = 0;
+	out.oldestItem = -1;
+	out.oldestThread = -1;
+	out.oldestAge = 0;
+	if ( !out.fn )
+		return false;
+	const double now = Plat_FloatTime();
+	for ( int t = 0; t <= MAX_TOOL_THREADS; t++ )
+	{
+		const int item = s_BatchSlots[t].item.load( std::memory_order_relaxed );
+		if ( item < 0 )
+			continue;
+		out.inFlight++;
+		const double age = now - s_BatchSlots[t].since.load( std::memory_order_relaxed );
+		if ( out.oldestItem < 0 || age > out.oldestAge )
+		{
+			out.oldestItem = item;
+			out.oldestThread = t;
+			out.oldestAge = age;
+		}
+	}
+	return true;
+}
+
+double BatchedBusyTake()
+{
+	double s = 0;
+	for ( int t = 0; t <= MAX_TOOL_THREADS; t++ )
+		s += s_BatchSlots[t].busy.exchange( 0.0, std::memory_order_relaxed );
+	return s;
+}
+
+bool BatchedBarTake()
+{
+	return s_BatchBarOpen.exchange( false );
+}
+
+bool BatchedBarOpen()
+{
+	return s_BatchBarOpen.load();
+}
+
+void BatchedQuiet( bool quiet )
+{
+	s_bBatchQuiet = quiet;
+	SuppressPacifier( quiet );
 }
 
 // The prism over face f of polytope q: the face's in-plane edge planes plus a

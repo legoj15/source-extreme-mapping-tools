@@ -24,7 +24,28 @@ static std::atomic<unsigned long long> s_StoreIds( 0 );
 size_t EyeTileData::Bytes() const
 {
 	return sizeof( *this ) + xyz.capacity() * sizeof( float ) + source.capacity() + groupCl.capacity() * sizeof( int ) +
-		   groupOfs.capacity() * sizeof( int );
+		   groupOfs.capacity() * sizeof( int ) + ( chunkBox.capacity() + superBox.capacity() ) * sizeof( float );
+}
+
+void EyeChunkBoxes( const float *xyz, int n, int size, std::vector<float> &out )
+{
+	out.assign( (size_t)( ( n + size - 1 ) / size ) * 6, 0.0f );
+	for ( int k = 0; k * size < n; k++ )
+	{
+		float *b = &out[(size_t)k * 6];
+		b[0] = b[1] = b[2] = FLT_MAX;
+		b[3] = b[4] = b[5] = -FLT_MAX;
+		const int end = MIN( n, ( k + 1 ) * size );
+		for ( int i = k * size; i < end; i++ )
+		{
+			const float *p = &xyz[(size_t)i * 3];
+			for ( int a = 0; a < 3; a++ )
+			{
+				b[a] = MIN( b[a], p[a] );
+				b[3 + a] = MAX( b[3 + a], p[a] );
+			}
+		}
+	}
 }
 
 int EyeTileData::ClusterOf( int i ) const
@@ -150,6 +171,8 @@ const EyeTileData &EyeStore::Pin( int tile )
 			EyeTileData *d = new EyeTileData;
 			double t0 = Plat_FloatTime();
 			m_gen( m_ctx, tile, *d );
+			EyeChunkBoxes( d->xyz.data(), d->Count(), EYE_BOX_CHUNK, d->chunkBox );
+			EyeChunkBoxes( d->xyz.data(), d->Count(), EYE_BOX_SUPER, d->superBox );
 			// only this thread makes the tile now, so 'generated' cannot change under it
 			const bool first = !s.generated.load();
 			float box[6];

@@ -27,10 +27,19 @@
 #include "bw_vis.h"
 
 // One generated tile.
+// The sample chunks a tile keeps boxes of (EyeTileData::chunkBox, superBox): samples [k * size,
+// (k + 1) * size) of the tile, the last one short.
+static const int EYE_BOX_CHUNK = 64;
+static const int EYE_BOX_SUPER = 1024;
+
 struct EyeTileData
 {
 	std::vector<float> xyz;				// 3 per sample
 	std::vector<unsigned char> source;	// EyeSource per sample
+	// per EYE_BOX_CHUNK and per EYE_BOX_SUPER samples: the exact box of their float positions (min x y z,
+	// max x y z), filled by EyeStore::Pin when it makes the tile, so a pass can decide a stretch of
+	// samples by a box without reading them (bw_vis.cpp, the window sweep's MirrorRunChunks)
+	std::vector<float> chunkBox, superBox;
 	std::vector<int> groupCl;			// per group: its cluster, ascending (-1 first)
 	std::vector<int> groupOfs;			// per group: its first sample; groupCl.size() + 1 entries
 	long long made;						// generator: samples made before the dedupe
@@ -44,6 +53,9 @@ struct EyeTileData
 	// the cluster of sample i
 	int ClusterOf( int i ) const;
 };
+
+// The exact boxes of the n float positions at xyz in chunks of 'size' (6 floats each, the last chunk short).
+void EyeChunkBoxes( const float *xyz, int n, int size, std::vector<float> &out );
 
 // Fills 'out' with tile 'tile' (out arrives empty). Called from any thread, for
 // different tiles at once; never under a lock of the store.

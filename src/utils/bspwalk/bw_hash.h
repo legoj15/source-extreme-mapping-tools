@@ -17,6 +17,24 @@
 
 // RunThreadsOnIndividual in blocks (bw_walk.cpp).
 void RunThreadsBatched( int count, ThreadWorkerFn fn );
+// The RunThreadsBatched call running now, read from any thread (a watchdog): its worker, items
+// finished of its total, and of the items in flight the one running longest. False (fn NULL)
+// when no call is running.
+struct BatchedProgress
+{
+	ThreadWorkerFn fn;
+	long long done, total;
+	int inFlight, oldestItem, oldestThread;
+	double oldestAge;
+};
+bool BatchedProgressGet( BatchedProgress &out );
+// Thread seconds spent in RunThreadsBatched items since the last call (summed over threads).
+double BatchedBusyTake();
+// Has a RunThreadsBatched call drawn a pacifier bar that no newline has closed yet? Take clears it.
+bool BatchedBarTake();
+bool BatchedBarOpen();
+// No pacifier bar (and no open-bar mark) for the RunThreadsBatched calls made until it is turned off.
+void BatchedQuiet( bool quiet );
 
 //-----------------------------------------------------------------------------
 // Uniform XY hash, in levels (cell 64u * 4^L) so a 30000u brush does not fill

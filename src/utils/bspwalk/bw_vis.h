@@ -535,7 +535,7 @@ struct VisStats
 	int claimedMirrorPicks, claimedMirrorPicksCube;
 	int claimedSolidView, claimedSolidViewCube;
 	int cappedKept;					// faces past the cap kept visible untested (-eyeconfirm 0: nothing to sweep with)
-	long long sweepEyes;			// eyes the sweeps paired
+	long long sweepEyes;			// eyes the candidate sweeps paired, and the kept eyes of a capped-mirror sweep's paired runs
 	long long sweepListed;			// clear pairs the sweep kernel listed for the CPU re-check (#114)
 	long long sweepDropped;			// ... and those its one-way filter dropped as surely blocked instead (#141)
 	double tFaceClusters;			// BuildFaceClusters, all of it
@@ -702,8 +702,12 @@ int BwVis_DispMirrorPairs( const dvec3 &mins, const dvec3 &maxs, double tol, con
 // window test (MirrorPairInWindow, its expressions). Returns the scenes that differ; skipped: runs
 // left unpaired before the last paired one (their kept eyes still counted for the ranks), all: of
 // them those whose box keeps every eye, counted: those counted eye by eye, fronted: those that take
-// the mirror's count; paired: pairs in the window (each must be > 0 for the test to cover its branches).
-int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &counted, long long &fronted, long long &paired );
+// the mirror's count; paired: pairs in the window; eyesOut: kept eyes of paired runs left unpaired by
+// a chunk's box (EYE_BOX_CHUNK and the 1024-eye chunks) or MirrorEyeMayPass; chunksOut: chunks of paired runs their box took
+// without pairing (each must be > 0 for the test to cover its branches); linScenes: the scenes whose
+// window test was the linear one (MirrorLinSetup), the others' the hull test.
+int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &counted, long long &fronted, long long &paired,
+								long long &eyesOut, long long &chunksOut, int &linScenes );
 
 // A world brush that blocks sight: CONTENTS_SOLID without WINDOW / GRATE / TRANSLUCENT /
 // water contents (bw_vis.cpp; bw_cubemap.cpp uses it for its rays).
