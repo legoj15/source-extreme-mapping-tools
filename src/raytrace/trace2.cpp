@@ -311,7 +311,10 @@ inline void RayTracingEnvironment::FlushStreamEntry(RayStream &s,int msk)
 	fltx4 scl=ReciprocalSaturateSIMD(tmax);
 	s.PendingRays[msk].direction*=scl;					// normalize
 	RayTracingResult tmpresult;
-	Trace4Rays(s.PendingRays[msk],Four_Zeros,tmax,msk,&tmpresult);
+	// through the dispatcher: a group sharing signs can still hold a ray with no
+	// component along the shared shear axis, which the watertight edge test
+	// cannot take (#173); the dispatcher traces such rays apart
+	Trace4Rays(s.PendingRays[msk],Four_Zeros,tmax,&tmpresult);
 	// now, write out results
 	for(int r=0;r<4;r++)
 	{

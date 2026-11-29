@@ -1040,17 +1040,23 @@ float FormFactorPolyToDiff(CPatch *pPolygon, CPatch *pDifferential) {
     VectorNormalize(vVector1);
     VectorNormalize(vVector2);
     CrossProduct(vVector1, vVector2, vGammaVector);
-    // The length of the cross product of two unit vectors is the sine of the
-    // angle between them: at most 1 in exact arithmetic, a few float steps
-    // over 1 some of the time when the two are at a right angle (the
-    // normaliser is a reciprocal square root estimate). The stock code returned
-    // 0 for the whole polygon then, and MakeTransfer drops a pair whose form
-    // factor is 0: a patch lost a near neighbour to the last float bit (#181).
-    // Clamped instead: asin needs at most 1, and 1 is the right angle's sine.
+    // The angle the edge subtends, from the sine (the length of the cross
+    // product of the two unit vectors) and the cosine (their dot product).
+    // The stock code took asin of the sine alone, which gives the angle only
+    // up to 90 degrees and 180 minus the angle above it. An edge subtends more
+    // than 90 degrees whenever the patch that gathers is nearer to the edge
+    // than half its length, which is the normal case beside a corner or a
+    // small patch next to a big one: the form factor came out 0.3 to 2.3 % too
+    // small on the comparison maps, 3.5 % of the lightmaps beside small
+    // geometry (#182). atan2 of the two is the true angle everywhere. It also
+    // takes a sine a few float steps over 1, which the normaliser (a
+    // reciprocal square root estimate) gives at a right angle some of the
+    // time, so no clamp is needed to keep the pair (the stock code returned 0
+    // for the whole polygon then, and MakeTransfer drops a pair whose form
+    // factor is 0: #181).
     float flSinAlpha = VectorNormalize(vGammaVector);
-    if (flSinAlpha > 1.0f)
-      flSinAlpha = 1.0f;
-    vGammaVector *= asin(flSinAlpha);
+    float flCosAlpha = DotProduct(vVector1, vVector2);
+    vGammaVector *= atan2f(flSinAlpha, flCosAlpha);
 
     flFormFactor += DotProduct(vGammaVector, pDifferential->normal);
   }

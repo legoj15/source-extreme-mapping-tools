@@ -32,6 +32,7 @@ public:
 	// Patches.
 	bool InitPatch( int iPatch, int iParentPatch, int iChild, Vector *pPoints, int *pIndices, float &flArea );
 	bool InitParentPatch( int iPatch, Vector *pPoints, float &flArea );
+	int GetPatchUVCorners( int iPatch, Vector2D *pUV );
 	float CreateParentPatches( void );
 	void CreateChildPatches( int iParentPatch, int nLevel );
 	void CreateChildPatchesFromRoot( int iParentPatch, int *pChildPatch );

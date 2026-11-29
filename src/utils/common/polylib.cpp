@@ -17,13 +17,15 @@
 
 #ifdef VRAD
 // VRAD cuts every lightmap sample and every radiosity patch out of a face's winding with this
-// file, and whether a sample that only touches a patch's edge lights that patch is decided by
-// comparing the results to the last bit (AddSampleToPatch). Under /fp:fast with /arch:AVX2 the
-// compiler fuses multiply-adds and reorders sums here; the points then come out a float step
-// away from the stock compiler's and whole rows of such ties fall the other way (1 % of the
-// first bounce's light on a grid-built room, #178). With strict arithmetic in this file every
-// patch gets the stock compiler's light (892 of 892 and 1,120 of 1,120 patches on the two rooms
-// it was measured on). VBSP and VVIS compile this file as before: their output is not touched.
+// file. Under /fp:fast with /arch:AVX2 the compiler fuses multiply-adds and reorders sums here;
+// the sample centres and patch corners then come out a float step away from the stock compiler's.
+// That used to decide which patches took a sample that only touched their edge, whole luxel rows at
+// a time (1 % of the first bounce's light on a grid-built room, #178); a patch now takes the part of
+// the sample's square that lies inside it (#180), so no result hangs on such a tie any more. The
+// strict arithmetic stays because it keeps the samples' positions and areas, and with them the
+// direct light of every sample, the stock compiler's to the last bit, which the comparison tests
+// measure the reference against (#178: 892 of 892 and 1,120 of 1,120 patch lights equal, CPU times
+// unchanged). VBSP and VVIS compile this file as before: their output is not touched.
 // The pragmas stand after the includes, which is the placement that was measured: the functions
 // defined below are strict, the inline helpers the headers above define (DotProduct, VectorMA)
 // are strict only where they are inlined into one: measured on the release build, where they are.

@@ -599,6 +599,10 @@ public:
   virtual void GetDispSurfNormal(int ndxFace, Vector &pt, Vector &ptNormal,
                                  bool bInside) = 0;
   virtual void GetDispSurf(int ndxFace, CVRADDispColl **ppDispTree) = 0;
+  // The corners of one of a displacement face's patches in the displacement's
+  // (u, v) square (both 0..1): 4 for the whole-surface patch, 3 for the triangles
+  // below it, 0 when they cannot be worked out. pUV has room for 4.
+  virtual int GetPatchUVCorners(int ndxFace, int ndxPatch, Vector2D *pUV) = 0;
 
   // bsp tree functions
   virtual bool ClipRayToDisp(DispTested_t &dispTested, Ray_t const &ray) = 0;

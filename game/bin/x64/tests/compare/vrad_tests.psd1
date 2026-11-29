@@ -14,17 +14,24 @@
 #                         difference only printed a warning under -SkipVisualCheck).
 #   RefCpuLightmapThreshold - image_compare.py lightmaps --threshold for the SDK reference against our CPU build
 #   CpuGpuLightmapThreshold - the same for our CPU build against -cuda
-#                         Both are the percent of decoded light that may differ, set 2026-11-27 from
-#                         vrad_noise_floor.ps1. Since #174 our CPU and GPU builds give the same lightmap
-#                         on every run (their noise is 0.0000 on every map), so CPU vs GPU is one
+#                         Both are the percent of decoded light that may differ, set 2026-11-28 from
+#                         vrad_noise_floor.ps1 (-Runs 2). Since #174 our CPU and GPU builds give the same
+#                         lightmap on every run (their noise is 0.0000 on every map), so CPU vs GPU is one
 #                         number per map on a given machine: the limit is 0.005 to 0.01 where the two
-#                         agree, and where a known difference stands, its figure plus a margin and the
-#                         issue that tracks it, so the test still fails when it gets worse. The stock
-#                         reference still differs from run to run (it has the uninitialised reads #174
-#                         removed here), so the reference limits are about three times the largest figure
-#                         seen. A change to the CPU ray tracer can move its result by 0.05 to 0.13 with no
-#                         change to the lighting (#173): if a limit trips after one, measure with
-#                         vrad_noise_floor.ps1 before touching a number.
+#                         agree, and where a known difference stands, its figure plus a margin, so the
+#                         test still fails when it gets worse. The reference limits are known-difference
+#                         limits: since the owner's decision of 2026-11-28 our CPU (and so -cuda) differs
+#                         from the SDK's vrad.exe on purpose where the stock compiler is wrong (#182 the
+#                         near-patch form factor, #172 a transparent triangle's alpha counted twice,
+#                         #180 the patch's first-bounce light, #173 the ray-triangle test; the list is
+#                         docs/known_issues/vrad_rtx_active_bugs.md section 3). Each such limit is the
+#                         figure measured after the change plus a quarter, and the comment of the test
+#                         names the fix that moved it. The stock reference still differs a little from run
+#                         to run (it has the uninitialised reads #174 removed here), which a quarter covers
+#                         at these figures; where there is no known difference the limit is still about
+#                         three times the largest figure seen. A limit that trips after a change to the code
+#                         is a result to look at (the list above, then the per-face comparison, see
+#                         section 2 of the same document), not a number to raise.
 #   ArchiveSuffix       - Subfolder suffix in tests\out\logs\
 #   Groups              - Array of group tags for -Group selection (optional)
 
@@ -46,7 +53,12 @@
         TimeoutMultiplier = 2.5
         RefCpuTolerance  = 1.0
         CpuGpuTolerance = 8.0
-        RefCpuLightmapThreshold = 0.05
+        # Reference against CPU: 0.0074 before the series; 0.0253 with the near-patch form factor (#182), 0.0234
+        # (#172), 0.0368 with the patch's mean light (#180), 0.0300 with the watertight ray test (#173).
+        # CPU against GPU stands at 0.0060 (0.0014 before #173): the tie rule of the new edge test (docs section 3,
+        # item 4) matches the hardware on every tie of validation_radiosity but not on all of this map's; with the
+        # opposite convention this map is at 0.0000 and radiosity at 0.0918.
+        RefCpuLightmapThreshold = 0.04
         CpuGpuLightmapThreshold = 0.01
         ArchiveSuffix     = "quick"
         Groups            = @("core")
@@ -57,12 +69,12 @@
         TimeoutMultiplier = 2.0
         RefCpuTolerance  = 0.5
         CpuGpuTolerance = 0.5
-        # CPU vs GPU stands at 0.074, all of it the CPU's: under this map's 45-degree sun its tracer lets
-        # sun rays that land on a seam between two sky triangles through, and darkens the luxels at
-        # face edges (#173; the stock compiler does the same). With the sun at pitch -44 the two
-        # paths agree to 0.0000.
-        RefCpuLightmapThreshold = 0.1
-        CpuGpuLightmapThreshold = 0.1
+        # Reference against CPU: 0.0125 before the series; 0.0562 with the near-patch form factor (#182), 0.0571 (#172),
+        # 0.1228 with the patch's mean light (#180), 0.1694 to 0.1724 with the watertight ray test (#173: the sky
+        # leak of the stock tracer is gone). CPU against GPU: 0.0741 before #173, 0.0173 with the watertight test; what
+        # is left is broad and small (about 5 units of 255 on many luxels), not on edges, and not yet explained.
+        RefCpuLightmapThreshold = 0.22
+        CpuGpuLightmapThreshold = 0.03
         ArchiveSuffix     = "props"
         Groups            = @("props")
     }
@@ -72,9 +84,12 @@
         TimeoutMultiplier = 1.5
         RefCpuTolerance  = 0.5
         CpuGpuTolerance = 0.5
-        # CPU vs GPU stands at 0.040: the same CPU leak as on props (#173), 0.0000 at pitch -44
-        RefCpuLightmapThreshold = 0.05
-        CpuGpuLightmapThreshold = 0.06
+        # Reference against CPU: 0.0133 before the series; 0.2942 with the near-patch form factor (#182), 0.2905 (#172),
+        # 0.7124 with the patch's mean light (#180: the stock rule sends 2 to 3 % too much light out of shadow edges,
+        # validation_radiosity has hard shadows everywhere), 0.7413 to 0.7419 with the watertight ray test (#173).
+        # CPU against GPU: 0.0403 before #173 (the stock tracer let the 45-degree sun through the sky's seams), 0.0000 now.
+        RefCpuLightmapThreshold = 0.93
+        CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "radiosity"
         Groups            = @("core")
     }
@@ -84,7 +99,9 @@
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 1.0
         CpuGpuTolerance = 0.2
-        RefCpuLightmapThreshold = 0.02
+        # Reference against CPU: 0.0001 before the series; 0.0036 with the near-patch form factor (#182), 0.1555 with the
+        # patch's mean light (#180: bounce light out of the shadow edges of this indoor map).
+        RefCpuLightmapThreshold = 0.2
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "supersampling_indoors"
         Groups            = @("supersampling")
@@ -106,9 +123,11 @@
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 3
         CpuGpuTolerance = 5
-        # CPU vs GPU stands at 0.100: the CPU counts a transparent triangle's alpha more than once (#172)
-        RefCpuLightmapThreshold = 0.03
-        CpuGpuLightmapThreshold = 0.12
+        # Reference against CPU: 0.0073 before the series; 0.0939 once a transparent triangle's alpha counts once per ray (#172:
+        # the stock compiler's texture shadows are the darker ones). CPU against GPU: 0.0998 before #172, 0.0003 with
+        # it, 0.0002 with the watertight ray test (#173).
+        RefCpuLightmapThreshold = 0.12
+        CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "props_textureshadows"
         Groups            = @("props")
     }
@@ -129,7 +148,9 @@
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 3
         CpuGpuTolerance = 0.2
-        RefCpuLightmapThreshold = 0.005
+        # Reference against CPU: 0.0000 before the series; 0.0010 with the near-patch form factor (#182), 0.2121 with the
+        # patch's mean light (#180: the grid's shadow lines make hard shadow edges everywhere).
+        RefCpuLightmapThreshold = 0.27
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "gridlines"
         Groups            = @("core")
@@ -165,7 +186,10 @@
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 3
         CpuGpuTolerance = 0.2
-        RefCpuLightmapThreshold = 0.005
+        # Reference against CPU: 0.0015 before the series; 0.1243 with the near-patch form factor (#182: a room built
+        # on the grid is all corners), 0.4379 with the patch's mean light (#180: the pillar's shadow edge, the case the
+        # stock rule gets most wrong).
+        RefCpuLightmapThreshold = 0.55
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "bounce_shadow"
         Groups            = @("core")
@@ -185,7 +209,9 @@
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 3
         CpuGpuTolerance = 0.2
-        RefCpuLightmapThreshold = 0.005
+        # Reference against CPU: 0.0002 before the series; 0.0292 with the near-patch form factor (#182), 0.0827 with the
+        # patch's mean light (#180).
+        RefCpuLightmapThreshold = 0.11
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "bump_sky"
         Groups            = @("core")
@@ -223,7 +249,9 @@
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 3
         CpuGpuTolerance = 0.2
-        RefCpuLightmapThreshold = 0.005
+        # Reference against CPU: 0.0001 before the series; 0.0050 with the near-patch form factor (#182), 0.0108 with the
+        # patch's mean light (#180, worked out in the displacement's (u, v) square).
+        RefCpuLightmapThreshold = 0.014
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "disp_bump"
         Groups            = @("core")
@@ -239,17 +267,20 @@
         # 0.0169 % of the decoded light here and 0.0319 % under the sky ambient alone (#175). With
         # the groups uploaded the two are at 0.0001 %. Any curved wall with a bump-mapped
         # material is this case.
-        # The stock compiler against our CPU stands at 0.0233 % (two stock runs differ by 0.0001):
-        # on slanted faces a sample's centre lands on a patch's edge or one float step past it, and
-        # the neighbouring patch takes or drops the sample on that bit, differently in the two
-        # builds (#183; 2.9 % on the slab's underside, which only bounced light reaches). Direct
-        # light is identical.
+        # The stock compiler against our CPU stood at 0.0233 % (two stock runs differ by 0.0001) until
+        # the patch's first-bounce light became the mean over the patch (#180): on slanted faces a
+        # sample's centre landed on a patch's edge or one float step past it, and the neighbouring
+        # patch took or dropped the sample on that bit, differently in the two builds (#183; 2.9 % on
+        # the slab's underside, which only bounced light reaches). Direct light is identical.
         MapName           = "validation_vrad_barrel"
         ExtraArgs         = @()
         TimeoutMultiplier = 3.0
         RefCpuTolerance  = 3
         CpuGpuTolerance = 0.2
-        RefCpuLightmapThreshold = 0.03
+        # Reference against CPU: 0.0233 before the series; 0.0430 with the near-patch form factor (#182), 0.0653 with the
+        # patch's mean light (#180: the sample-to-patch tie of #183 is gone, what stands is the rule's own difference
+        # from the stock one), 0.0657 with the watertight ray test (#173).
+        RefCpuLightmapThreshold = 0.083
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "barrel_bump"
         Groups            = @("core")
