@@ -32,7 +32,11 @@ bound is <= 0, and is split in four otherwise. Up to four start portals are trie
 R^2) first, with growing budgets; any of them settles it. The last line says which result it is: a line;
 no line, every point of k0 ruled out (exact up to floating point and the LP's 1e-7 tolerance);
 or no line found within the budgets (see --max-lps), with the largest t a missed line could have and the
-smallest cell reached. For a chain with no line, every prefix and suffix is tried too, to show
+smallest cell reached. An LP the solver does not finish leaves its cell unknown (never ruled out),
+so a cell still unknown when the search stops makes the result "not ruled out". When no portal
+lies wholly off k0's plane, |d| <= --slope is an assumption, and "every point ruled out" then
+holds only for lines steeper than that (exit 3, not 1). A line found is printed with the segment
+from its first portal crossing to its last and whether that segment touches a solid leaf. For a chain with no line, every prefix and suffix is tried too, to show
 where the chain closes. --selftest runs synthetic chains for the line search and the checks.
 
 Usage:
@@ -46,8 +50,10 @@ Usage:
   --slope    bound on |d| (d . n0 = 1) for a start portal no other portal lies off
   --no-parts only the whole chain, not every prefix and suffix
 
-Exit code: 0 a line was found through the whole chain, 1 no line (every start point ruled out),
-3 no line found but the search stopped first, 2 an input error or a chain that cannot be checked
+Exit code: 0 a line was found through the whole chain, 1 no line (every start point ruled out,
+with |d| bounded from the geometry), 3 no line found but not ruled out (the search stopped
+first, an LP failed on a cell it could not split further, or the start point was ruled out only
+within the assumed --slope), 2 an input error or a chain that cannot be checked
 (fewer than 2 portals, a non-convex portal, an orientation the BSP does not confirm);
 --selftest: 0 all pass, 1 not. Needs numpy and scipy. Used for #189 (docs/vvis_mergeflow.md).
 """
@@ -283,24 +289,44 @@ def best_line(polys, max_lps=200000, rho_min=1e-7, slope=None, starts=4):
     """Any line through every polygon? Searches from up to `starts` start portals (the cheapest
     by area times R^2 first) with growing budgets, 1,000 LPs each, then 10,000, then max_lps:
     a line found or every point ruled out from any start portal settles it. Otherwise the
-    attempt with the smallest bound is returned. The dict is search_from's, with lps the total."""
+    attempt with the smallest bound is returned. The dict is search_from's, with lps and lp_failed
+    the totals over every attempt."""
     if len(polys) < 2:
         raise ChainError(f"a chain of {len(polys)} portal(s) has nothing to test")
     Rs = [slope_bound(polys, k) for k in range(len(polys))]
     order = sorted(range(len(polys)),
                    key=lambda k: polygon_area(polys[k][0]) * (Rs[k] or float(slope or 1000.0)) ** 2)[:starts]
-    total, best = 0, None
+    total, failed, best, assumed = 0, 0, None, None
+    any_exact = any(Rs[k] is not None for k in order)
     for budget in sorted({min(1000, max_lps), min(10000, max_lps), max_lps}):
         for k0 in order:
+            if assumed is not None and Rs[k0] is None:
+                continue  # an assumed-slope proof is in hand; only an exact one adds anything
             res = search_from(polys, k0, Rs[k0], budget, rho_min, slope)
             total += res["lps"]
-            res["lps"] = total
-            if res["found"] or res["bound"] <= 0:
+            failed += res["lp_failed"]
+            res["lps"], res["lp_failed"] = total, failed
+            if res["found"] or (res["bound"] <= 0 and res["R_exact"]):
                 return res
+            if res["bound"] <= 0:
+                # ruled out only within the assumed slope: keep looking for an exact proof
+                assumed = assumed or res
+                if not any_exact:
+                    return res
+                continue
             if best is None or res["bound"] < best["bound"]:
                 best = res
-    best["lps"] = total
+    best = assumed or best
+    best["lps"], best["lp_failed"] = total, failed
     return best
+
+
+def exit_code(res):
+    """0 a line, 1 ruled out with the geometric slope bound, 3 not ruled out (or only within the
+    assumed slope)."""
+    if res["found"]:
+        return 0
+    return 1 if res["bound"] <= 0 and res["R_exact"] else 3
 
 
 def search_from(polys, k0, R, max_lps, rho_min, slope):
@@ -310,8 +336,9 @@ def search_from(polys, k0, R, max_lps, rho_min, slope):
     cell is taken alternately as the one with the best centre (finds a line soon when there is
     one) and the one with the largest upper bound, then only the latter (narrows the bound when
     there is none). Returns a dict: found, t (best centre), A, d, lps, bound (the largest t a
-    missed line could have; 0 when every cell was ruled out), rho (the smallest cell radius
-    split or ruled out), R, R_exact, k0."""
+    missed line could have; 0 when every cell was ruled out, inf when a cell whose LP failed
+    was left), rho (the smallest cell radius split or ruled out), lp_failed (LPs the solver did
+    not finish; their cells count as unknown, ub = inf), R, R_exact, k0."""
     pts, n0 = polys[k0][0], polys[k0][1]
     R_exact = R is not None
     if R is None:
@@ -325,7 +352,7 @@ def search_from(polys, k0, R, max_lps, rho_min, slope):
     A_eq = np.array([[n0[0], n0[1], n0[2], 0.0]])
     bounds = [(-R, R)] * 3 + [(None, None)]
     res = {"found": False, "t": -np.inf, "A": None, "d": None, "lps": 0, "bound": 0.0,
-           "rho": np.inf, "R": R, "R_exact": R_exact, "k0": k0}
+           "rho": np.inf, "lp_failed": 0, "R": R, "R_exact": R_exact, "k0": k0}
 
     def solve(A):
         Aub = G.copy()
@@ -333,7 +360,10 @@ def search_from(polys, k0, R, max_lps, rho_min, slope):
         r = linprog([0, 0, 0, -1], A_ub=Aub, b_ub=np.zeros(len(rows)), A_eq=A_eq, b_eq=[1.0],
                     bounds=bounds, method="highs")
         res["lps"] += 1
-        return (r.x[3], r.x[:3]) if r.status == 0 else (-np.inf, None)
+        if r.status != 0 or r.x is None:
+            res["lp_failed"] += 1
+            return None, None  # unknown: says nothing about lines through A
+        return r.x[3], r.x[:3]
 
     by_t, by_ub, done, serial = [], [], set(), [0]
     left = 0.0
@@ -342,12 +372,16 @@ def search_from(polys, k0, R, max_lps, rho_min, slope):
         c = tri.mean(axis=0)
         rho = max(np.linalg.norm(v - c) for v in tri)
         t, d = solve(c)
-        if t > res["t"]:
-            res["t"], res["A"], res["d"] = t, c, d
-        if t > 1e-9 and verify(c, d, polys) > 0:
-            res["found"] = True
-            return
-        ub = t + L * rho
+        if t is None:
+            ub, t = np.inf, -np.inf  # cannot be ruled out; split it like any open cell
+        else:
+            if t > 1e-9 and verify(c, d, polys) > 0:
+                res["found"] = True
+                res["t"], res["A"], res["d"] = t, c, d  # the line found, not the best centre
+                return
+            if t > res["t"]:
+                res["t"], res["A"], res["d"] = t, c, d
+            ub = t + L * rho
         if ub > 0:
             item = (serial[0], rho, tri, ub)
             heapq.heappush(by_t, (-t, item))
@@ -390,13 +424,36 @@ def describe(res, polys):
            if res["R_exact"] else
            f"|d| <= {res['R']:.4g} assumed (no portal lies off the plane of portal {polys[k0][2]}): "
            f"lines within {np.degrees(np.arcsin(1 / res['R'])):.3g} degrees of that plane are not covered")
+    failed = f"; {res['lp_failed']} LPs failed" if res.get("lp_failed") else ""
     if res["found"]:
-        return f"line found ({res['lps']} LPs)"
-    if res["bound"] <= 0:
+        return f"line found ({res['lps']} LPs{failed})"
+    if res["bound"] <= 0 and res["R_exact"]:
         return (f"no line: every point of portal {polys[k0][2]} ruled out ({res['lps']} LPs, cells down to "
-                f"radius {res['rho']:.3g} units; {how}; exact up to floating point and the LP tolerance)")
-    return (f"no line found, not ruled out: a line would have t <= {res['bound']:.3g} "
-            f"(the search stopped after {res['lps']} LPs, cells down to radius {res['rho']:.3g} units; {how})")
+                f"radius {res['rho']:.3g} units{failed}; {how}; exact up to floating point and the LP tolerance)")
+    if res["bound"] <= 0:
+        return (f"no line within the assumed slope only: every point of portal {polys[k0][2]} ruled out "
+                f"({res['lps']} LPs, cells down to radius {res['rho']:.3g} units{failed}; {how})")
+    why = ("cells whose LP failed were left unknown" if res["bound"] == np.inf else
+           f"a line would have t <= {res['bound']:.3g}")
+    return (f"no line found, not ruled out: {why} "
+            f"(the search stopped after {res['lps']} LPs, cells down to radius {res['rho']:.3g} units{failed}; {how})")
+
+
+def line_segment(A, d, polys):
+    """The part of the line A + s d (d a unit vector) from its first portal crossing to its
+    last: each crossing parameter is (p - A) . n / (d . n) on that portal's plane."""
+    s = [((p[0] - A) @ n) / (d @ n) for p, n, _i in polys]
+    return A + d * min(s), A + d * max(s)
+
+
+def line_report(res, polys, in_solid):
+    """The text for a found line; in_solid(P, Q) says whether segment P-Q touches solid."""
+    A, d = res["A"], res["d"] / np.linalg.norm(res["d"])
+    P, Q = line_segment(A, d, polys)
+    return (f"LINE through the whole chain: t {res['t']:.4g}, point {A.round(3).tolist()}, direction "
+            f"{d.round(6).tolist()}; inside every portal by at least {verify(A, d, polys):.4g}; "
+            f"segment from the first crossing to the last {P.round(2).tolist()} -> {Q.round(2).tolist()} "
+            f"{'runs through solid' if in_solid(tuple(P), tuple(Q)) else 'stays out of solid leaves'}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -428,6 +485,20 @@ def line_cases():
     ]
 
 
+def _segment_hits_box(P, Q, lo, hi):
+    """Does segment P-Q meet the axis-aligned box lo..hi (slab test)?"""
+    t0, t1 = 0.0, 1.0
+    for k in range(3):
+        dk = Q[k] - P[k]
+        if abs(dk) < 1e-12:
+            if P[k] < lo[k] or P[k] > hi[k]:
+                return False
+            continue
+        a, b = (lo[k] - P[k]) / dk, (hi[k] - P[k]) / dk
+        t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
+    return t0 <= t1
+
+
 def selftest():
     results = []
 
@@ -441,6 +512,34 @@ def selftest():
         # a "none" must be a proof here, not a search that ran out
         check(name, res["found"] == want and (res["found"] or res["bound"] <= 0),
               f"expected {'a line' if want else 'none'}; {describe(res, polys)}")
+
+    # a solver that never finishes must leave the chain "not ruled out" (exit 3), never exit 1
+    global linprog
+    real = linprog
+
+    class _Failed:
+        status, x = 4, None
+    linprog = lambda *a, **k: _Failed()  # noqa: E731
+    try:
+        polys = [(p, n, i) for i, (p, n) in enumerate(dict((c[0], c[1]) for c in line_cases())["aligned"])]
+        res = best_line(polys, max_lps=300)
+        check("lp_fails", exit_code(res) == 3 and not res["found"] and res["lp_failed"] == res["lps"],
+              f"exit {exit_code(res)}; {describe(res, polys)}")
+    finally:
+        linprog = real
+
+    # a found line's segment must reach its last portal: a solid box across the line between
+    # the edge strip's second and third portals (x 140..160) has to be reported
+    polys = [(p, n, i) for i, (p, n) in enumerate(dict((c[0], c[1]) for c in line_cases())["edge_strip"])]
+    res = best_line(polys)
+    lo, hi = np.array([140.0, -1e4, -1e4]), np.array([160.0, 1e4, 1e4])
+    text = line_report(res, polys, lambda P, Q: _segment_hits_box(np.array(P), np.array(Q), lo, hi)) \
+        if res["found"] else "no line found"
+    check("segment_reaches_solid", "runs through solid" in text, text)
+    clear = line_report(res, polys, lambda P, Q: _segment_hits_box(np.array(P), np.array(Q),
+                                                                      lo + [100, 0, 0], hi + [100, 0, 0])) \
+        if res["found"] else "no line found"
+    check("segment_past_last_portal_clear", "stays out of solid" in clear, clear)
 
     # one portal: nothing to test, must be an error, not "no line"
     try:
@@ -494,13 +593,7 @@ def analyse(polys, seq, bsp, args):
     kw = {"max_lps": args.max_lps, "slope": args.slope}
     res = best_line(polys, **kw)
     if res["found"]:
-        A, d = res["A"], res["d"] / np.linalg.norm(res["d"])
-        s = [((p.mean(axis=0) - A) @ d) for p, _n, _i in polys]
-        P, Q = A + d * (min(s) - 1), A + d * (max(s) + 1)
-        print(f"LINE through the whole chain: t {res['t']:.4g}, point {A.round(3).tolist()}, direction "
-              f"{d.round(6).tolist()}; inside every portal by at least {verify(A, d, polys):.4g}; "
-              f"segment {P.round(2).tolist()} -> {Q.round(2).tolist()} "
-              f"{'runs through solid' if bsp.segment_in_solid(tuple(P), tuple(Q)) else 'stays out of solid leaves'}")
+        print(line_report(res, polys, bsp.segment_in_solid))
     else:
         print(f"no line through the whole chain; best t at a cell centre {res['t']:.4g}")
     if not args.no_parts and not res["found"]:
@@ -515,7 +608,7 @@ def analyse(polys, seq, bsp, args):
                 if not rp["found"]:
                     break
     print(f"result: {describe(res, polys)}")
-    return 0 if res["found"] else (1 if res["bound"] <= 0 else 3)
+    return exit_code(res)
 
 
 def main():
