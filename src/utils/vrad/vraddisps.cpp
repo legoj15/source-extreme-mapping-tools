@@ -1839,7 +1839,7 @@ bool CVRadDispMgr::BuildDispLuxels( lightinfo_t *pLightInfo, facelight_t *pFaceL
 
 //-----------------------------------------------------------------------------
 // Purpose: the quick version of BuildDispSamples (-fast): the same samples, with
-//          no windings and no luxels of their own.
+//          no windings, and each luxel at its sample's position.
 //          A sample is the centre of one cell of a width x height grid laid over
 //          the (u, v) square of the displacement, at the same place the full path
 //          puts it, and its area is the area of the cell's winding on the surface
@@ -1888,7 +1888,8 @@ bool CVRadDispMgr::BuildDispSamplesAndLuxels_DoFast( lightinfo_t *pLightInfo, fa
 		{
 			Vector &corner = corners[( ndxV * ( width + 1 ) ) + ndxU];
 			corner.Init( 0.0f, 0.0f, 0.0f );
-			// width * ( 1 / width ) can come out a rounding step over 1, off the surface
+			// guard only: ndxU <= width, so ndxU * ( 1 / width ) rounds to at most 1 in float
+			// (checked for widths 2..2048); a uv over 1 would leave the corner unwritten
 			Vector2D uv( min( ndxU * stepU, 1.0f ), min( ndxV * stepV, 1.0f ) );
 			pDispTree->DispUVToSurfPoint( uv, corner, 0.0f );
 		}
