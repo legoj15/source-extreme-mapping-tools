@@ -780,7 +780,7 @@ static bool DirCrossedInFace( int k, int j, const dvec3 &x )
 // d1_trainstation_02 brush 73 on 74's nodraw top). A segment that reaches x from open space then
 // came down the seam between that brush and this one's tied drawn side, both drawn in the engine;
 // one that runs along the seam line itself crosses the side at the covering brush's own edge, hence
-// the tolerance (f37). Anything else is open, a gap over the side wider than DIR_BEYOND, the strip
+// the tolerance (f37). Anything else is open, a gap over the side wider than DIR_BEYOND + DIR_COVER_TOL, the strip
 // a cover leaves along the side's edge (f38) and the void beyond it included (no face there either
 // way): the lenient side.
 static bool DirNodrawOpen( int j, const dvec3 &x )
@@ -939,15 +939,15 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 			const int j = tied[a];
 			// past the list, every tied nodraw side is open: any one sees through (the rule before
 			// sides were told apart by where the segment crosses them)
+			const dvec3 x = v + u * tiedS[a];
 			if ( many )
 			{
-				if ( s_BrushDrawn[j] )
-					why->drawnHit++;
-				else
+				if ( !s_BrushDrawn[j] )
 					why->openNodraw++;
+				else if ( a == last || DirCrossedInFace( k, j, x ) )
+					why->drawnHit++;	// a drawn side blocks only where it is crossed in its face
 				continue;
 			}
-			const dvec3 x = v + u * tiedS[a];
 			if ( a != last && !DirCrossedInFace( k, j, x ) )
 				continue;
 			if ( s_BrushDrawn[j] )
