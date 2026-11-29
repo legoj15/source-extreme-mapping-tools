@@ -1279,7 +1279,7 @@ static void TestVis()
 	// h5d: the sheet of d1_trainstation_02 (#187): the column over static prop node 29219, peeled to no
 	// width (planes 0 and 3 face each other on one line, normal (-0.26, 0.97, 0)), 5.7u by 1.5u by 112u.
 	// The eye-piece split clipped it at z 111.9999, and EyePolyClip rebuilt a part from its planes alone
-	// that ran out to x -6317.79, 4,300u from the sheet, into eye cluster 7's region (58 faces kept
+	// that ran out to x -6317.79, 4,300u from the sheet, into eye cluster 7's region (without the check, 58 faces kept
 	// visible untested). The split's clip must refuse a part outside the piece's box.
 	{
 		static const double SP[4][4] = {

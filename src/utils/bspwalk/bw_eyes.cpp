@@ -1021,7 +1021,7 @@ static void PolyClusters( int node, const EyePiece &p, std::vector<unsigned char
 			// two of its planes facing each other on one line, as a column peeled down to a sheet has,
 			// is not bounded along that line by its planes: on d1_trainstation_02 a 6u sheet over static
 			// prop node 29219 gave a part out to x -6317, which put a far corner in eye cluster 7's
-			// region with no sample there and kept 58 faces visible untested, #187). Such a side goes on
+			// region with no sample there and, without this check, kept 58 faces visible untested, #187). Such a side goes on
 			// as a point set like a side that does not build: that set is the piece's own vertices and
 			// edge crossings, so no eye position is lost.
 			bool ok = side == 0 ? EyePolyClipWithin( p, -n, -( (double)pl.dist - EYE_SPLIT_EPS ), part )
