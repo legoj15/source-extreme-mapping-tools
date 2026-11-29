@@ -3404,8 +3404,8 @@ static int SupersampleLightAtPoint(lightinfo_t &l, SSE_SampleInfo_t &info,
 // depended on that. With PointsInWinding's stale mask this was the whole of
 // VRAD's run-to-run difference, on both paths (#174).
 //
-// A luxel beside such a position always qualifies for supersampling, except under
-// -fast (LuxelGradient below)
+// A luxel beside such a position always qualifies for supersampling (not under
+// -fast: LuxelGradient below)
 // (SS_EDGE_GRADIENT is over any threshold; it still keeps its value when none
 // of its sub-positions falls in the face). That is what the stock code did nearly every time, by
 // accident: the stale entry was some other face's intensity, and the difference
@@ -4711,8 +4711,20 @@ void PrecompLightmapOffsets() {
     if (texinfo[f->texinfo].flags & TEX_SPECIAL)
       continue; // non-lit texture
 
-    if (dlight_map != 0)
+    if (dlight_map != 0) {
       f->styles[1] = 0;
+      // nothing lights the slot -dlightmap reserves: it holds a copy of style 0,
+      // since FinalLightFace and BuildLuxelRadial read every slot styles[] marks
+      facelight_t *fl = &facelight[facenum];
+      for (int n = 0; n < NUM_BUMP_VECTS + 1; ++n) {
+        if (fl->light[0][n] && !fl->light[1][n]) {
+          fl->light[1][n] =
+              (LightingValue_t *)malloc(fl->numsamples * sizeof(LightingValue_t));
+          memcpy(fl->light[1][n], fl->light[0][n],
+                 fl->numsamples * sizeof(LightingValue_t));
+        }
+      }
+    }
 
     for (lightstyles = 0; lightstyles < MAXLIGHTMAPS; lightstyles++) {
       if (f->styles[lightstyles] == 255)

@@ -600,9 +600,6 @@ void GetRandomColor( unsigned char *color )
 	color[2] = ( unsigned char )( rand() * ( 255.0f / VALVE_RAND_MAX ) ); 
 }
 
-
-
-
 static FileHandle_t pFileLuxels[4] = { NULL, NULL, NULL, NULL };
 
 void DumpDispLuxels( int iFace, Vector &color, int iLuxel, int nBump )
@@ -624,8 +621,7 @@ void DumpDispLuxels( int iFace, Vector &color, int iLuxel, int nBump )
 		}
 	}
 
-	if ( pFaceLight->sample[iLuxel].w ) // -fast displacement samples carry no winding
-		WriteWinding( pFileLuxels[nBump], pFaceLight->sample[iLuxel].w, color );
+	WriteWinding( pFileLuxels[nBump], pFaceLight->sample[iLuxel].w, color );
 
 	ThreadUnlock();
 }

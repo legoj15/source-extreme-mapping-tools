@@ -1327,6 +1327,9 @@ void WriteRTEnv(char *name) {
 void WriteWinding(FileHandle_t out, winding_t *w, Vector &color) {
   int i;
 
+  if (!w) // a -fast displacement sample has no winding (-dump)
+    return;
+
   CmdLib_FPrintf(out, "%i\n", w->numpoints);
   for (i = 0; i < w->numpoints; i++) {
     CmdLib_FPrintf(out, "%5.2f %5.2f %5.2f %5.3f %5.3f %5.3f\n", w->p[i][0],
