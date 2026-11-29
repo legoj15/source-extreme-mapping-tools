@@ -177,7 +177,11 @@ const EyeTileData &EyeStore::Pin( int tile )
 			const bool first = !s.generated.load();
 			float box[6];
 			if ( first )
+			{
 				TileGroupFacts( *d, s.groups, box );
+				s.superBox = d->superBox;
+				s.chunkBox = d->chunkBox;
+			}
 			m_genMicros.fetch_add( (long long)( ( Plat_FloatTime() - t0 ) * 1e6 ), std::memory_order_relaxed );
 			std::vector<EyeTileData *> freed;
 			{
@@ -194,6 +198,10 @@ const EyeTileData &EyeStore::Pin( int tile )
 					m_stats.occKept[MIN( m_tileSky[tile] + 1, EYE_STATS_LAYERS - 1 )] += d->occKept;
 					m_tileCount[tile] = d->Count();
 					memcpy( &m_tileBox[(size_t)tile * 6], box, sizeof( box ) );
+					// the kept boxes stay for the store's life: counted as resident bytes
+					const double boxBytes = (double)( s.superBox.capacity() + s.chunkBox.capacity() ) * sizeof( float );
+					m_bytes += boxBytes;
+					m_stats.boxBytes += boxBytes;
 					s.generated.store( true );
 				}
 				else
