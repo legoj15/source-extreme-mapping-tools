@@ -110,6 +110,13 @@
 // Everything here is read-only after Occluders_Init and the test has no shared
 // state, so the PVS is the same at any thread count.
 //
+// Two compile-time aids, both off in the normal build (set CL=-DOCC_PROFILE or
+// CL=-DOCC_VERIFY and touch this file so the build sees the change):
+// OCC_PROFILE counts how far each test gets and the rdtsc cycles of each stage
+// (the "Occluders profile:" lines of the report); OCC_VERIFY checks every
+// displacement drop (every n-th with OCC_VERIFY_STRIDE=n in the environment)
+// by sampling segments between the two windows (VerifyDispBlock).
+//
 // $NoKeywords: $
 //=============================================================================//
 #include "vis.h"
@@ -135,6 +142,10 @@
 #pragma fp_contract(off)
 
 bool g_bOccluders = false;
+
+#ifdef OCC_PROFILE
+#include <intrin.h>
+#endif
 
 #ifdef OCC_VERIFY
 #include <cstdlib>
@@ -230,25 +241,62 @@ double SignedArea2(const std::vector<V2> &p) {
 }
 
 // Monotone-chain hull, counter-clockwise, strictly convex. out may alias pts.
+// The callers hand over up to 128 points (the crossings of the segments
+// between two convex windows with a plane) of which a handful are vertices, so
+// the points strictly inside the quadrilateral of the extreme points are
+// dropped before the sort. A point goes only when it is inside by more than
+// 1e-7 of the extent squared (a distance of at least 5e-8 of the extent, far
+// beyond rounding), so no hull vertex is ever dropped and the hull, vertex for
+// vertex, is the one of all the points; the sort and the chain then run on a
+// few points, in buffers that live as long as the thread.
 void Hull2(std::vector<V2> &pts, std::vector<V2> &out) {
-  std::sort(pts.begin(), pts.end(), [](const V2 &a, const V2 &b) {
+  static thread_local std::vector<V2> keep, hbuf;
+  std::vector<V2> *v = &pts;
+  if (pts.size() > 16) {
+    size_t iminx = 0, imaxx = 0, iminy = 0, imaxy = 0;
+    for (size_t i = 1; i < pts.size(); i++) {
+      if (pts[i].x < pts[iminx].x)
+        iminx = i;
+      if (pts[i].x > pts[imaxx].x)
+        imaxx = i;
+      if (pts[i].y < pts[iminy].y)
+        iminy = i;
+      if (pts[i].y > pts[imaxy].y)
+        imaxy = i;
+    }
+    const V2 q[4] = {pts[iminx], pts[iminy], pts[imaxx], pts[imaxy]};
+    double ext = std::max(q[2].x - q[0].x, q[3].y - q[1].y);
+    double eps = 1e-7 * ext * ext;
+    keep.clear();
+    for (const V2 &p : pts) {
+      bool inside = true;
+      for (int e = 0; e < 4 && inside; e++)
+        inside = Cross2(q[(e + 1) % 4] - q[e], p - q[e]) > eps;
+      if (!inside)
+        keep.push_back(p);
+    }
+    v = &keep;
+  }
+  std::sort(v->begin(), v->end(), [](const V2 &a, const V2 &b) {
     return a.x < b.x || (a.x == b.x && a.y < b.y);
   });
-  int m = (int)pts.size();
-  std::vector<V2> h(2 * (size_t)m + 2);
+  int m = (int)v->size();
+  if (hbuf.size() < 2 * (size_t)m + 2)
+    hbuf.resize(2 * (size_t)m + 2);
+  V2 *h = hbuf.data();
+  const std::vector<V2> &w = *v;
   int k = 0;
   for (int i = 0; i < m; i++) {
-    while (k >= 2 && Cross2(h[k - 1] - h[k - 2], pts[i] - h[k - 2]) <= 0)
+    while (k >= 2 && Cross2(h[k - 1] - h[k - 2], w[i] - h[k - 2]) <= 0)
       k--;
-    h[k++] = pts[i];
+    h[k++] = w[i];
   }
   for (int i = m - 2, t = k + 1; i >= 0; i--) {
-    while (k >= t && Cross2(h[k - 1] - h[k - 2], pts[i] - h[k - 2]) <= 0)
+    while (k >= t && Cross2(h[k - 1] - h[k - 2], w[i] - h[k - 2]) <= 0)
       k--;
-    h[k++] = pts[i];
+    h[k++] = w[i];
   }
-  h.resize(k > 1 ? k - 1 : k);
-  out.swap(h);
+  out.assign(hbuf.begin(), hbuf.begin() + (k > 1 ? k - 1 : k));
 }
 
 // Keeps the part of convex polygon p left of the directed line a->b
@@ -632,6 +680,7 @@ struct CompUse {
   int comp;
   int lStart, lCount;       // into s_LPoly
   int remStart, remCount;   // into s_Removed (sorted outline edge indices)
+  int shape;                // uses of a cluster with the same slab frame and leaf polygon share it
 };
 
 // ---------------------------------------------------------------------------
@@ -645,6 +694,7 @@ struct DispMember {
   std::vector<V3> pos;   // the vertices, [i * n + j]
   std::vector<V2> proj;  // the vertices projected onto the group's plane, in its 2D
   std::vector<V2> hull;  // convex hull of proj, counter-clockwise: covers every cell
+  std::vector<double> cellBox; // per cell [i * (n - 1) + j]: min x, min y, max x, max y
   V2 quad[4];            // the base quad in 2D, counter-clockwise
   double hmin, hmax;
   double bb2[4];
@@ -663,6 +713,20 @@ struct DispGroup {
 
 std::vector<Comp> s_Comps;
 std::vector<std::vector<CompUse>> s_Fwd, s_Rev; // per cluster
+// The box test of every use, beside the use (same index), so that a cluster's
+// list is scanned without touching the components: the 3D bounds and the pad
+// BoxesMeet takes (delta + EPS_COVER).
+struct UseBox {
+  double lo[3], hi[3], pad;
+};
+std::vector<std::vector<UseBox>> s_FwdBox, s_RevBox;
+// BoxesMeet(c.bb3, b, c.delta + EPS_COVER), on the copy.
+inline bool UseBoxMeets(const UseBox &u, const double b[6]) {
+  for (int k = 0; k < 3; k++)
+    if (u.lo[k] > b[k + 3] + u.pad || b[k] > u.hi[k] + u.pad)
+      return false;
+  return true;
+}
 std::vector<V2> s_LPoly;
 std::vector<int> s_Removed;
 std::vector<DispMember> s_Disps;
@@ -671,10 +735,42 @@ std::vector<std::vector<int>> s_ClusterGroups;
 
 struct Counts {
   long long tests = 0, planar = 0, disp = 0;
+#ifdef OCC_PROFILE
+  // Where the time goes (build with /DOCC_PROFILE; not in the normal build).
+  // [0] forward, [1] reverse. cover[]: CoverOneWay calls and how far they get.
+  long long scan[2] = {0, 0}, box[2] = {0, 0}, cover[2][8] = {{0}, {0}};
+  long long grp[8] = {0};     // HeightfieldBlocks stages
+  long long foundFwd = 0, foundFwdNoRev = 0; // forward proof found / reverse did not
+  long long xsCalls = 0, xsPoints = 0, xsKept = 0, xsWin = 0; // cross-sections: calls, points, points kept by the hull filter, window vertices
+  unsigned long long cyc[16] = {0}; // rdtsc cycles: block, fwd loop, fwd cover, rev loop, rev cover, disp loop,
+                                    // 6 side tests, 7 first CrossSection, 8 second, 9 leaf clip, 10 outline loop, 11 SideOfSurface
+#endif
 };
 std::mutex s_CountLock;
 std::vector<Counts *> s_AllCounts;
 thread_local Counts *t_Counts = NULL;
+
+#ifdef OCC_PROFILE
+Counts s_Prof; // the profile counters of every thread, summed by Occluders_Report
+void ProfAdd(Counts &t, const Counts &c) {
+  t.foundFwd += c.foundFwd;
+  t.foundFwdNoRev += c.foundFwdNoRev;
+  t.xsCalls += c.xsCalls;
+  t.xsPoints += c.xsPoints;
+  t.xsKept += c.xsKept;
+  t.xsWin += c.xsWin;
+  for (int d = 0; d < 2; d++) {
+    t.scan[d] += c.scan[d];
+    t.box[d] += c.box[d];
+    for (int k = 0; k < 8; k++)
+      t.cover[d][k] += c.cover[d][k];
+  }
+  for (int k = 0; k < 8; k++)
+    t.grp[k] += c.grp[k];
+  for (int k = 0; k < 16; k++)
+    t.cyc[k] += c.cyc[k];
+}
+#endif
 
 Counts &MyCounts() {
   if (!t_Counts) {
@@ -686,9 +782,22 @@ Counts &MyCounts() {
 }
 
 // per-thread scratch
+// What the components of one shape share for one window triple and direction:
+// the side tests, both cross-sections and the clip, hence C. The cluster's uses
+// are sorted by shape, so the first use that meets the windows' box computes
+// it and the following ones of its shape reuse it. status: 1 a window is not
+// clear of the slab, 2 nothing robust to cover, 3 C is ready.
+struct ShapeCover {
+  int shape = -1;
+  int status = 0;
+  bool useLeaf = false;
+  double cb[4];
+  std::vector<V2> C;
+};
 struct Scratch {
   std::vector<V2> a, b, c, tmp, pts;
   std::vector<V3> p3a, p3b, p3c;
+  ShapeCover cov;
 };
 thread_local Scratch *t_Scratch = NULL;
 Scratch &MyScratch() {
@@ -1089,39 +1198,77 @@ void CrossSection(const Frame &f, double delta, const visvec_t *X, int nx,
     CrossPoints(f, delta, X, nx, Y, ny, sc.pts);
     CrossPoints(f, -delta, X, nx, Y, ny, sc.pts);
   }
+#ifdef OCC_PROFILE
+  {
+    Counts &pc = MyCounts();
+    pc.xsCalls++;
+    pc.xsPoints += (long long)sc.pts.size();
+    pc.xsWin += nx + ny;
+  }
+#endif
   Hull2(sc.pts, c);
+#ifdef OCC_PROFILE
+  MyCounts().xsKept += (long long)c.size();
+#endif
 }
 
-// One direction of the planar test: the lines that cross A, then M, then B
-// (M on A's side of the plane) meet component u.comp from its front at points
-// inside it. forward: A = S, M = W, B = T; reverse: A = T, M = W, B = S, with
-// the crossing between A and M (M on B's side). A line's crossing lies in
-// cross(A, B), and in cross(M, B) (forward) or cross(A, M) (reverse) when M is
-// strictly on the right side, and then also in the current leaf.
-bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
-                 int nm, const visvec_t *B, int nb, bool forward) {
-  const Comp &c = s_Comps[u.comp];
+#ifdef OCC_PROFILE
+#define PROFC(stage) (MyCounts().cover[forward ? 0 : 1][stage]++)
+#else
+#define PROFC(stage) ((void)0)
+#endif
+// The part of one direction of the planar test that the components of one
+// shape share: the side tests, the cross-sections and the clip to the leaf
+// (see CoverOneWay for the argument). Fills cv; returns its status.
+int CoverCommon(const Comp &c, const CompUse &u, const visvec_t *A, int na,
+                const visvec_t *M, int nm, const visvec_t *B, int nb,
+                bool forward, Scratch &sc, ShapeCover &cv) {
   double delta = SlabDelta(c);
   double m = EPS_SIDE + delta;
+#ifdef OCC_PROFILE
+  unsigned long long q0 = __rdtsc();
+  struct SideTimer {
+    unsigned long long q0;
+    bool done;
+    ~SideTimer() {
+      if (!done)
+        MyCounts().cyc[6] += __rdtsc() - q0;
+    }
+  } sideTimer = {q0, false};
+#endif
   if (!AllBeyond(c.f, A, na, m, true) || !AllBeyond(c.f, B, nb, m, false))
-    return false;
+    return 1;
+  PROFC(1);
   bool same = (M == A) || (M == B);
   bool mOk = !same && AllBeyond(c.f, M, nm, m, forward);
+#ifdef OCC_PROFILE
+  unsigned long long q1 = __rdtsc();
+  MyCounts().cyc[6] += q1 - q0;
+  sideTimer.done = true;
+#endif
 
-  Scratch &sc = MyScratch();
   CrossSection(c.f, delta, A, na, B, nb, sc.a);
+#ifdef OCC_PROFILE
+  unsigned long long q2 = __rdtsc();
+  MyCounts().cyc[7] += q2 - q1;
+#endif
   if (sc.a.size() < 3)
-    return false;
-  bool useLeaf = false;
+    return 2;
+  PROFC(2);
+  cv.useLeaf = false;
   if (mOk) {
     if (forward)
       CrossSection(c.f, delta, M, nm, B, nb, sc.b);
     else
       CrossSection(c.f, delta, A, na, M, nm, sc.b);
     if (sc.b.size() < 3)
-      return false;
+      return 2;
     ClipConvex(sc.a, sc.b, sc.tmp);
   }
+#ifdef OCC_PROFILE
+  unsigned long long q3 = __rdtsc();
+  MyCounts().cyc[8] += q3 - q2;
+#endif
   // the crossing is between W and T inside the current leaf when M is
   // strictly on its side, or when there is no separate M (first step: the
   // base portal is the way into the current leaf)
@@ -1129,20 +1276,50 @@ bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
     sc.b.assign(s_LPoly.begin() + u.lStart,
                 s_LPoly.begin() + u.lStart + u.lCount);
     ClipConvex(sc.a, sc.b, sc.tmp);
-    useLeaf = true;
+    cv.useLeaf = true;
   }
-  const std::vector<V2> &C = sc.a;
-  if (C.size() < 3 || std::fabs(SignedArea2(C)) < 1e-6)
-    return false; // nothing robust to cover: keep the window
-  double cb[4];
-  Bounds2(C, cb);
-  double tol = useLeaf ? EPS_BOUNDS : 0.0;
+#ifdef OCC_PROFILE
+  unsigned long long q4 = __rdtsc();
+  MyCounts().cyc[9] += q4 - q3;
+#endif
+  if (sc.a.size() < 3 || std::fabs(SignedArea2(sc.a)) < 1e-6)
+    return 2; // nothing robust to cover: keep the window
+  PROFC(3);
+  cv.C = sc.a;
+  Bounds2(cv.C, cv.cb);
+  return 3;
+}
+
+// One direction of the planar test: the lines that cross A, then M, then B
+// (M on A's side of the plane) meet component u.comp from its front at points
+// inside it. forward: A = S, M = W, B = T; reverse: A = T, M = W, B = S, with
+// the crossing between A and M (M on B's side). A line's crossing lies in
+// cross(A, B), and in cross(M, B) (forward) or cross(A, M) (reverse) when M is
+// strictly on the right side, and then also in the current leaf. The cluster's
+// uses are sorted by shape (the same slab frame and leaf polygon), and what
+// they share is computed once per shape and window triple (CoverCommon).
+bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
+                 int nm, const visvec_t *B, int nb, bool forward) {
+  const Comp &c = s_Comps[u.comp];
+  Scratch &sc = MyScratch();
+  ShapeCover &cv = sc.cov;
+  PROFC(0);
+  if (u.shape != cv.shape) {
+    cv.shape = u.shape;
+    cv.status = CoverCommon(c, u, A, na, M, nm, B, nb, forward, sc, cv);
+  }
+  if (cv.status != 3)
+    return false;
+  const std::vector<V2> &C = cv.C;
+  const double *cb = cv.cb;
+  double tol = cv.useLeaf ? EPS_BOUNDS : 0.0;
   if (cb[0] < c.bb2[0] - tol || cb[1] < c.bb2[1] - tol ||
       cb[2] > c.bb2[2] + tol || cb[3] > c.bb2[3] + tol)
     return false;
+  PROFC(4);
 
-  const int *rem = useLeaf ? s_Removed.data() + u.remStart : NULL;
-  int nrem = useLeaf ? u.remCount : 0, ri = 0;
+  const int *rem = cv.useLeaf ? s_Removed.data() + u.remStart : NULL;
+  int nrem = cv.useLeaf ? u.remCount : 0, ri = 0;
   int nseg = (int)c.seg.size() / 2;
   for (int i = 0; i < nseg; i++) {
     if (ri < nrem && rem[ri] == i) {
@@ -1158,6 +1335,7 @@ bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
     if (SegHitsGrown(a, b, C, EPS_COVER))
       return false;
   }
+  PROFC(5);
   // C crosses no outline, so it is all inside or all outside: one point
   V2 cen = {0, 0};
   for (const V2 &p : C) {
@@ -1242,6 +1420,12 @@ void CellQuad(const DispMember &m, int i, int j, V2 q[4]) {
 // are not checked (the caller made sure there are none).
 bool SideOfSurface(const DispGroup &g, const std::vector<V3> &p, bool above) {
   Scratch &sc = MyScratch();
+#ifdef OCC_PROFILE
+  struct Timer {
+    unsigned long long t0 = __rdtsc();
+    ~Timer() { MyCounts().cyc[11] += __rdtsc() - t0; }
+  } sideOfSurfaceTimer;
+#endif
   double pb[4];
   Flat2Bounds(p, g.f, pb);
   for (int mi : g.members) {
@@ -1265,17 +1449,10 @@ bool SideOfSurface(const DispGroup &g, const std::vector<V3> &p, bool above) {
     int n = m.n;
     for (int i = 0; i + 1 < n; i++)
       for (int j = 0; j + 1 < n; j++) {
+        if (!Boxes2Meet(mb, &m.cellBox[((size_t)i * (n - 1) + j) * 4]))
+          continue;
         V2 q[4];
         CellQuad(m, i, j, q);
-        double cb[4] = {1e300, 1e300, -1e300, -1e300};
-        for (int k = 0; k < 4; k++) {
-          cb[0] = std::min(cb[0], q[k].x);
-          cb[1] = std::min(cb[1], q[k].y);
-          cb[2] = std::max(cb[2], q[k].x);
-          cb[3] = std::max(cb[3], q[k].y);
-        }
-        if (!Boxes2Meet(mb, cb))
-          continue;
         sc.p3b = sc.p3a;
         ClipOverQuad(g.f, q, 4, sc.p3b, sc.p3c);
         if (sc.p3b.empty())
@@ -1294,24 +1471,36 @@ bool SideOfSurface(const DispGroup &g, const std::vector<V3> &p, bool above) {
   return true;
 }
 
+#ifdef OCC_PROFILE
+#define PROFG(stage) (MyCounts().grp[stage]++)
+#else
+#define PROFG(stage) ((void)0)
+#endif
 bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
                        const visvec_t *T, int nt) {
   Scratch &sc = MyScratch();
-  // the projection of conv(S u T) must lie inside the union of the quads
+  PROFG(0);
+  // the projection of conv(S u T) must lie inside the union of the cells; its
+  // bounds (the hull's own, the extremes of the points) first, which almost
+  // every group fails before the hull is worth computing
   sc.pts.clear();
-  for (int i = 0; i < ns; i++)
-    sc.pts.push_back(g.f.To2(ToV3(S[i])));
-  for (int i = 0; i < nt; i++)
-    sc.pts.push_back(g.f.To2(ToV3(T[i])));
+  double pb[4] = {1e300, 1e300, -1e300, -1e300};
+  for (int i = 0; i < ns + nt; i++) {
+    V2 p = g.f.To2(ToV3(i < ns ? S[i] : T[i - ns]));
+    sc.pts.push_back(p);
+    pb[0] = std::min(pb[0], p.x);
+    pb[1] = std::min(pb[1], p.y);
+    pb[2] = std::max(pb[2], p.x);
+    pb[3] = std::max(pb[3], p.y);
+  }
+  if (pb[0] < g.bb2[0] || pb[1] < g.bb2[1] || pb[2] > g.bb2[2] ||
+      pb[3] > g.bb2[3])
+    return false;
   Hull2(sc.pts, sc.c);
   const std::vector<V2> &P = sc.c;
   if (P.size() < 3)
     return false;
-  double pb[4];
-  Bounds2(P, pb);
-  if (pb[0] < g.bb2[0] || pb[1] < g.bb2[1] || pb[2] > g.bb2[2] ||
-      pb[3] > g.bb2[3])
-    return false;
+  PROFG(1);
   for (size_t i = 0; i + 1 < g.seg.size(); i += 2) {
     const V2 &a = g.seg[i], &b = g.seg[i + 1];
     if (std::max(a.x, b.x) < pb[0] - EPS_COVER ||
@@ -1329,6 +1518,7 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
   }
   cen.x /= P.size();
   cen.y /= P.size();
+  PROFG(2);
   // the centre is over at least one cell (the outline test above has shown
   // that no outline edge comes near the projection, so all of it is then over
   // a cell: the number of layers over a point only changes at the outline)
@@ -1340,6 +1530,12 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
       continue;
     for (int i = 0; i + 1 < m.n && !inside; i++)
       for (int j = 0; j + 1 < m.n && !inside; j++) {
+        // PointInConvex lets a point sit 1e-7 outside an edge: the box is
+        // grown by more than that
+        const double *cb = &m.cellBox[((size_t)i * (m.n - 1) + j) * 4];
+        if (cen.x < cb[0] - 1e-6 || cen.y < cb[1] - 1e-6 ||
+            cen.x > cb[2] + 1e-6 || cen.y > cb[3] + 1e-6)
+          continue;
         V2 q[4];
         CellQuad(m, i, j, q);
         inside = PointInConvex(cen, q, 4, 1e-7);
@@ -1349,6 +1545,7 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
   }
   if (!inside)
     return false;
+  PROFG(3);
 
   // S and T above the surface
   std::vector<V3> win;
@@ -1357,11 +1554,13 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
     win.push_back(ToV3(S[i]));
   if (!SideOfSurface(g, win, true))
     return false;
+  PROFG(4);
   win.clear();
   for (int i = 0; i < nt; i++)
     win.push_back(ToV3(T[i]));
   if (!SideOfSurface(g, win, true))
     return false;
+  PROFG(5);
 
   // cutting planes Q: contain "up", normal along the projected way from S
   // to T, at fixed fractions of the gap between them and through the
@@ -1394,6 +1593,7 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
   }
   if (!(tMin - sMax > 4 * EPS_SIDE))
     return false;
+  PROFG(6);
   double offs[8];
   int noffs = 0;
   static const double fr[7] = {0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875};
@@ -1452,8 +1652,10 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
           break;
         }
     }
-    if (SideOfSurface(g, poly, false))
+    if (SideOfSurface(g, poly, false)) {
+      PROFG(7);
       return true;
+    }
   }
   return false;
 }
@@ -1602,6 +1804,8 @@ void Occluders_Init(const char *dumpPath) {
   s_Comps.clear();
   s_Fwd.assign(portalclusters, std::vector<CompUse>());
   s_Rev.assign(portalclusters, std::vector<CompUse>());
+  s_FwdBox.assign(portalclusters, std::vector<UseBox>());
+  s_RevBox.assign(portalclusters, std::vector<UseBox>());
   s_ClusterGroups.assign(portalclusters, std::vector<int>());
   s_LPoly.clear();
   s_Removed.clear();
@@ -1791,6 +1995,11 @@ void Occluders_Init(const char *dumpPath) {
     cc.erase(std::unique(cc.begin(), cc.end()), cc.end());
     const leaf_t &pl = leafs[c];
     bool oneLeaf = leavesInCluster[c] == 1 && clusterLeaf[c] >= 0;
+    // uses with the same slab frame (plane, middle plane, thickness) have the
+    // same leaf polygon: one copy of it, one shape
+    typedef std::array<double, 8> ShapeKey;
+    std::map<ShapeKey, int> shapeIds;
+    std::map<ShapeKey, std::pair<int, int>> leafPoly;
     for (int ci : cc) {
       const Comp &cm = s_Comps[ci];
       double sd = SlabDelta(cm);
@@ -1812,6 +2021,9 @@ void Occluders_Init(const char *dumpPath) {
       u.lCount = 0;
       u.remStart = (int)s_Removed.size();
       u.remCount = 0;
+      ShapeKey key = {{cm.f.n.x, cm.f.n.y, cm.f.n.z, cm.f.d, cm.f.o.x,
+                       cm.f.o.y, cm.f.o.z, sd}};
+      u.shape = shapeIds.emplace(key, (int)shapeIds.size()).first->second;
       if (oneLeaf) {
         // the projection of the leaf's part inside the slab (a superset:
         // each bounding plane's line on P moved out by sd * |cos|, how far
@@ -1844,8 +2056,15 @@ void Occluders_Init(const char *dumpPath) {
           }
         }
         if (!empty && sc.a.size() >= 3) {
-          u.lCount = (int)sc.a.size();
-          s_LPoly.insert(s_LPoly.end(), sc.a.begin(), sc.a.end());
+          auto hit = leafPoly.find(key);
+          if (hit != leafPoly.end()) {
+            u.lStart = hit->second.first;
+            u.lCount = hit->second.second;
+          } else {
+            u.lCount = (int)sc.a.size();
+            s_LPoly.insert(s_LPoly.end(), sc.a.begin(), sc.a.end());
+            leafPoly[key] = {u.lStart, u.lCount};
+          }
           int nseg = (int)cm.seg.size() / 2;
           for (int i = 0; i < nseg; i++) {
             const V2 &a = cm.seg[2 * i], &b = cm.seg[2 * i + 1];
@@ -1873,15 +2092,42 @@ void Occluders_Init(const char *dumpPath) {
           }
         }
       }
+      UseBox ub;
+      for (int k = 0; k < 3; k++) {
+        ub.lo[k] = cm.bb3[k];
+        ub.hi[k] = cm.bb3[k + 3];
+      }
+      ub.pad = cm.delta + EPS_COVER;
       if (behind) {
         s_Fwd[c].push_back(u);
+        s_FwdBox[c].push_back(ub);
         nFwd++;
       }
       if (front) {
         s_Rev[c].push_back(u);
+        s_RevBox[c].push_back(ub);
         nRev++;
       }
     }
+    // the uses of one shape next to each other, for CoverOneWay's reuse
+    auto sortByShape = [](std::vector<CompUse> &uses, std::vector<UseBox> &boxes) {
+      std::vector<int> order(uses.size());
+      for (size_t i = 0; i < order.size(); i++)
+        order[i] = (int)i;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return uses[a].shape < uses[b].shape;
+      });
+      std::vector<CompUse> u2(uses.size());
+      std::vector<UseBox> b2(uses.size());
+      for (size_t i = 0; i < order.size(); i++) {
+        u2[i] = uses[order[i]];
+        b2[i] = boxes[order[i]];
+      }
+      uses.swap(u2);
+      boxes.swap(b2);
+    };
+    sortByShape(s_Fwd[c], s_FwdBox[c]);
+    sortByShape(s_Rev[c], s_RevBox[c]);
   }
 
   // displacements
@@ -1926,6 +2172,21 @@ void Occluders_Init(const char *dumpPath) {
         std::vector<V2> tmp = m.proj;
         Hull2(tmp, m.hull);
       }
+      m.cellBox.resize((size_t)(n - 1) * (n - 1) * 4);
+      for (int i = 0; i + 1 < n; i++)
+        for (int j = 0; j + 1 < n; j++) {
+          const V2 c[4] = {m.proj[i * n + j], m.proj[(i + 1) * n + j],
+                           m.proj[(i + 1) * n + j + 1], m.proj[i * n + j + 1]};
+          double *cb = &m.cellBox[((size_t)i * (n - 1) + j) * 4];
+          cb[0] = cb[1] = 1e300;
+          cb[2] = cb[3] = -1e300;
+          for (int k = 0; k < 4; k++) {
+            cb[0] = std::min(cb[0], c[k].x);
+            cb[1] = std::min(cb[1], c[k].y);
+            cb[2] = std::max(cb[2], c[k].x);
+            cb[3] = std::max(cb[3], c[k].y);
+          }
+        }
       V2 q[4];
       for (int k = 0; k < 4; k++)
         q[k] = fr.To2(m.corner[k]);
@@ -2004,6 +2265,30 @@ void Occluders_Init(const char *dumpPath) {
     }
   }
   s_nDispUsed = (int)s_Disps.size();
+  // The window T the test is about lies on one of the cluster's portals, and
+  // the heightfield test needs the projection of conv(S u T), so all of T's,
+  // inside the group's bounds: a cluster none of whose portals reaches the
+  // group's footprint (their projected bounds, with a margin for the rounding
+  // of the clipped T) can never be blocked by the group, and it is not listed.
+  auto portalsReach = [&](int cluster, const DispGroup &g) {
+    const leaf_t &pl = leafs[cluster];
+    for (int p = 0; p < pl.portals.Count(); p++) {
+      const winding_t *w = pl.portals[p]->winding;
+      double b[4] = {1e300, 1e300, -1e300, -1e300};
+      for (int k = 0; k < w->numpoints; k++) {
+        V2 q = g.f.To2(ToV3(w->points[k]));
+        b[0] = std::min(b[0], q.x);
+        b[1] = std::min(b[1], q.y);
+        b[2] = std::max(b[2], q.x);
+        b[3] = std::max(b[3], q.y);
+      }
+      if (b[0] <= g.bb2[2] + 0.01 && g.bb2[0] <= b[2] + 0.01 &&
+          b[1] <= g.bb2[3] + 0.01 && g.bb2[1] <= b[3] + 0.01)
+        return true;
+    }
+    return false;
+  };
+  int nGroupUses = 0, nGroupUsesKept = 0;
   for (int gi = 0; gi < (int)s_Groups.size(); gi++) {
     std::vector<char> added(portalclusters, 0);
     for (int mi : s_Groups[gi].members) {
@@ -2017,7 +2302,11 @@ void Occluders_Init(const char *dumpPath) {
           meet = meet && m.bb3[a] <= lf.maxs[a] + 1.0 && lf.mins[a] - 1.0 <= m.bb3[a + 3];
         if (meet) {
           added[lf.cluster] = 1;
-          s_ClusterGroups[lf.cluster].push_back(gi);
+          nGroupUses++;
+          if (portalsReach(lf.cluster, s_Groups[gi])) {
+            s_ClusterGroups[lf.cluster].push_back(gi);
+            nGroupUsesKept++;
+          }
         }
       }
     }
@@ -2028,11 +2317,12 @@ void Occluders_Init(const char *dumpPath) {
       "(%lld forward and %lld reverse cluster uses), %d more not flat enough; "
       "%d of %d displacements in %d sewn groups (%.1fs); %d of them move "
       "sideways of their base normal; left out: %d not opaque, %d folded over "
-      "themselves in projection, %d malformed\n",
+      "themselves in projection, %d malformed; %d of %d cluster uses of a "
+      "displacement group have a portal that reaches it\n",
       s_nPlanarFaces, s_nTwoSided, s_nOffPlane, EPS_ROUNDING, s_maxOffPlane,
       (int)s_Comps.size(), nFwd, nRev, s_nUnusable, s_nDispUsed, nDispFaces,
       (int)s_Groups.size(), Plat_FloatTime() - t0, nDispSideways,
-      nDispNotOpaque, nDispFolded, nDispProblem);
+      nDispNotOpaque, nDispFolded, nDispProblem, nGroupUsesKept, nGroupUses);
 
   if (dumpPath && dumpPath[0]) {
     FILE *fp = fopen(dumpPath, "w");
@@ -2075,26 +2365,80 @@ bool Occluders_Block(int cluster, const visvec_t *S, int ns, const visvec_t *W,
     bst[k + 3] = std::max(bs[k + 3], bt[k + 3]);
   }
   bool found = false;
-  for (const CompUse &u : fwd) {
-    const Comp &c = s_Comps[u.comp];
-    if (!BoxesMeet(c.bb3, bst, c.delta + EPS_COVER))
+#ifdef OCC_PROFILE
+  unsigned long long t0 = __rdtsc(), t1 = t0;
+#endif
+  const std::vector<UseBox> &fwdBox = s_FwdBox[cluster];
+  MyScratch().cov.shape = -1; // nothing computed yet for this window triple
+  for (size_t ui = 0; ui < fwd.size(); ui++) {
+    const CompUse &u = fwd[ui];
+#ifdef OCC_PROFILE
+    cnt.scan[0]++;
+#endif
+    if (!UseBoxMeets(fwdBox[ui], bst))
       continue;
+#ifdef OCC_PROFILE
+    cnt.box[0]++;
+    unsigned long long a0 = __rdtsc();
+    bool r = CoverOneWay(u, S, ns, W, nw, T, nt, true);
+    cnt.cyc[2] += __rdtsc() - a0;
+    if (r) {
+#else
     if (CoverOneWay(u, S, ns, W, nw, T, nt, true)) {
+#endif
       found = true;
       break;
     }
   }
+#ifdef OCC_PROFILE
+  t1 = __rdtsc();
+  cnt.cyc[1] += t1 - t0;
+  if (found)
+    cnt.foundFwd++;
+#endif
   if (found) {
-    for (const CompUse &u : s_Rev[cluster]) {
-      const Comp &c = s_Comps[u.comp];
-      if (!BoxesMeet(c.bb3, bst, c.delta + EPS_COVER))
+    const std::vector<CompUse> &rev = s_Rev[cluster];
+    const std::vector<UseBox> &revBox = s_RevBox[cluster];
+    MyScratch().cov.shape = -1;
+    for (size_t ui = 0; ui < rev.size(); ui++) {
+      const CompUse &u = rev[ui];
+#ifdef OCC_PROFILE
+      cnt.scan[1]++;
+#endif
+      if (!UseBoxMeets(revBox[ui], bst))
         continue;
+#ifdef OCC_PROFILE
+      cnt.box[1]++;
+      unsigned long long a0 = __rdtsc();
+      bool r = CoverOneWay(u, T, nt, W, nw, S, ns, false);
+      cnt.cyc[4] += __rdtsc() - a0;
+      if (r) {
+        cnt.cyc[3] += __rdtsc() - t1;
+        cnt.cyc[0] += __rdtsc() - t0;
+#else
       if (CoverOneWay(u, T, nt, W, nw, S, ns, false)) {
+#endif
         cnt.planar++;
         return true;
       }
     }
+#ifdef OCC_PROFILE
+    cnt.foundFwdNoRev++;
+    cnt.cyc[3] += __rdtsc() - t1;
+#endif
   }
+#ifdef OCC_PROFILE
+  unsigned long long t2 = __rdtsc();
+  struct DispTimer {
+    Counts &c;
+    unsigned long long t2, t0;
+    ~DispTimer() {
+      unsigned long long t3 = __rdtsc();
+      c.cyc[5] += t3 - t2;
+      c.cyc[0] += t3 - t0;
+    }
+  } dispTimer = {cnt, t2, t0};
+#endif
   for (int gi : groups) {
     const DispGroup &g = s_Groups[gi];
     const visvec_t *from = NULL;
@@ -2124,11 +2468,47 @@ void Occluders_Report(void) {
     tests += c->tests;
     planar += c->planar;
     disp += c->disp;
+#ifdef OCC_PROFILE
+    ProfAdd(s_Prof, *c);
+#endif
     *c = Counts();
   }
   Msg("Occluders: %lld target windows tested, %lld dropped by faces, %lld by "
       "displacements\n",
       tests, planar, disp);
+#ifdef OCC_PROFILE
+  {
+    const Counts &t = s_Prof;
+    Msg("Occluders profile: components scanned fwd %lld rev %lld; box meets "
+        "fwd %lld rev %lld\n",
+        t.scan[0], t.scan[1], t.box[0], t.box[1]);
+    for (int d = 0; d < 2; d++)
+      Msg("Occluders profile: %s cover calls %lld, sides ok %lld, cross ok "
+          "%lld, C ok %lld, bounds ok %lld, outline clear %lld\n",
+          d ? "rev" : "fwd", t.cover[d][0], t.cover[d][1], t.cover[d][2],
+          t.cover[d][3], t.cover[d][4], t.cover[d][5]);
+    Msg("Occluders profile: cross-sections %lld, on average %.1f window vertices, %.1f crossing points, %.1f hull vertices\n",
+        t.xsCalls, (double)t.xsWin / std::max(1LL, t.xsCalls), (double)t.xsPoints / std::max(1LL, t.xsCalls),
+        (double)t.xsKept / std::max(1LL, t.xsCalls));
+    Msg("Occluders profile: planar forward proof found %lld, then no reverse "
+        "block %lld\n",
+        t.foundFwd, t.foundFwdNoRev);
+    Msg("Occluders profile: heightfield groups tested %lld, hull+bounds %lld, "
+        "outline clear %lld, inside %lld, S above %lld, T above %lld, Q loop "
+        "%lld, blocked %lld\n",
+        t.grp[0], t.grp[1], t.grp[2], t.grp[3], t.grp[4], t.grp[5], t.grp[6],
+        t.grp[7]);
+    Msg("Occluders profile: Gcycles block %.2f (fwd loop %.2f of which cover "
+        "%.2f; rev loop %.2f of which cover %.2f; displacement loop %.2f)\n",
+        t.cyc[0] * 1e-9, t.cyc[1] * 1e-9, t.cyc[2] * 1e-9, t.cyc[3] * 1e-9,
+        t.cyc[4] * 1e-9, t.cyc[5] * 1e-9);
+    Msg("Occluders profile: Gcycles in CoverOneWay: side tests %.2f, first "
+        "CrossSection %.2f, second %.2f, leaf clip %.2f; SideOfSurface "
+        "%.2f\n",
+        t.cyc[6] * 1e-9, t.cyc[7] * 1e-9, t.cyc[8] * 1e-9, t.cyc[9] * 1e-9,
+        t.cyc[11] * 1e-9);
+  }
+#endif
 #ifdef OCC_VERIFY
   Msg("Occluders verify: %lld displacement drops, %lld checked (every %d-th), "
       "%lld segments between the windows, %lld not blocked both ways\n",
