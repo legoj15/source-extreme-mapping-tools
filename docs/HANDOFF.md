@@ -162,6 +162,20 @@ This section supersedes the midday one where they disagree.
 - Delegation: fightspace3 stall, `impl-opus` (starts above GLM: it is profiling and fixing against hours-long live GPU runs; brief `brief_fs3_stall.md`, branch claude/fs3-stall).
 - Review lanes: shop26 timed out on two of five groups (VRAD series, #98 round 3); GLM-flash carried those.
 
+## 2026-11-29, morning
+- Merged and pushed:
+  - #191 (95387d7e): `-fast` displacement samples on the full path's grid with per-cell areas. GLM's first patch changed nothing (bounce sums scale with patch count); `impl` found the missing area and the wrong grid. Brush faces under `-fast` are left to #193.
+  - #189 (42202084, 8362b9d5, doc fix 4dfb4c42): settled with no compiler change. `-mergeflow` drops 457-635 on d1_02, and `vvis_chain_line.py` proves no line passes the default flow's 17-portal chain (113,864 LPs, exit 1, both directions). Three review rounds on the tool; the orchestrator adjudicated the leftovers (non-finite LP results count as failures, `--slope` < 1 refused, grazing-line and fan-budget wording).
+  - fightspace3 face pass (8514cfad, Refs #140 #176): phase timing lines and four exact speedups of the capped-mirror sweep. The final review's lows were fixed inline (a coordinate bound on the linear mirror test, the unlocked count read documented, `BSPWALK_FACE_ONLY` gated on `BSPWALK_DEBUG`). d1 tiers are identical to master at the default spacing and at es4; suites pass on master.
+  - fightspace3 still does not finish level 0. The mirror loop is the remaining cost: one face pairs every candidate through each of ~900 coplanar water windows separately. Next: a merged window per coplanar water surface (geometrically the same union, but the hashed pairs change, so prove any tier move with traces), and #176 item 1 (per-piece sureness).
+- Owner decision: #190 item 1, keep the CPU tie rule; quick's 0.006 % is a known tie difference.
+- Delegations:
+  - #189 round 3: `impl` (Sonnet), the same agent as rounds 1-2; accepted.
+  - #189 reviews: Haiku FAIL on round 2 (all fixed by round 3, plus a wrong doc figure the orchestrator fixed). review_fast: shop26 busy, deepseek-flash stood in; it and glm-flash both found the slope and LP-status points, already fixed by round 3.
+  - fightspace3 review fixes: the orchestrator (under 30 lines, from review findings). A Python byte replace on a CRLF file turned a `\n` escape into a real line break; check the build's exit before trusting suite runs on a "fresh" exe.
+  - #193 and #190 items 2-4: `impl` each (starts above GLM: both are measurement loops against live VRAD compiles).
+  - #187 + #188: `impl` (starts above GLM: traces and tier diffs on d1 against live bspwalk runs).
+
 ## Seen in passing
 - VRAD, 2026-11-27 (from the Haiku reviewer's reads; the first checked by grep): `PrintAndResetParallelFaceVectorWarnings` (`lightmap.cpp`) has no caller, so the warning about faces with parallel texture vectors that `CalcFaceVectors` counts is never printed; two lines after a `break` in the kernel's point-light loop are dead; on the CPU a point or spot light's shadow fraction multiplies only the flat dot, not the bump dots (`GatherSampleStandardLightSSE`), which differs from the kernel only where visibility is fractional (texture shadows): #175's item 14, still unmeasured.
 - VRAD's DLL path (incremental lighting), from the reviews of #185, none reachable today: `FindAmbientSkyLight` (`vraddetailprops.cpp`) caches a light pointer in a function static that nothing invalidates; the GPU light table is uploaded once in `RadWorld_Start`, so an incremental `-cuda` run would read a stale table (the DLL never sets the GPU flag); `FreeDLights` and the incremental pass free a light without its `pvs` array (a small leak per relight).
