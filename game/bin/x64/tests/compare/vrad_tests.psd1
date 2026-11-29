@@ -57,7 +57,8 @@
         # (#172), 0.0368 with the patch's mean light (#180), 0.0300 with the watertight ray test (#173).
         # CPU against GPU stands at 0.0060 (0.0014 before #173): the tie rule of the new edge test (docs section 3,
         # item 4) matches the hardware on every tie of validation_radiosity but not on all of this map's; with the
-        # opposite convention this map is at 0.0000 and radiosity at 0.0918.
+        # opposite convention this map is at 0.0000 and radiosity at 0.0918. The owner decided on 2026-11-29 (#190) to keep
+        # the rule: 0.0060 is a known tie difference.
         RefCpuLightmapThreshold = 0.04
         CpuGpuLightmapThreshold = 0.01
         ArchiveSuffix     = "quick"
@@ -71,10 +72,14 @@
         CpuGpuTolerance = 0.5
         # Reference against CPU: 0.0125 before the series; 0.0562 with the near-patch form factor (#182), 0.0571 (#172),
         # 0.1228 with the patch's mean light (#180), 0.1694 to 0.1724 with the watertight ray test (#173: the sky
-        # leak of the stock tracer is gone). CPU against GPU: 0.0741 before #173, 0.0173 with the watertight test; what
-        # is left is broad and small (about 5 units of 255 on many luxels), not on edges, and not yet explained.
-        RefCpuLightmapThreshold = 0.22
-        CpuGpuLightmapThreshold = 0.03
+        # leak of the stock tracer is gone), 0.1736 to 0.1774 once the CPU's bounce visibility takes the props' alpha test (#190; docs
+        # section 3, item 7). CPU against GPU: 0.0741 before #173, 0.0173 with the watertight test; that remainder was the
+        # bounce (0.0000 with -bounce 0): the GPU's patch-to-patch visibility let rays through the transparent texels of the
+        # props and the CPU's did not (16,045,376 transfers against 15,940,495). Now the CPU's does too: 0.0010, the GPU still
+        # 518 patch pairs more of 16.0 million (radiosity and quick: 13 and 19), probably the tie rule of docs section 3,
+        # item 4; not traced pair by pair.
+        RefCpuLightmapThreshold = 0.23
+        CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "props"
         Groups            = @("props")
     }
@@ -129,6 +134,27 @@
         RefCpuLightmapThreshold = 0.12
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "props_textureshadows"
+        Groups            = @("props")
+    }
+    local_textureshadows = @{
+        MapName           = "validation_vrad_localtextureshadows"
+        ExtraArgs         = @("-textureshadows", "-StaticPropPolys", "-StaticPropLighting", "-lights", "E:\lights_custom.rad")
+        TimeoutMultiplier = 8.0
+        RefCpuTolerance  = 3
+        CpuGpuTolerance = 5
+        # A small room (a 1536 square floor under a sky box) with the three alpha-tested props of props_textureshadows, its sun
+        # and six point and two spot lights among them (validation_vrad_localtextureshadows.vmf; the BSP is a git-ignored fixture
+        # like the others: vbsp_lmo -game <sourcetest> on the VMF, into tests\maps). The only test with a local light and
+        # -textureshadows; the sun-only maps cannot show what a light that stands among the props does (#190). Two defects
+        # made CPU against GPU 4.9599 here: the CPU counted a transparent triangle that lies beyond the end of the ray (past
+        # the light) when the ray visited its leaf (stock too: reference against CPU 0.1689 -> 4.7873), and the GPU's any-hit
+        # program, which adds a triangle's alpha to the ray's coverage, could be called more than once for one triangle
+        # (OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL). With both fixed CPU against GPU is 0.0653: one lightmap step
+        # on about 1,900 luxels, only with the sky ambient on (0.0001 with the sun alone), a rounding of the 162-direction sum.
+        # Reference against CPU is the deliberate difference of docs section 3, item 6 (the limit is the figure plus a quarter).
+        RefCpuLightmapThreshold = 6.0
+        CpuGpuLightmapThreshold = 0.1
+        ArchiveSuffix     = "local_textureshadows"
         Groups            = @("props")
     }
     named_lights = @{
