@@ -34,6 +34,7 @@
 // $NoKeywords: $
 //=============================================================================//
 #include "vis.h"
+#include "occluders.h"
 #include "threads.h"
 #include <algorithm>
 #include <cmath>
@@ -136,6 +137,12 @@ struct Winding {
   int n;
   V3 p[MAXW];
 };
+
+// -occluders hands windings to Occluders_Block as visvec_t arrays.
+static_assert(sizeof(V3) == sizeof(visvec_t), "V3 and visvec_t share a layout");
+inline const visvec_t *VisPts(const Winding &w) {
+  return reinterpret_cast<const visvec_t *>(w.p);
+}
 
 inline void Wcopy(Winding &dst, const Winding &src) {
   dst.n = src.n;
@@ -860,6 +867,12 @@ struct U2Worker {
         continue;
       if (!ClipToSeperators(Wd, source, pass, true))
         continue;
+      // -occluders: drawn opaque geometry in pq.leaf blocks every line
+      // through the source, the window on q and the target, both ways
+      if (g_bOccluders && Occluders_Block(pq.leaf, VisPts(source), source.n,
+                                          VisPts(Wd), Wd.n, VisPts(pass),
+                                          pass.n))
+        continue;
       BitSet(U2P, r);
       Arrive(r, source, pass);
     }
@@ -881,6 +894,10 @@ struct U2Worker {
         continue;
       Winding pass, source;
       if (!Step(m.portals[r], P->w, pass, source))
+        continue;
+      if (g_bOccluders && Occluders_Block(P->leaf, VisPts(source), source.n,
+                                          VisPts(source), source.n,
+                                          VisPts(pass), pass.n))
         continue;
       BitSet(U2P, r);
       Arrive(r, source, pass);

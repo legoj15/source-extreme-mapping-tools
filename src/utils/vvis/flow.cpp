@@ -6,6 +6,7 @@
 //
 //=============================================================================//
 #include "vis.h"
+#include "occluders.h"
 #include <emmintrin.h> // SSE2
 #include "threads.h"
 #include "tier0/threadtools.h"
@@ -858,6 +859,17 @@ static bool MTFlowEnter(portal_t *p, leaf_t *leaf, threaddata_t *thread,
     stack->pass = ClipToSeperators(prevstack->pass, stack->source, stack->pass,
                                    true, stack);
     if (!stack->pass)
+      return false;
+  }
+
+  // -occluders: drawn opaque geometry in this leaf blocks every line through
+  // the chain both ways, so p is neither marked nor flowed through. The window
+  // into this leaf is the previous pass, or the source on the first step.
+  if (g_bOccluders) {
+    const winding_t *into = prevstack->pass ? prevstack->pass : stack->source;
+    if (Occluders_Block((int)(leaf - leafs), stack->source->points,
+                        stack->source->numpoints, into->points, into->numpoints,
+                        stack->pass->points, stack->pass->numpoints))
       return false;
   }
 
