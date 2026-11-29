@@ -261,6 +261,15 @@ Examples:
                              'maximum lightmap scale')
     parser.add_argument('--vis-debug', action='store_true',
                         help='Paint never-visible faces with dev_measuregeneric01b')
+    parser.add_argument('--drop-hidden', action='store_true',
+                        help='With the visibility check (--visibility-check or '
+                             '--vis-only), write TOOLS/TOOLSNODRAW on every '
+                             'side no reachable eye can see, so VBSP emits no '
+                             'face for it (the brush stays: collision, the BSP '
+                             'tree and vis are unchanged); tier B of '
+                             '--bspwalk-tiers is a ray search and not a proof, '
+                             'so a wrongly dropped side leaves a hole a player '
+                             'can see')
     parser.add_argument('--vis-only', action='store_true',
                         help='Only paint the map by visibility: compile it '
                              '(VBSP -emitsideids, then VVIS -fast) or take '
@@ -463,6 +472,18 @@ def _main(argv: Optional[Sequence[str]]) -> int:
         # the same painting --vis-debug does.
         args.visibility_check = True
         args.vis_debug = True
+    if args.drop_hidden:
+        # #102: the drop reads the visibility check's result, so one must be
+        # about to run. Painting the faces and removing them are exclusive;
+        # --vis-only is excepted because painting IS that mode — there the
+        # never-visible class becomes TOOLSNODRAW instead of the proxy texture.
+        if not (args.visibility_check or args.vis_only):
+            parser.error("--drop-hidden needs the bspwalk visibility check's "
+                         "result: pass --visibility-check (or --vis-only) too")
+        if args.vis_debug and not args.vis_only:
+            parser.error("--drop-hidden cannot be combined with --vis-debug: "
+                         "one paints the never-visible faces, the other removes "
+                         "them")
     if args.smooth_tolerance is not None and args.smooth_tolerance <= 0:
         # The GUI's 0 = off; nothing can be reproduced within a tolerance <= 0.
         print(f"  WARNING: --smooth-tolerance {args.smooth_tolerance:g} is not "
@@ -618,6 +639,13 @@ def _run_pipeline(args, input_path: Path, output_path: Path,
     # ─── Final modification: vis-debug proxy textures ─────────────────────────
     if getattr(args, 'vis_debug', False) and not args.dry_run:
         _apply_vis_debug(root, result)
+
+    # ─── Final modification: --drop-hidden removal (#102) ─────────────────────
+    # Deliberately after the scales are written: the solver solved the hidden
+    # sides like any others (its inputs were built long before this), and the
+    # drop is only this material rewrite — VBSP then emits no face for them.
+    if getattr(args, 'drop_hidden', False) and not args.dry_run:
+        _drop_hidden_sides(root, result)
 
     # ─── Write ────────────────────────────────────────────────────────────────
     if args.dry_run:
@@ -842,9 +870,15 @@ def _build_scale_report(root, result: dict, args, input_path: Path,
     side_floors = data.get('side_floors') or {}
     floor_kinds = data.get('floor_kinds') or {}
     pre_vis_materials = data.get('pre_vis_debug_materials') or {}
+    # #102: what --drop-hidden removed, per tier ({tier: side ids}), and the
+    # same sides flat for the per-side flags.
+    dropped_hidden = data.get('dropped_hidden') or {}
+    dropped_flat = (set().union(*dropped_hidden.values()) if dropped_hidden
+                    else set())
     flag_sets = (('never_visible', result.get('never_visible_sides')),
                  ('raw_never_visible', result.get('raw_nv_sides')),
                  ('cubemap_only', result.get('cubemap_only_sides')),   # #149
+                 ('dropped_hidden', dropped_flat),                     # #102
                  ('culled', data.get('culled_sides')),
                  ('texlight', result.get('texlight_sides')))
 
@@ -954,6 +988,10 @@ def _build_scale_report(root, result: dict, args, input_path: Path,
             'args': {name: getattr(args, name, None) for name in _REPORT_ARGS},
             'result': _scalar_fields(solver_obj) if solver_obj is not None else {},
             'vrad_patches': result.get('vrad_patches'),
+            # #102: the sides --drop-hidden turned into TOOLSNODRAW, per tier
+            # (their records above keep the material each one had).
+            'dropped_hidden': {tier: sorted(ids) for tier, ids in
+                               sorted(dropped_hidden.items())} or None,
         },
         'sides': sides,
     }
@@ -1021,6 +1059,15 @@ def _vertex_budget_met(result: dict) -> bool:
     return sr.optimized_verts <= sr.vertex_budget
 
 
+def _vis_holders(root) -> list:
+    """The nodes whose sides bspwalk classified: worldspawn's own solids and
+    func_detail's. func_detail compiles into the world model, so bspwalk saw
+    its faces like world ones; other brush entities are separate models."""
+    return list(root.get_children_by_name('world')) + [
+        e for e in root.get_all_recursive('entity')
+        if (e.get_property('classname') or '').lower() == 'func_detail']
+
+
 def _apply_vis_debug(root, result: dict) -> Tuple[int, int, int]:
     """Paint sides with proxy textures (--vis-debug, --vis-only).
 
@@ -1041,11 +1088,7 @@ def _apply_vis_debug(root, result: dict) -> Tuple[int, int, int]:
 
     original_materials = result.setdefault('report_data', {}).setdefault(
         'pre_vis_debug_materials', {})
-    # func_detail compiles into the world model, so bspwalk classified its
-    # faces like world ones; other brush entities are separate models.
-    holders = list(root.get_children_by_name('world')) + [
-        e for e in root.get_all_recursive('entity')
-        if (e.get_property('classname') or '').lower() == 'func_detail']
+    holders = _vis_holders(root)
     counts = dict.fromkeys(_CLASS_MATS, 0)
     for holder in holders:
         for solid in holder.get_children_by_name('solid'):
@@ -1073,6 +1116,74 @@ def _apply_vis_debug(root, result: dict) -> Tuple[int, int, int]:
                     side.set_property('material', _CLASS_MATS[cls])
     print(f"\n  [Vis Debug] Painted {sum(counts.values())} world and func_detail faces with proxy textures.", flush=True)
     return counts['never'], counts['cubemap'], counts['visible']
+
+
+#: What --drop-hidden writes on a side: VBSP emits no face for a nodraw one.
+NODRAW_MATERIAL = 'TOOLS/TOOLSNODRAW'
+
+
+def _drop_hidden_sides(root, result: dict) -> Dict[str, int]:
+    """--drop-hidden (#102): write TOOLS/TOOLSNODRAW on every side the
+    visibility check found hidden, so VBSP emits no face for it when the user
+    compiles the output. The brush itself stays: collision, the BSP tree and
+    vis are unchanged — only the surface stops being drawn and lit.
+
+    Never dropped: texlight sides (they emit light), cubemap-only sides (#149:
+    a cubemap sees them, so they are not hidden), sides already on a TOOLS/
+    material, displacement sides (a side with a dispinfo child) and sides of
+    brush entities other than func_detail — the same holders _apply_vis_debug
+    walks.
+
+    The sides come from result's raw_nv_sides, the ones --bspwalk-tiers
+    selected; nv_tier_sides splits them per tier for the report. The original
+    materials are kept in report_data['pre_vis_debug_materials'] (as --vis-debug
+    does), so a side can be restored by hand. Returns how many sides were
+    dropped, per tier."""
+    nv_sides = result.get('raw_nv_sides', result.get('never_visible_sides', set()))
+    cube_sides = result.get('cubemap_only_sides', set())
+    texlight_skip = result.get('texlight_sides', set())
+    texlight_mats = result.get('texlight_mats', set())
+    tier_sides: Dict[str, Set[int]] = result.get('nv_tier_sides') or {}
+    report_data = result.setdefault('report_data', {})
+    # setdefault, not a plain write: under --vis-only the paint ran first and
+    # already recorded the map's own material, which is the one a restore needs.
+    originals = report_data.setdefault('pre_vis_debug_materials', {})
+
+    dropped: Dict[str, Set[int]] = {tier: set() for tier in tier_sides}
+    for holder in _vis_holders(root):
+        for solid in holder.get_children_by_name('solid'):
+            for side in solid.get_children_by_name('side'):
+                sid = side.get_property('id')
+                if not sid:
+                    continue
+                sid_int = int(sid)
+                if sid_int not in nv_sides:
+                    continue
+                cur_mat = (side.get_property('material') or '').upper().replace('\\', '/').strip('/')
+                if (cur_mat.startswith('TOOLS/') or cur_mat in texlight_mats
+                        or sid_int in texlight_skip
+                        or sid_int in cube_sides
+                        or side.get_children_by_name('dispinfo')):
+                    continue
+                originals.setdefault(sid_int, side.get_property('material') or '')
+                side.set_property('material', NODRAW_MATERIAL)
+                for tier, members in tier_sides.items():
+                    if sid_int in members:
+                        dropped[tier].add(sid_int)
+
+    report_data['dropped_hidden'] = dropped
+    if 'B' in tier_sides:
+        print("  WARNING: --drop-hidden with tier B: tier B is a ray search "
+              "that found no sight line, not a proof like tier A, so a face it "
+              "wrongly calls hidden leaves a hole a player can see. Check the "
+              "result first (a --vis-debug run paints what would go), or use "
+              "--bspwalk-tiers A.", file=sys.stderr, flush=True)
+    counts = {tier: len(members) for tier, members in dropped.items()}
+    parts = ', '.join(f"{tier}: {counts[tier]}"
+                      for tier in ('A', 'B') if tier in counts)
+    print(f"\n  [Drop Hidden] {sum(counts.values())} sides dropped ({parts})",
+          flush=True)
+    return counts
 
 
 def _print_solver_results(result, args):
@@ -1218,23 +1329,26 @@ def _find_texlight_sides(args, tools: _Tools, face_data: dict,
 
 def _run_visibility_check(args, bsp_path: Path, tools: _Tools, face_data: dict,
                           texlight_sides: set, vis_only: bool = False
-                          ) -> Optional[Tuple[set, set, set]]:
+                          ) -> Optional[Tuple[set, set, set, Dict[str, Set[int]]]]:
     """Run bspwalk on bsp_path and cross-reference its hidden faces with the
-    matched VMF sides: (raw_nv_sides, never_visible_sides, cubemap_only_sides),
-    or None after printing why the check failed (the caller turns None into a
-    nonzero exit). never_visible_sides leaves out texlights and has its
-    face_data luminances overridden to dark (see _mark_never_visible);
-    raw_nv_sides keeps them. cubemap_only_sides (#149) are the sides no player
-    eye sees but an env_cubemap viewpoint does: not hidden. Nothing is
-    overridden here; the optimizer makes them its low-priority group
-    (_run_bsp_mode), the painter gives them their own material.
+    matched VMF sides: (raw_nv_sides, never_visible_sides, cubemap_only_sides,
+    nv_tier_sides), or None after printing why the check failed (the caller
+    turns None into a nonzero exit). never_visible_sides leaves out texlights
+    and has its face_data luminances overridden to dark (see
+    _mark_never_visible); raw_nv_sides keeps them. cubemap_only_sides (#149)
+    are the sides no player eye sees but an env_cubemap viewpoint does: not
+    hidden. Nothing is overridden here; the optimizer makes them its
+    low-priority group (_run_bsp_mode), the painter gives them their own
+    material. nv_tier_sides (#102) splits raw_nv_sides per bspwalk tier, for
+    --drop-hidden's report.
 
     The one copy of the check: the optimizer (--visibility-check) and
     --vis-only both call it. vis_only only changes the wording of what the
     result is used for (painting, not a scale)."""
     # bspwalk: hidden faces in the tiers --bspwalk-tiers selects (default A,B)
     from bspwalk_runner import (run_bspwalk, summary, spacing_warnings, cubemap_report,
-                                void_reason, split_args, cubemap_only_faces, BspwalkError)
+                                void_reason, split_args, cubemap_only_faces,
+                                parse_tiers, BspwalkError)
     import subprocess
     game_dir = tools.game_dir
     print("  Running bspwalk...", flush=True)
@@ -1338,7 +1452,11 @@ def _run_visibility_check(args, bsp_path: Path, tools: _Tools, face_data: dict,
               + ("are seen only from cubemap viewpoints" if vis_only
                  else "→ max scale (seen only from cubemap viewpoints)"),
               flush=True)
-    return raw_nv_sides, never_visible_sides, cubemap_only_sides
+    # #102: the same hidden sides per tier, so --drop-hidden can report which
+    # tier's claim each removal rests on.
+    nv_tier_sides = _never_visible_tier_sides(
+        face_data, nv_bsp_faces, _face_tiers(bw), parse_tiers(args.bspwalk_tiers))
+    return raw_nv_sides, never_visible_sides, cubemap_only_sides, nv_tier_sides
 
 
 def _run_bsp_mode(args, root, t0: float, tools: _Tools,
@@ -1534,12 +1652,13 @@ def _run_bsp_mode(args, root, t0: float, tools: _Tools,
     never_visible_sides: set = set()
     raw_nv_sides: set = set()   # filled by the bspwalk cross-reference
     cubemap_only_sides: set = set()   # #149, likewise
+    nv_tier_sides: Dict[str, Set[int]] = {}   # #102: those sides, per tier
     if getattr(args, 'visibility_check', False):
         checked = _run_visibility_check(
             args, bsp_path, tools, face_data, texlight_sides)
         if checked is None:
             return None
-        raw_nv_sides, never_visible_sides, cubemap_only_sides = checked
+        raw_nv_sides, never_visible_sides, cubemap_only_sides, nv_tier_sides = checked
 
     # #149: the sides only cubemap viewpoints see are the low-priority group.
     # Their luminances are flattened like a never-visible side's, so the solver
@@ -1726,6 +1845,7 @@ def _run_bsp_mode(args, root, t0: float, tools: _Tools,
             'never_visible_sides': never_visible_sides,
             'raw_nv_sides': raw_nv_sides,
             'cubemap_only_sides': cubemap_only_sides,
+            'nv_tier_sides': nv_tier_sides,
             'texlight_sides': texlight_sides,
             'texlight_mats': texlight_mats,
             'report_data': report_data,
@@ -1824,6 +1944,7 @@ def _run_bsp_mode(args, root, t0: float, tools: _Tools,
             'never_visible_sides': never_visible_sides,
             'raw_nv_sides': raw_nv_sides,
             'cubemap_only_sides': cubemap_only_sides,
+            'nv_tier_sides': nv_tier_sides,
             'texlight_sides': texlight_sides,
             'texlight_mats': texlight_mats,
             'report_data': report_data,
@@ -2092,6 +2213,41 @@ def _cubemap_only_sides(face_data: dict, nv_bsp_faces: set,
                 and not bsp_indices.isdisjoint(cube_bsp_faces)):
             cubemap_sides.add(side_id)
     return cubemap_sides
+
+
+def _face_tiers(bw: dict) -> Dict[int, str]:
+    """BSP face index -> its bspwalk tier ('A', 'B', 'visible', ...), from the
+    check's JSON; the entries run_bspwalk already accepted. Anything malformed
+    is simply absent."""
+    faces = bw.get('faces') if isinstance(bw, dict) else None
+    if not isinstance(faces, list):
+        return {}
+    return {int(f['face']): f.get('tier') for f in faces
+            if isinstance(f, dict) and 'face' in f}
+
+
+def _never_visible_tier_sides(face_data: dict, nv_bsp_faces: set,
+                               tier_of_face: Dict[int, str],
+                               tiers: Sequence[str]) -> Dict[str, Set[int]]:
+    """#102: the never-visible VMF sides of _mark_never_visible, per bspwalk
+    tier.
+
+    A side carries the weakest tier any of its hidden faces has: tier A is a
+    PVS proof and tier B only a search that found no sight line, so a side with
+    one tier-B face counts as B. Every tier in `tiers` gets a key, empty or
+    not, so a caller can tell which tiers --bspwalk-tiers asked for; each side
+    lands in exactly one, so the per-tier counts of a --drop-hidden run sum to
+    the number of sides dropped."""
+    sides: Dict[str, Set[int]] = {tier: set() for tier in tiers}
+    for side_id, fld in face_data.items():
+        bsp_indices = set(fld.bsp_face_indices)
+        if not (bsp_indices and bsp_indices.issubset(nv_bsp_faces)):
+            continue
+        face_tiers = {tier_of_face.get(index) for index in bsp_indices}
+        tier = 'B' if 'B' in face_tiers else 'A' if 'A' in face_tiers else None
+        if tier in sides:
+            sides[tier].add(side_id)
+    return sides
 
 
 def _plane_of(verts) -> Optional[Tuple[Tuple[float, float, float], float]]:
@@ -4731,7 +4887,9 @@ def _paint_by_visibility(args, root, bsp_path: Path,
     """Read bsp_path, run the bspwalk check on it and paint root's world and
     func_detail sides by the result (_apply_vis_debug). (never-visible,
     cubemap-only, visible) side counts, or None after printing why it failed.
-    The bsp needs no lighting: --vis-only never runs VRAD."""
+    With --drop-hidden the never-visible sides it may take then become
+    TOOLSNODRAW (#102, _drop_hidden_sides) instead of the proxy texture. The
+    bsp needs no lighting: --vis-only never runs VRAD."""
     from bsp_reader import BSPReader
     bsp = BSPReader(bsp_path)
     try:
@@ -4754,14 +4912,22 @@ def _paint_by_visibility(args, root, bsp_path: Path,
         args, bsp_path, tools, face_data, texlight_sides, vis_only=True)
     if checked is None:
         return None
-    raw_nv_sides, never_visible_sides, cubemap_only_sides = checked
-    return _apply_vis_debug(root, {
+    raw_nv_sides, never_visible_sides, cubemap_only_sides, nv_tier_sides = checked
+    vis_result = {
         'raw_nv_sides': raw_nv_sides,
         'never_visible_sides': never_visible_sides,
         'cubemap_only_sides': cubemap_only_sides,
+        'nv_tier_sides': nv_tier_sides,
         'texlight_sides': texlight_sides,
         'texlight_mats': texlight_mats,
-    })
+    }
+    painted = _apply_vis_debug(root, vis_result)
+    # #102: after the paint, so the never-visible sides it is allowed to take
+    # end up TOOLSNODRAW instead of the proxy texture (the ones it must keep —
+    # displacements, say — stay painted never-visible).
+    if getattr(args, 'drop_hidden', False):
+        _drop_hidden_sides(root, vis_result)
+    return painted
 
 
 def _run_vis_only(args, root, input_path: Path, output_path: Path,

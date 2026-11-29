@@ -201,6 +201,9 @@ def _why(rec: dict, run: dict) -> List[str]:
 _FLAG_TEXT = {
     'never_visible': 'never visible (read as dark and flat, so it is cheap to coarsen)',
     'raw_never_visible': 'never visible by the raw visibility result',
+    'dropped_hidden': 'dropped by --drop-hidden (TOOLS/TOOLSNODRAW written on it, '
+                      'so VBSP emits no face for it; the record keeps the material '
+                      'it had, for a hand restore)',
     'culled': 'culled by VBSP (costs no BSP vertices; floored)',
     'texlight': 'texlight (emissive)',
 }
@@ -304,6 +307,12 @@ def cmd_summary(report: dict, args) -> List[str]:
     else:
         lines.append("calibration solver: " + ', '.join(
             f"{k}={_n(v)}" for k, v in result.items()))
+    dropped = run.get('dropped_hidden')
+    if dropped:
+        lines.append(f"{sum(len(ids) for ids in dropped.values()):,} sides dropped "
+                     f"by --drop-hidden ("
+                     + ", ".join(f"tier {t}: {len(ids)}"
+                                 for t, ids in sorted(dropped.items())) + ")")
     lines += ["", f"{len(sides):,} sides in the report", "by decision:"]
     by_decision = Counter(
         rec.get('decision')
