@@ -1939,6 +1939,27 @@ static void BuildBounceCSR_GPU(void) {
 }
 #endif // VRAD_RTX_CUDA_SUPPORT
 
+// The light the leaf patches hold in emitlight (what CollectLight just summed
+// into its total), as a mean over their area. The sum grows with the number of
+// patches, and a full compile has hundreds of times the patches of -fast (which
+// does not subdivide), so the sum says nothing about how much light a surface
+// gets; the mean can be compared between runs.
+static void MeanEmitLightPerArea(Vector &mean) {
+  double totalArea = 0.0;
+  double sum[3] = {0.0, 0.0, 0.0};
+  unsigned int uiPatchCount = g_Patches.Size();
+  for (unsigned int i = 0; i < uiPatchCount; i++) {
+    const CPatch &patch = g_Patches.Element(i);
+    if (patch.sky || patch.child1 != g_Patches.InvalidIndex())
+      continue;
+    totalArea += patch.area;
+    for (int j = 0; j < 3; j++)
+      sum[j] += (double)patch.area * emitlight[i][j];
+  }
+  for (int j = 0; j < 3; j++)
+    mean[j] = (totalArea > 0.0) ? (float)(sum[j] / totalArea) : 0.0f;
+}
+
 /*
 =============
 BounceLight
@@ -2059,8 +2080,12 @@ void BounceLight(void) {
     CollectLight(added);
     totalCollectTime += Plat_FloatTime() - startCollect;
 
-    Msg("\tBounce #%i added RGB(%.0f, %.0f, %.0f) (%.2f seconds)\n", i + 1,
-        added[0], added[1], added[2], endBounce - startBounce);
+    Vector addedPerArea;
+    MeanEmitLightPerArea(addedPerArea);
+    Msg("\tBounce #%i added RGB(%.0f, %.0f, %.0f), per unit area RGB(%.3f, "
+        "%.3f, %.3f) (%.2f seconds)\n",
+        i + 1, added[0], added[1], added[2], addedPerArea[0], addedPerArea[1],
+        addedPerArea[2], endBounce - startBounce);
 
     if (i + 1 == numbounce ||
         (added[0] < 1.0 && added[1] < 1.0 && added[2] < 1.0))

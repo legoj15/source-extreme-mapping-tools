@@ -2494,12 +2494,12 @@ static void AddFaceSamplesToPatches(int facenum, facelight_t *fl, int slot) {
     }
   } else {
     // A displacement's lightmap is a grid over its (u, v) square: a sample's
-    // square is one cell of it (-fast has one cell fewer a side), the world area
-    // its own (the winding's area), spread over the cell.
+    // square is one cell of it (-fast makes the same grid), the world area its
+    // own (the winding's area), spread over the cell.
     float width = (float)(f->m_LightmapTextureSizeInLuxels[0] + 1);
     float height = (float)(f->m_LightmapTextureSizeInLuxels[1] + 1);
-    float stepU = do_fast ? 1.0f / max(width - 1.0f, 1.0f) : 1.0f / width;
-    float stepV = do_fast ? 1.0f / max(height - 1.0f, 1.0f) : 1.0f / height;
+    float stepU = 1.0f / width;
+    float stepV = 1.0f / height;
     for (int i = 0; i < fl->numsamples; i++) {
       const sample_t &s = fl->sample[i];
       Vector2D boxMins(max(s.coord[0] - 0.5f * stepU, 0.0f),

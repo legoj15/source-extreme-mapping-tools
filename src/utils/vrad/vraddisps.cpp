@@ -1838,6 +1838,16 @@ bool CVRadDispMgr::BuildDispLuxels( lightinfo_t *pLightInfo, facelight_t *pFaceL
 
 
 //-----------------------------------------------------------------------------
+// Purpose: the quick version of BuildDispSamples (-fast): the same samples, with
+//          no windings and no luxels of their own.
+//          A sample is the centre of one cell of a width x height grid laid over
+//          the (u, v) square of the displacement, at the same place the full path
+//          puts it, and its area is the area of the cell's winding on the surface
+//          (corners with no push off it, summed as WindingArea sums them).
+//          AddFaceSamplesToPatches spreads a sample's area over its cell, so a
+//          patch gets the world area of the part of it that the sample covers: a
+//          sample with no area gives its patch no direct light, and a
+//          displacement's patches then send no first bounce.
 //-----------------------------------------------------------------------------
 bool CVRadDispMgr::BuildDispSamplesAndLuxels_DoFast( lightinfo_t *pLightInfo, facelight_t *pFaceLight, int ndxFace )
 {
@@ -1863,10 +1873,26 @@ bool CVRadDispMgr::BuildDispSamplesAndLuxels_DoFast( lightinfo_t *pLightInfo, fa
 	if( !pFaceLight->luxel || !pFaceLight->luxelNormals )
 		return false;
 
-	float stepU = 1.0f / ( float )( width - 1 );
-	float stepV = 1.0f / ( float )( height - 1 );
+	// the steps in uv space: one cell per sample, as in BuildDispSamples
+	float stepU = 1.0f / ( float )width;
+	float stepV = 1.0f / ( float )height;
 	float halfStepU = stepU * 0.5f;
 	float halfStepV = stepV * 0.5f;
+
+	// the corners of the cells on the surface (the cells share them)
+	CUtlVector<Vector> corners;
+	corners.SetCount( ( width + 1 ) * ( height + 1 ) );
+	for( int ndxV = 0; ndxV < ( height + 1 ); ndxV++ )
+	{
+		for( int ndxU = 0; ndxU < ( width + 1 ); ndxU++ )
+		{
+			Vector &corner = corners[( ndxV * ( width + 1 ) ) + ndxU];
+			corner.Init( 0.0f, 0.0f, 0.0f );
+			// width * ( 1 / width ) can come out a rounding step over 1, off the surface
+			Vector2D uv( min( ndxU * stepU, 1.0f ), min( ndxV * stepV, 1.0f ) );
+			pDispTree->DispUVToSurfPoint( uv, corner, 0.0f );
+		}
+	}
 
 	for( int ndxV = 0; ndxV < height; ndxV++ )
 	{
@@ -1881,6 +1907,19 @@ bool CVRadDispMgr::BuildDispSamplesAndLuxels_DoFast( lightinfo_t *pLightInfo, fa
 
 			pDispTree->DispUVToSurfPoint( pFaceLight->sample[ndx].coord, pFaceLight->sample[ndx].pos, 1.0f );
 			pDispTree->DispUVToSurfNormal( pFaceLight->sample[ndx].coord, pFaceLight->sample[ndx].normal );			
+
+			// the area of the cell: the winding BuildDispSamples makes of it
+			Vector cell[4];
+			cell[0] = corners[( ndxV * ( width + 1 ) ) + ndxU];
+			cell[1] = corners[( ( ndxV + 1 ) * ( width + 1 ) ) + ndxU];
+			cell[2] = corners[( ( ndxV + 1 ) * ( width + 1 ) ) + ( ndxU + 1 )];
+			cell[3] = corners[( ndxV * ( width + 1 ) ) + ( ndxU + 1 )];
+			winding_t cellWinding;
+			cellWinding.numpoints = 4;
+			cellWinding.p = cell;
+			cellWinding.maxpoints = 4;
+			cellWinding.next = NULL;
+			pFaceLight->sample[ndx].area = WindingArea( &cellWinding );
 
 			pFaceLight->luxel[ndx] = pFaceLight->sample[ndx].pos;
 			pFaceLight->luxelNormals[ndx] = pFaceLight->sample[ndx].normal;
