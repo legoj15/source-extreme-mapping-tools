@@ -30,7 +30,8 @@ R bounds |d| (derived from the geometry when some portal lies off k0's plane, wh
 every line; --slope otherwise), so a triangle of k0 is ruled out when its centre's t plus that
 bound is <= 0, and is split in four otherwise. Up to four start portals are tried, the cheapest (least area times
 R^2) first, with growing budgets; any of them settles it. The last line says which result it is: a line;
-no line, every point of k0 ruled out (exact up to floating point and the LP's 1e-7 tolerance);
+no line, every point of k0 ruled out (exact up to floating point and the LP's 1e-7 tolerance; a line
+that only grazes a portal's edge, with zero clearance, counts as none);
 or no line found within the budgets (see --max-lps), with the largest t a missed line could have and the
 smallest cell reached. An LP the solver does not finish leaves its cell unknown (never ruled out),
 so a cell still unknown when the search stops makes the result "not ruled out". When no portal
@@ -46,7 +47,8 @@ Usage:
 
   --start    the cluster -trace started from (its first argument)
   --max-lps  the last budget per start portal (chain, prefix or suffix); up to
-             4 start portals x (1,000 + 10,000 + max-lps) LPs in all
+             4 start portals x (1,000 + 10,000 + max-lps) LPs in all, plus
+             the first fan of each start portal (its vertex count less two)
   --slope    bound on |d| (d . n0 = 1) for a start portal no other portal lies off
   --no-parts only the whole chain, not every prefix and suffix
 
@@ -360,7 +362,7 @@ def search_from(polys, k0, R, max_lps, rho_min, slope):
         r = linprog([0, 0, 0, -1], A_ub=Aub, b_ub=np.zeros(len(rows)), A_eq=A_eq, b_eq=[1.0],
                     bounds=bounds, method="highs")
         res["lps"] += 1
-        if r.status != 0 or r.x is None:
+        if r.status != 0 or r.x is None or not np.all(np.isfinite(r.x)):
             res["lp_failed"] += 1
             return None, None  # unknown: says nothing about lines through A
         return r.x[3], r.x[:3]
@@ -622,6 +624,8 @@ def main():
     ap.add_argument("--slope", type=float, default=1000.0)
     ap.add_argument("--no-parts", action="store_true")
     args = ap.parse_args()
+    if args.slope < 1.0:
+        ap.error("--slope must be at least 1 (it bounds |d| with d . n0 = 1)")
     if args.selftest:
         return selftest()
     if None in (args.prt, args.lin, args.bsp, args.start):
