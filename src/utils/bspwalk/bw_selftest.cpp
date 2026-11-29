@@ -1270,6 +1270,56 @@ static void TestVis()
 	Check( ok && clipped && Near( PiecesVolume( std::vector<EyePiece>( 1, half ) ), 500.0, 1e-6 ),
 		   "a box with its +z plane twice keeps one of them; clipped at x 5: %s (want a 500 piece)",
 		   clipped ? "builds" : "open" );
+	// the same clip through EyePolyClipWithin (the eye-piece split's): a part inside the piece's box passes
+	EyePiece within;
+	Check( ok && EyePolyClipWithin( twice, dvec3( 1, 0, 0 ), 5.0, within ) &&
+			   Near( PiecesVolume( std::vector<EyePiece>( 1, within ) ), 500.0, 1e-6 ),
+		   "EyePolyClipWithin keeps a part inside its piece's box: the clipped cube is a 500 piece" );
+
+	// h5d: the sheet of d1_trainstation_02 (#187): the column over static prop node 29219, peeled to no
+	// width (planes 0 and 3 face each other on one line, normal (-0.26, 0.97, 0)), 5.7u by 1.5u by 112u.
+	// The eye-piece split clipped it at z 111.9999, and EyePolyClip rebuilt a part from its planes alone
+	// that ran out to x -6317.79, 4,300u from the sheet, into eye cluster 7's region (58 faces kept
+	// visible untested). The split's clip must refuse a part outside the piece's box.
+	{
+		static const double SP[4][4] = {
+			{ -0.25890245604516798, 0.96590347253427966, 0, -128.01162298973816 },
+			{ -0.026177297727990816, 5.7760387259423484e-08, -0.9996573158256068, -2.5911543070671996 },
+			{ -0.0, -0.0, 1, 168.03125 },
+			{ 0.25890245604639278, -0.96590347253395137, -0.0, 128.01162298703639 },
+		};
+		static const double SV[6][3] = {
+			{ -2025.9361283451453, -675.56590650225326, 55.643716716830383 },
+			{ -2020.1918010647603, -674.02619462537837, 55.49329429291538 },
+			{ -2020.1918010647603, -674.02619462537837, 168.03125 },
+			{ -2025.9361283451453, -675.56590650225326, 168.03125 },
+			{ -2025.9360997913743, -675.56590650225326, 55.643715969108797 },
+			{ -2025.9360997913741, -675.56590650225326, 168.03125 },
+		};
+		EyePiece sheet;
+		sheet.kind = EYE_POLY;
+		sheet.source = EYESRC_NODE;
+		sheet.mins = dvec3( 1e300, 1e300, 1e300 );
+		sheet.maxs = dvec3( -1e300, -1e300, -1e300 );
+		for ( int i = 0; i < 4; i++ )
+		{
+			DPlane sp;
+			sp.n = dvec3( SP[i][0], SP[i][1], SP[i][2] );
+			sp.d = SP[i][3];
+			sheet.planes.push_back( sp );
+		}
+		for ( int i = 0; i < 6; i++ )
+		{
+			const dvec3 v( SV[i][0], SV[i][1], SV[i][2] );
+			sheet.verts.push_back( v );
+			sheet.mins = DMin( sheet.mins, v );
+			sheet.maxs = DMax( sheet.maxs, v );
+		}
+		EyePiece sheetPart;
+		const bool refused = !EyePolyClipWithin( sheet, dvec3( 0, 0, -1 ), -111.9999, sheetPart );
+		Check( refused, "the 6u sheet clipped at z 111.9999: the part %.2f..%.2fu in x is outside the piece's box (%.2f..%.2f), so it is refused",
+			   sheetPart.mins.x, sheetPart.maxs.x, sheet.mins.x, sheet.maxs.x );
+	}
 
 	// h5c: the same through FeetColumn: two slabs with flush undersides at z 40
 	// over the floor (x 16..48, then x 0..32), then a pillar through the column

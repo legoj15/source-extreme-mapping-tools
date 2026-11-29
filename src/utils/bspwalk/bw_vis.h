@@ -85,6 +85,10 @@ bool EyePolyFromPlanes( std::vector<DPlane> &planes, EyePiece &out );
 bool EyePolyFromPoints( const std::vector<dvec3> &pts, EyePiece &out );
 // The part of a polyhedron on the back of (n, d) (n . x <= d). False when empty.
 bool EyePolyClip( const EyePiece &in, const dvec3 &n, double d, EyePiece &out );
+// EyePolyClip for a part of a piece: false too when the rebuilt part leaves the piece's box (1e-3u),
+// which no part of it can. EyePolyClip rebuilds from planes alone, and a piece with no width (two
+// planes facing each other on one line) is not bounded along that line by them (#187).
+bool EyePolyClipWithin( const EyePiece &in, const dvec3 &n, double d, EyePiece &out );
 // poly minus convex polytope q (planes n . x <= d): the convex pieces of poly
 // outside q (a peel, one plane of q at a time). Appended to out.
 void EyePolySubtract( const EyePiece &poly, const std::vector<DPlane> &q, std::vector<EyePiece> &out );
