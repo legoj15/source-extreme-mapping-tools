@@ -1,0 +1,51 @@
+{
+  "fixture": "f38_one_way_slot",
+  "description": "A func_detail one-way brush (nodraw top and east side, facing a store) whose top a second brush covers except for a 1/64u slot along its drawn west edge: a sight line over that edge into the slot enters through the open nodraw top and sees a block in the store.",
+  "must_visible": [
+    {
+      "side": 6,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 12,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 18,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 28,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 36,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 116,
+      "why": "L's drawn west side: the spawn room's east wall below the slot"
+    },
+    {
+      "side": 123,
+      "why": "C's drawn west side, seen through the slot"
+    },
+    {
+      "side": 131,
+      "why": "B's west side: seen over L's west edge, through the slot and L's open nodraw top, through L and out of its nodraw east side"
+    }
+  ],
+  "must_hidden": [],
+  "must_reach": [
+    {
+      "point": [
+        256.0,
+        256.0,
+        0.0
+      ],
+      "why": "spawn room floor: the player spawns on it"
+    }
+  ],
+  "must_not_reach": [],
+  "notes": "W is two func_detail brushes, both one-way (nodraw east sides); C stops 1/64u short of L's west edge."
+}
