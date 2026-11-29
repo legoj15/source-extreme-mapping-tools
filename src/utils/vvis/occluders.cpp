@@ -1714,15 +1714,22 @@ void Occluders_Init(const char *dumpPath) {
               continue;
             parent[FindRoot(parent, a)] = FindRoot(parent, b);
             // record by the quad's (counter-clockwise) edge index: find the
-            // quad edge with the same endpoints
+            // quad edge with the same endpoints. A quad with two edges that
+            // both match within the tolerance records neither: an edge left
+            // unsewn stays an outline edge, the safe side.
             for (int side = 0; side < 2; side++) {
               const DispMember &M = side ? B : A;
               V2 p0 = side ? b0 : a0, p1 = side ? b1 : a1;
+              int found = -1, count = 0;
               for (int k = 0; k < 4; k++) {
                 V2 c0 = M.quad[k], c1 = M.quad[(k + 1) % 4];
-                if ((near(c0, p0) && near(c1, p1)) || (near(c0, p1) && near(c1, p0)))
-                  sewn.push_back({ms[side ? b : a], k});
+                if ((near(c0, p0) && near(c1, p1)) || (near(c0, p1) && near(c1, p0))) {
+                  found = k;
+                  count++;
+                }
               }
+              if (count == 1)
+                sewn.push_back({ms[side ? b : a], found});
             }
           }
       }

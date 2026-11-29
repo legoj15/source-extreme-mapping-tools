@@ -150,7 +150,7 @@ class Materials:
         data = self.read(rel)
         if data is None:
             return False
-        text = data.decode("utf-8", errors="replace").lstrip("ï»¿")
+        text = data.decode("utf-8-sig", errors="replace")
         kv = gameinfo_search.parse_keyvalues(text)
         root = next(((k, v) for k, v in kv if isinstance(v, list)), None)
         if root is None:
