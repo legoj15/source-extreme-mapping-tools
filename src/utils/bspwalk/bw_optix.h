@@ -76,7 +76,8 @@ struct BwFanPvs	// BwFanLaunchParams' PVS gate: eyeCl per fan eye, faceClOfs per
 };
 // The one-way occluders (#77, bw_vis.cpp FanOneWayMesh) for BwFanLaunchParams::dirGas: their
 // hulls as one triangle mesh with the occluder of each triangle (prim), and per occluder its
-// real planes (n xyz, d: 4 floats each, from ofs[o] to ofs[o + 1]) and per plane drawn.
+// real planes (n xyz, d: 4 floats each, from ofs[o] to ofs[o + 1]) and per plane drawn (the fan's
+// reading: a nodraw side one opaque brush wholly covers is drawn, bw_vis.cpp DirFanDrawnSides).
 struct BwFanOneWay
 {
 	std::vector<float> verts, planes;

@@ -3880,6 +3880,15 @@ static void GenerateTile( void *ctx, int tile, EyeTileData &out )
 // arc pass covers faster flights), vJ the jump speed and off the duck lift or
 // the stand-to-crouch eye difference (baseRise = jump apex + off). With air
 // jumps the jump part does not decay (it can be renewed in the air).
+// A slide launch (without -exploits) never jumps, as the arc pass has it (a
+// slide only launches walk-offs, from its slide level): its flight starts at
+// the level with no upward speed, so the vJ t' term is left out and the bound
+// is top + off - g t^2 / 2 (FallGain). The level is already the highest feet
+// height the player reaches on the slide (an arc that put the player there
+// is a jump whose apex is that level), so a jump added on top of it raised
+// columns by up to a crouch jump past any flight: on d1_trainstation_02 a
+// near-vertical prop face that only a jump's apex touches raised the columns
+// 200u away to 188u over the floor under them.
 //-----------------------------------------------------------------------------
 // The drift radius ignores walls, so a launch is kept off nodes it cannot reach
 // through the air at all (#38): the flight's hull centre moves through the
@@ -3944,6 +3953,7 @@ struct FallLaunch
 	int comp;			// air component, -1 when unknown
 	int node;			// a rim launch: its node, whose component is looked up when first used; else -1
 	dvec3 seedMins, seedMaxs;	// where its flight starts: the eye over it (#38 flood seeds)
+	bool walkOff;		// a slide: no jump (FallGain); the flood's admission keeps the jump curve (a superset)
 };
 
 static std::vector<FallLaunch> s_FallLaunch;
@@ -4009,6 +4019,20 @@ struct FallFloodStats
 };
 static FallFloodStats s_FallFloodStats;
 
+// How far launch L's flight is above its top tt seconds after it starts, at most (the 'max over
+// t' >= t' term of the envelope above): the jump curve, its apex until the apex time; with air
+// jumps the apex for good; a walk-off (a slide) only falls.
+static double FallGain( const FallLaunch &L, double tt )
+{
+	const PlayerProfile &prof = *s_pEyeProfile;
+	const double g = prof.gravity;
+	if ( prof.airJumps > 0 )
+		return prof.jumpApex * ( 1 + prof.airJumps );
+	if ( L.walkOff )
+		return -0.5 * g * tt * tt;
+	return tt <= s_FallVJ / g ? prof.jumpApex : s_FallVJ * tt - 0.5 * g * tt * tt;
+}
+
 static double FallTimeTo( double drop )
 {
 	// time for a jump at vJ to come down 'drop' below its start
@@ -4022,7 +4046,7 @@ static void FallEnvelopeOne( int iThread, int item )
 	const PlayerProfile &prof = *s_pEyeProfile;
 	int ni = s_EyeNodes[item];
 	const WalkNode &B = s_pEyeGraph->nodes[ni];
-	double g = prof.gravity, rise = s_pFallRise[ni];
+	double rise = s_pFallRise[ni];
 	double J = prof.jumpApex * ( 1 + prof.airJumps );
 	int bComp = FallNodeComp( ni );
 	// Only the maximum matters, so the work is pruned without changing it. A
@@ -4065,8 +4089,7 @@ static void FallEnvelopeOne( int iThread, int item )
 			double tt = MAX( 0.0, sqrt( dx * dx + dy * dy ) - prof.halfWidth ) / s_FallV;
 			if ( tt > FallTimeTo( L.top - cutZ ) )
 				continue;	// below what B already has (or landed) before it got there
-			double jump = ( prof.airJumps > 0 || tt <= s_FallVJ / g ) ? J : s_FallVJ * tt - 0.5 * g * tt * tt;
-			rise = MAX( rise, L.top + s_FallOff + jump - B.mins.z );
+			rise = MAX( rise, L.top + s_FallOff + FallGain( L, tt ) - B.mins.z );
 		}
 	}
 	s_pFallRise[ni] = rise;
@@ -4080,20 +4103,12 @@ static double FallLaunchRise( const FallLaunch &L, const WalkNode &B )
 	const PlayerProfile &prof = *s_pEyeProfile;
 	if ( L.top <= B.mins.z )
 		return -DBL_MAX;
-	double g = prof.gravity, J = prof.jumpApex * ( 1 + prof.airJumps );
 	double dx = MAX( 0.0, MAX( L.box.x0 - B.maxs.x, B.mins.x - L.box.x1 ) );
 	double dy = MAX( 0.0, MAX( L.box.y0 - B.maxs.y, B.mins.y - L.box.y1 ) );
 	double tt = MAX( 0.0, sqrt( dx * dx + dy * dy ) - prof.halfWidth ) / s_FallV;
-	double jump;
-	if ( prof.airJumps > 0 )
-	{
-		if ( tt > FallTimeTo( L.top - B.mins.z ) )
-			return -DBL_MAX;	// landed before it got there
-		jump = J;
-	}
-	else
-		jump = tt <= s_FallVJ / g ? J : s_FallVJ * tt - 0.5 * g * tt * tt;
-	return L.top + s_FallOff + jump - B.mins.z;
+	if ( prof.airJumps > 0 && tt > FallTimeTo( L.top - B.mins.z ) )
+		return -DBL_MAX;	// landed before it got there
+	return L.top + s_FallOff + FallGain( L, tt ) - B.mins.z;
 }
 
 // Can launch L's flight have its eye in leaf l (see the #38 comment)? The leaf's lowest grown
@@ -4209,9 +4224,10 @@ static void FallPrismOne( int iThread, int ri )
 
 // seed box: [x0 - grow, x1 + grow] x [y0 - grow, y1 + grow] x [z0, z1], grown by LEAF_PAD
 static void AddFallLaunch( double x0, double y0, double x1, double y1, double top, int comp, int node,
-						   double grow, double z0, double z1 )
+						   double grow, double z0, double z1, bool walkOff = false )
 {
 	FallLaunch L;
+	L.walkOff = walkOff;
 	L.box.x0 = x0;
 	L.box.y0 = y0;
 	L.box.x1 = x1;
@@ -4542,11 +4558,18 @@ static void BuildFallColumns( const PlayerProfile &profile, const WalkGraph &gra
 			// (#77) a slide launches falls from its slide top: the player is no
 			// higher on it than the flood has shown. The other launchers below
 			// (seeds, teleport destinations, ladders) are no slide node, so
-			// their top stays their own.
+			// their top stays their own. It never jumps (FallGain), as the arc
+			// pass's walk-off arcs have it. A slide top can be under the slide's
+			// bottom: one reached from a lower slide within a step keeps that
+			// slide's level (slide to slide carries no rise), and the fall starts
+			// there, not at the bottom. (The arc pass's NodeTop lifts such a level
+			// to the bottom, so that its walk-off arcs have a launch point on the
+			// node; a fall column needs none.)
 			double top = A.maxs.z;
-			if ( A.slide && !SlideClimbAllowed() && i < (int)graph.slideTop.size() )
-				top = MAX( (double)graph.slideTop[i], A.mins.z );	// under its bottom: at its bottom
-			AddFallLaunch( A.mins.x, A.mins.y, A.maxs.x, A.maxs.y, top, -1, i, 0.0, A.mins.z, A.maxs.z + eyeTop );
+			const bool walkOff = A.slide && !SlideClimbAllowed();
+			if ( walkOff && i < (int)graph.slideTop.size() )
+				top = graph.slideTop[i] > -1e29f ? (double)graph.slideTop[i] : A.mins.z;	// no level yet: its bottom, as before
+			AddFallLaunch( A.mins.x, A.mins.y, A.maxs.x, A.maxs.y, top, -1, i, 0.0, A.mins.z, A.maxs.z + eyeTop, walkOff );
 		}
 	}
 	for ( size_t i = 0; i < graph.seeds.size(); i++ )

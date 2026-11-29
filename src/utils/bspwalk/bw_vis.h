@@ -454,6 +454,7 @@ struct VisStats
 	int occludersSkipped;			// solid brushes left out: see-through material or contents, or every side nodraw
 	int occludersOneWay;			// opaque world brushes with a nodraw side open to the map: they block only a
 									// segment that enters through a drawn side from open space (#77)
+	int occludersOneWayCovered;		// their nodraw sides one opaque brush wholly covers: drawn to the fan
 	int seamContacts;				// pairs of two-sided occluders with opposite sides on one plane (#33, #40)
 	int occludersSeam;				// seam fillers made for them (the rest could not be proven inside solid)
 	int seamExtended;				// ... of which reach past an edge where a third brush continues the solid

@@ -1,0 +1,132 @@
+{
+  "fixture": "f37_one_way_seam",
+  "description": "Two stacked func_detail one-way brushes (nodraw sides facing a store; the lower brush's nodraw top and the upper brush's nodraw bottom against each other) hide the store, sight lines that cross their drawn side exactly on the seam line included, falling into the lower brush and rising into the upper one: a tied nodraw side is an open entry only where open space lies beyond it.",
+  "must_visible": [
+    {
+      "side": 6,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 12,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 18,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 28,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 36,
+      "why": "inner side of the room the player spawns in"
+    },
+    {
+      "side": 116,
+      "why": "L's drawn west side: the spawn room's east wall below the seam"
+    },
+    {
+      "side": 123,
+      "why": "U's drawn west side: the spawn room's east wall above the seam"
+    }
+  ],
+  "must_hidden": [
+    {
+      "side": 42,
+      "why": "the store is behind W, solid from floor to ceiling",
+      "strict": true
+    },
+    {
+      "side": 48,
+      "why": "the store is behind W, solid from floor to ceiling",
+      "strict": true
+    },
+    {
+      "side": 54,
+      "why": "the store is behind W, solid from floor to ceiling",
+      "strict": true
+    },
+    {
+      "side": 64,
+      "why": "the store is behind W, solid from floor to ceiling",
+      "strict": true
+    },
+    {
+      "side": 67,
+      "why": "the store is behind W, solid from floor to ceiling",
+      "strict": true
+    },
+    {
+      "side": 131,
+      "why": "B is in the store behind W; its west side is reached only along the L/U seam line, into L",
+      "strict": true
+    },
+    {
+      "side": 138,
+      "why": "C is in the store behind W; its west side is reached only along the L/U seam line, into U",
+      "strict": true
+    },
+    {
+      "side": 136,
+      "why": "B is in the store behind W; its west side is reached only along the L/U seam line, into L",
+      "strict": true
+    },
+    {
+      "side": 143,
+      "why": "C is in the store behind W; its west side is reached only along the L/U seam line, into U",
+      "strict": true
+    },
+    {
+      "side": 135,
+      "why": "B is in the store behind W; its west side is reached only along the L/U seam line, into L",
+      "strict": true
+    },
+    {
+      "side": 142,
+      "why": "C is in the store behind W; its west side is reached only along the L/U seam line, into U",
+      "strict": true
+    },
+    {
+      "side": 132,
+      "why": "B is in the store behind W; its west side is reached only along the L/U seam line, into L",
+      "strict": true
+    },
+    {
+      "side": 139,
+      "why": "C is in the store behind W; its west side is reached only along the L/U seam line, into U",
+      "strict": true
+    },
+    {
+      "side": 134,
+      "why": "B is in the store behind W; its west side is reached only along the L/U seam line, into L",
+      "strict": true
+    },
+    {
+      "side": 141,
+      "why": "C is in the store behind W; its west side is reached only along the L/U seam line, into U",
+      "strict": true
+    }
+  ],
+  "must_reach": [
+    {
+      "point": [
+        256.0,
+        256.0,
+        0.0
+      ],
+      "why": "spawn room floor: the player spawns on it"
+    }
+  ],
+  "must_not_reach": [
+    {
+      "point": [
+        656.0,
+        256.0,
+        0.0
+      ],
+      "why": "store floor: W is solid"
+    }
+  ],
+  "notes": "W is two func_detail brushes, both one-way (nodraw east sides); L's nodraw top is under U's nodraw bottom."
+}

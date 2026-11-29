@@ -210,6 +210,9 @@ static Bvh s_OccBvh, s_FaceBvh;
 // fan has them on a mesh of their own, decided per hit as NearestOccluder decides (FanOneWayMesh).
 static std::vector<DPlane> s_DirPlanes;
 static std::vector<unsigned char> s_DirDrawn;
+// The fan's reading of s_DirDrawn (DirFanDrawnSides): also drawn where one opaque brush wholly
+// covers a nodraw side.
+static std::vector<unsigned char> s_DirFanDrawn;
 static std::vector<int> s_DirOfs, s_DirSrc;			// s_DirSrc: the world brush of each
 static Bvh s_DirBvh;
 // Every world brush, unshrunk, when there are one-way occluders: a drawn side entered where
@@ -613,8 +616,9 @@ static double NearestFullOccluder( const dvec3 &o, const dvec3 &dir )
 	return best;
 }
 
-// Is p inside (or within 1e-3u of) any world brush, unshrunk?
-static bool PointInAnyBrush( const dvec3 &p )
+// Is p inside (or within 1e-3u of) any world brush, unshrunk? With opaqueOnly, only the opaque
+// solid ones (s_BrushRun) count.
+static bool PointInAnyBrush( const dvec3 &p, bool opaqueOnly = false )
 {
 	if ( s_BrushBvh.nodes.empty() )
 		return false;
@@ -640,6 +644,8 @@ static bool PointInAnyBrush( const dvec3 &p )
 		for ( int i = nd.first; i < nd.first + nd.count; i++ )
 		{
 			int b = s_BrushBvh.items[i];
+			if ( opaqueOnly && !s_BrushRun[b] )
+				continue;
 			bool inside = true;
 			for ( int k = s_BrushOfs[b]; k < s_BrushOfs[b + 1] && inside; k++ )
 				inside = DDot( s_BrushPlanes[k].n, p ) <= s_BrushPlanes[k].d + tol;
@@ -653,9 +659,11 @@ static bool PointInAnyBrush( const dvec3 &p )
 // Where the ray v + t d first enters one-way occluder o's real (unshrunk) volume: the
 // largest t over the planes it crosses inward, with the plane in *pPlane. *pDrawn is
 // false when that side is nodraw, or when a nodraw side ties with it (an edge: the safe
-// side). Returns -1 when v is inside or on the volume (a viewer there sees out through
+// side), as the per-plane flags 'drawnFlags' (s_DirDrawn or the fan's s_DirFanDrawn) say.
+// Returns -1 when v is inside or on the volume (a viewer there sees out through
 // sides facing away from it) or the ray runs outside along a plane.
-static double DirEntry( const dvec3 &v, const dvec3 &d, int o, bool *pDrawn, int *pPlane )
+static double DirEntry( const dvec3 &v, const dvec3 &d, int o, const std::vector<unsigned char> &drawnFlags, bool *pDrawn,
+						int *pPlane )
 {
 	const double len = DLength( d );
 	const double tieT = len > 0 ? 1e-6 / len : 0.0;
@@ -679,11 +687,11 @@ static double DirEntry( const dvec3 &v, const dvec3 &d, int o, bool *pDrawn, int
 		if ( t > t0 + tieT )
 		{
 			t0 = t;
-			drawn = s_DirDrawn[k] != 0;
+			drawn = drawnFlags[k] != 0;
 			plane = k;
 		}
 		else if ( t > t0 - tieT )
-			drawn = drawn && s_DirDrawn[k];
+			drawn = drawn && drawnFlags[k];
 	}
 	if ( plane < 0 || t0 <= 0 )
 		return -1;
@@ -734,18 +742,56 @@ struct DirWhy	// -traceface: how DirSegmentBlocks decided
 	bool crosses = false, viewerInSolid = false, overflow = false, drawn = false, inBrush = false;
 	double t0 = -1, entry = 0, start = 0;
 	int entering = 0, ties = 0, cluster = -1;
+	int openNodraw = 0, coveredNodraw = 0;	// tied nodraw sides with open space beyond them at the entry, and without
 	dvec3 q;
 };
+
+// The most sides of one brush DirSegmentBlocks tells apart at the run's start; a brush with more
+// tied sides there counts each of its nodraw ones as open (the safe side).
+static const int DIR_TIE_MAX = 16;
+
+// Is there open space beyond nodraw side tied[a] of a world brush (s_Brush planes) at the point e
+// where the segment enters the brush, the sides tied[0 .. nt-1] all passing through e? The probe
+// stands OCC_SHRINK out from the side and OCC_SHRINK along its plane away from the other tied sides
+// (into their inner side): the open space a segment entering through this side at e would have
+// crossed. It is open when it lies in a leaf with a cluster and in no opaque brush. Where another
+// opaque brush covers the side there, a segment reaching e from open space came down the seam
+// between that brush and this brush's other tied sides, both drawn in the engine, and does not
+// enter through this side. When the other tied sides leave no direction along the plane (nearly
+// parallel to it), the side counts as open (the safe side).
+static bool DirNodrawOpen( const dvec3 &e, const int *tied, int nt, int a )
+{
+	const dvec3 &nN = s_BrushPlanes[tied[a]].n;
+	dvec3 w( 0, 0, 0 );
+	for ( int b = 0; b < nt; b++ )
+	{
+		if ( b == a )
+			continue;
+		const dvec3 &m = s_BrushPlanes[tied[b]].n;
+		w = w - ( m - nN * DDot( m, nN ) );
+	}
+	dvec3 q = e + nN * OCC_SHRINK;
+	if ( nt > 1 )
+	{
+		const double len = DLength( w );
+		if ( len < 1e-6 )
+			return true;
+		q = q + w * ( OCC_SHRINK / len );
+	}
+	return dleafs[PointLeaf( q )].cluster >= 0 && !PointInAnyBrush( q, true );
+}
 
 // Does one-way occluder o block the view from v to p? Only when the segment runs more than
 // OCC_DEPTH through its shrunk volume, and where it came into solid on its way there it
 // came from open space through a drawn side. That entry is found by walking back from o's
-// real entry through the world brushes the segment is inside without a gap (a run): the
-// sides crossed where the run starts must all be drawn (a tied nodraw side is an edge: the
-// safe side), and the point OCC_SHRINK outside them, back along the segment (at most
-// DIR_PROBE_BACK_MAX), must lie in a leaf with a cluster and in no world brush. A run that
-// starts at a nodraw side sees through every brush in it: vbsp emits no face inside solid,
-// so a drawn side another brush covers shows nothing. Where the void lies beyond a side,
+// real entry through the world brushes the segment is inside without a gap (a run): no side
+// crossed where the run starts may be a nodraw side with open space beyond it there
+// (DirNodrawOpen; a tied nodraw side is an edge: open, the safe side, unless another opaque
+// brush covers it at the entry), at least one must be drawn (unless every one is a covered
+// nodraw side: the safe side), and the point OCC_SHRINK outside them, back along the segment
+// (at most DIR_PROBE_BACK_MAX), must lie in a leaf with a cluster and in no world brush. A run
+// that starts at an open nodraw side sees through every brush in it: vbsp emits no face inside
+// solid, so a drawn side another brush covers shows nothing. Where the void lies beyond a side,
 // vbsp emits no face either. A run that reaches back to the viewer means it is in solid,
 // and sees out.
 // 'grow' moves the shrunk planes of the crossing test out (the #134 re-check passes
@@ -761,7 +807,7 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 	const dvec3 d = p - v;
 	bool drawn;
 	int plane;
-	why->t0 = DirEntry( v, d, o, &drawn, &plane );
+	why->t0 = DirEntry( v, d, o, s_DirDrawn, &drawn, &plane );
 	if ( why->t0 < 0 )
 		return false;
 	const double len = DLength( d );
@@ -844,7 +890,8 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 	// the sides crossed where the run starts, and the probe OCC_SHRINK outside each of
 	// them: a probe barely outside an edge's other plane would land within
 	// PointInAnyBrush's tolerance of a brush sharing that plane
-	why->drawn = true;
+	const dvec3 e = v + u * start;
+	int drawnTies = 0;
 	double back = 0;
 	for ( int i = 0; i < n; i++ )
 	{
@@ -852,6 +899,9 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 			continue;
 		why->entering++;
 		int k = span[i];
+		int tied[DIR_TIE_MAX];
+		int nt = 0;
+		bool many = false;
 		for ( int j = s_BrushOfs[k]; j < s_BrushOfs[k + 1]; j++ )
 		{
 			const DPlane &pl = s_BrushPlanes[j];
@@ -862,12 +912,26 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 			if ( start - sj < DIR_RUN_GAP )
 			{
 				why->ties++;
-				why->drawn = why->drawn && s_BrushDrawn[j];
+				if ( nt < DIR_TIE_MAX )
+					tied[nt++] = j;
+				else
+					many = true;
+				drawnTies += s_BrushDrawn[j] != 0;
 			}
 			if ( start - sj < OCC_SHRINK )
 				back = MAX( back, ( start - sj ) + OCC_SHRINK / c );
 		}
+		for ( int a = 0; a < nt; a++ )
+		{
+			if ( s_BrushDrawn[tied[a]] )
+				continue;
+			if ( many || DirNodrawOpen( e, tied, nt, a ) )
+				why->openNodraw++;
+			else
+				why->coveredNodraw++;
+		}
 	}
+	why->drawn = why->openNodraw == 0 && ( drawnTies > 0 || why->coveredNodraw == 0 );
 	if ( !why->drawn )
 		return false;
 	back = MIN( back, DIR_PROBE_BACK_MAX );
@@ -1028,12 +1092,14 @@ static bool SegmentBlocked( const dvec3 &a, const dvec3 &b )
 }
 
 // Nearest occluder entry along the fan ray from eye o, FAN_MAX_T if none. A one-way
-// occluder counts where the ray enters its real volume through a drawn side; unlike
-// DirSegmentBlocks there is no run walk or probe (the GPU fan cannot make them). That
+// occluder counts where the ray enters its real volume through a drawn side (s_DirFanDrawn:
+// a nodraw side one opaque brush wholly covers counts as drawn, so a ray down the seam where
+// that brush meets the occluder's drawn side stops, as DirSegmentBlocks' DirNodrawOpen has it);
+// unlike DirSegmentBlocks there is no run walk or probe (the GPU fan cannot make them). That
 // stops a ray early only where a covered or void-facing side is entered, and lets one
-// through only where a drawn side of another brush comes first (no stop there; the
-// faces it marks are only more visible). The face pass then decides: the fan only ever
-// marks faces visible.
+// through only where a drawn side of another brush comes first, or at an edge with a nodraw
+// side that is open or covered only in part (no stop there; the faces it marks are only more
+// visible). The face pass then decides: the fan only ever marks faces visible.
 static double NearestOccluder( const dvec3 &o, const dvec3 &dir )
 {
 	double best = NearestFullOccluder( o, dir );
@@ -1065,7 +1131,7 @@ static double NearestOccluder( const dvec3 &o, const dvec3 &dir )
 				continue;
 			bool drawn;
 			int plane;
-			if ( DirEntry( o, dir, k, &drawn, &plane ) >= 0 && drawn )
+			if ( DirEntry( o, dir, k, s_DirFanDrawn, &drawn, &plane ) >= 0 && drawn )
 				best = t;
 		}
 	}
@@ -2258,6 +2324,107 @@ int BwVis_OccluderSolids( const CollisionWorld &world, const std::function<void(
 	return skipped;
 }
 
+// Does brush b of the s_Brush table hold every point of 'pts' (within PointInAnyBrush's 1e-3u)?
+static bool BrushHoldsAll( int b, const std::vector<dvec3> &pts )
+{
+	for ( size_t i = 0; i < pts.size(); i++ )
+	{
+		for ( int k = s_BrushOfs[b]; k < s_BrushOfs[b + 1]; k++ )
+		{
+			if ( DDot( s_BrushPlanes[k].n, pts[i] ) > s_BrushPlanes[k].d + 1e-3 )
+				return false;
+		}
+	}
+	return true;
+}
+
+// Fills s_DirFanDrawn (the fan's drawn flags, NearestOccluder and FanOneWayMesh): s_DirDrawn, and
+// also every nodraw side of a one-way occluder that one opaque brush of the s_Brush table wholly
+// covers: it holds the side's face and that face lifted OCC_SHRINK out (so the slab over it, being
+// convex). A segment then reaches the side's inside only through that brush, and its edge only
+// down the seam between that brush and the occluder's next side, where DirSegmentBlocks finds no
+// open space beyond the side (DirNodrawOpen) and the engine shows the drawn faces on both sides.
+// The fan only stops more for such a side (the face pass then decides what it no longer marks);
+// a side several brushes cover together stays nodraw (the fan lets the ray on: more marks).
+// Returns the sides it flags.
+static int DirFanDrawnSides()
+{
+	s_DirFanDrawn = s_DirDrawn;
+	int covered = 0;
+	ConvexShape cs;
+	std::vector<DPlane> planes;
+	std::vector<dvec3> pts;
+	for ( size_t o = 0; o + 1 < s_DirOfs.size(); o++ )
+	{
+		const int first = s_DirOfs[o], last = s_DirOfs[o + 1];
+		bool anyNodraw = false;
+		for ( int k = first; k < last; k++ )
+			anyNodraw = anyNodraw || !s_DirDrawn[k];
+		if ( !anyNodraw )
+			continue;
+		planes.assign( s_DirPlanes.begin() + first, s_DirPlanes.begin() + last );
+		for ( size_t k = 0; k < planes.size(); k++ )
+			planes[k].d += OCC_SHRINK;		// the real hull
+		if ( !ConvexFromPlanes( planes.data(), (int)planes.size(), cs ) )
+			continue;
+		for ( int k = first; k < last; k++ )
+		{
+			if ( s_DirDrawn[k] )
+				continue;
+			const dvec3 &n = s_DirPlanes[k].n;
+			int face = -1;
+			for ( size_t f = 0; f < cs.faces.size() && face < 0; f++ )
+			{
+				if ( DDot( cs.faceNormals[f], n ) > 1.0 - 1e-9 )
+					face = (int)f;
+			}
+			if ( face < 0 )
+				continue;
+			pts.clear();
+			dvec3 mins( 1e300, 1e300, 1e300 ), maxs( -1e300, -1e300, -1e300 );
+			for ( size_t i = 0; i < cs.faces[face].size(); i++ )
+			{
+				const dvec3 &p = cs.verts[cs.faces[face][i]];
+				pts.push_back( p );
+				pts.push_back( p + n * OCC_SHRINK );
+				mins = DMin( mins, DMin( p, p + n * OCC_SHRINK ) );
+				maxs = DMax( maxs, DMax( p, p + n * OCC_SHRINK ) );
+			}
+			bool held = false;
+			int stack[128];
+			int sp = 0;
+			stack[sp++] = 0;
+			while ( sp && !held )
+			{
+				const BvhNode &nd = s_BrushBvh.nodes[stack[--sp]];
+				if ( mins.x < nd.mins.x - 1e-3 || mins.y < nd.mins.y - 1e-3 || mins.z < nd.mins.z - 1e-3 ||
+					 maxs.x > nd.maxs.x + 1e-3 || maxs.y > nd.maxs.y + 1e-3 || maxs.z > nd.maxs.z + 1e-3 )
+					continue;	// a brush holding the points has its box round theirs, and so has every node over it
+				if ( nd.left >= 0 )
+				{
+					if ( sp < 126 )
+					{
+						stack[sp++] = nd.left;
+						stack[sp++] = nd.right;
+					}
+					continue;
+				}
+				for ( int i = nd.first; i < nd.first + nd.count && !held; i++ )
+				{
+					const int b = s_BrushBvh.items[i];
+					held = s_BrushRun[b] && BrushHoldsAll( b, pts );
+				}
+			}
+			if ( held )
+			{
+				s_DirFanDrawn[k] = 1;
+				covered++;
+			}
+		}
+	}
+	return covered;
+}
+
 static void BuildOccluders( const CollisionWorld &world, VisStats &st )
 {
 	s_OccPlanes.clear();
@@ -2266,6 +2433,7 @@ static void BuildOccluders( const CollisionWorld &world, VisStats &st )
 	s_SeamPairs.clear();
 	s_DirPlanes.clear();
 	s_DirDrawn.clear();
+	s_DirFanDrawn.clear();
 	s_DirOfs.assign( 1, 0 );
 	s_DirSrc.clear();
 	s_DirMargin.clear();
@@ -2343,6 +2511,7 @@ static void BuildOccluders( const CollisionWorld &world, VisStats &st )
 	for ( size_t i = 0; i < brushes.size(); i++ )
 		AddBrushRow( brushes[i], bMins, bMaxs );
 	s_BrushBvh.Build( bMins, bMaxs );
+	st.occludersOneWayCovered = DirFanDrawnSides();
 }
 
 // How deep the segment a -> b runs into the convex (planes n . x <= d): the max
@@ -2509,11 +2678,13 @@ static void TraceSegment( int fi, const char *what, const dvec3 &a, const dvec3 
 				TraceF( fi, "        one-way: the solid run before its entry reaches back to the viewer (in solid: sees out)\n" );
 			else if ( !why.drawn )
 				TraceF( fi, "        one-way: entered at %.4f; the solid run starts %.4f before it, at %d brush(es) through %d side(s), "
-						"one nodraw: sees through\n", why.entry, why.entry - why.start, why.entering, why.ties );
+						"%s: sees through\n", why.entry, why.entry - why.start, why.entering, why.ties,
+						why.openNodraw > 0 ? "a nodraw one with open space beyond it" : "every one a nodraw side another brush covers" );
 			else
-				TraceF( fi, "        one-way: entered at %.4f; the solid run starts %.4f before it, at %d brush(es) through %d drawn side(s); "
+				TraceF( fi, "        one-way: entered at %.4f; the solid run starts %.4f before it, at %d brush(es) through %d side(s), "
+						"none a nodraw one with open space beyond it (%d covered by another brush); "
 						"probe (%.4f %.4f %.4f) cluster %d%s: %s\n", why.entry, why.entry - why.start, why.entering, why.ties,
-						why.q.x, why.q.y, why.q.z, why.cluster, why.inBrush ? ", inside a brush" : "",
+						why.coveredNodraw, why.q.x, why.q.y, why.q.z, why.cluster, why.inBrush ? ", inside a brush" : "",
 						blocks ? "BLOCKS" : "sides covered or facing the void, no face there" );
 		}
 	}
@@ -2963,7 +3134,7 @@ static void FanOneWayMesh( BwFanOneWay &out )
 			out.planes.push_back( (float)planes[k].n.y );
 			out.planes.push_back( (float)planes[k].n.z );
 			out.planes.push_back( (float)( planes[k].d + OCC_SHRINK ) );
-			out.drawn.push_back( s_DirDrawn[s_DirOfs[o] + k] );
+			out.drawn.push_back( s_DirFanDrawn[s_DirOfs[o] + k] );
 			planes[k].d -= FAN_GPU_SHRINK;
 		}
 		out.ofs.push_back( (unsigned int)( out.drawn.size() ) );
@@ -8860,10 +9031,12 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 		const char *unit = !strcmp( st.rayUnit, "segments_launched" ) ? "segments launched"
 						 : !strcmp( st.rayUnit, "pairs_tested" )      ? "pairs tested"
 																	  : "segments launched and pairs tested";
-		Msg( "vis: %d occluders, %d one-way (a nodraw side open to the map), %d solids left out (see-through or all nodraw), "
+		Msg( "vis: %d occluders, %d one-way (a nodraw side open to the map; %d nodraw sides wholly covered by another brush, "
+			 "drawn to the fan), %d solids left out (see-through or all nodraw), "
 			 "%d seam fillers (%d contacts, %d reaching past an edge); "
 			 "fan %d eyes x %d rays -> %d faces; face %s %lld -> %d, mirror %s %lld -> %d; %d reflective clusters added to tier A\n",
-			 st.occluders, st.occludersOneWay, st.occludersSkipped, st.occludersSeam, st.seamContacts, st.seamExtended,
+			 st.occluders, st.occludersOneWay, st.occludersOneWayCovered, st.occludersSkipped, st.occludersSeam, st.seamContacts,
+			 st.seamExtended,
 			 s_nFanEyes, opts.fanRays, st.visibleFan, unit, st.faceRays,
 			 st.visibleFace, unit, st.mirrorRays, st.visibleMirror, st.reflectClusters );
 		// why the contacts that gave no filler ended (#115): the counts below, with the fillers
@@ -8914,6 +9087,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 	BwOptix_SweepOneWayFree();	// #141: the filter's hulls are this map's
 	std::vector<DPlane>().swap( s_DirPlanes );
 	std::vector<unsigned char>().swap( s_DirDrawn );
+	std::vector<unsigned char>().swap( s_DirFanDrawn );
 	std::vector<unsigned char>().swap( s_DirSure );
 	std::vector<int>().swap( s_DirOfs );
 	std::vector<int>().swap( s_DirSrc );
