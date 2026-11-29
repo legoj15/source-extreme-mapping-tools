@@ -620,7 +620,9 @@ bool KeyOn(KeyValues *k) {
 }
 bool KeyOnStrict(KeyValues *k) {
   double v;
-  return CleanNumber(k->GetString((const char *)NULL, ""), v) && v != 0;
+  // whole part nonzero: an integer read (atoi, as bspwalk's GetInt) takes "0.5" as 0, so a
+  // fraction below 1 must not make a face two-sided
+  return CleanNumber(k->GetString((const char *)NULL, ""), v) && fabs(v) >= 1.0;
 }
 // $alpha is opaque only as a clean number of at least 1.
 bool CleanAtLeastOne(KeyValues *k) {

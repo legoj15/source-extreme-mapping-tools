@@ -174,7 +174,7 @@ def flag_on(v):
 def flag_on_strict(v):
     """$nocull, which adds occlusion: on only when a clean nonzero number."""
     x = clean_number(v)
-    return x is not None and x != 0
+    return x is not None and abs(x) >= 1  # whole part nonzero, as an integer read takes it
 
 
 def alpha_at_least_one(v):
