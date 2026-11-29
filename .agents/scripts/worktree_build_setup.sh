@@ -73,5 +73,16 @@ for p in "${projects[@]}"; do
     "$msbuild" "$(cygpath -w "$proj")" -p:Configuration=Release -p:Platform=x64 \
       -nodeReuse:false "-clp:Summary;Verbosity=minimal" | tail -15
   done
+  # vrad_dll does not relink when only raytrace.lib changed (a src/raytrace edit): the old
+  # tracer keeps running. Relink it once when the library is newer than the DLL.
+  dll="$root/game/bin/x64/vrad_rtx_dll.dll"
+  if [ "$p" = vrad ] && [ -f "$dll" ] && [ "$root/src/lib/public/x64/raytrace.lib" -nt "$dll" ]; then
+    echo "[setup] raytrace.lib is newer than vrad_rtx_dll.dll: relinking"
+    touch "$root/src/utils/vrad/trace.cpp"
+    for proj in "$root/src/utils/vrad"/*.vcxproj; do
+      "$msbuild" "$(cygpath -w "$proj")" -p:Configuration=Release -p:Platform=x64 \
+        -nodeReuse:false "-clp:Summary;Verbosity=minimal" | tail -15
+    done
+  fi
 done
 if [ "$lzma_clean" -eq 1 ]; then git -C "$root" checkout -- "$lzma" 2>/dev/null || true; fi
