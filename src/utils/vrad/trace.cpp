@@ -160,6 +160,30 @@ public:
   }
 };
 
+// The coverage callback of the bounce's patch-to-patch rays when -textureshadows
+// is on (vismat.cpp, RayStream): the same texture lookup as the shadow rays of
+// the direct light, summed along each ray and capped at 1. A ray whose coverage
+// reaches 1 is blocked, the rule of the GPU's any-hit program for the same rays.
+class CPatchVisibilityCoverage : public IStreamTransparentCallback {
+public:
+  virtual bool VisitTriangle_ShouldContinue(const TriIntersectData_t &triangle,
+                                            const FourRays &rays,
+                                            fltx4 *pHitMask, fltx4 *b0,
+                                            fltx4 *b1, fltx4 *b2, int32 hitID) {
+    return m_Coverage.VisitTriangle_ShouldContinue(triangle, rays, pHitMask, b0,
+                                                   b1, b2, hitID);
+  }
+  virtual void StartGroup() { m_Coverage.m_coverage = Four_Zeros; }
+  virtual fltx4 GetCoverage() { return m_Coverage.GetCoverage(); }
+
+private:
+  CCoverageCountTexture m_Coverage;
+};
+
+IStreamTransparentCallback *CreatePatchVisibilityCoverage() {
+  return new CPatchVisibilityCoverage;
+}
+
 void TestLine(const FourVectors &start, const FourVectors &stop,
               fltx4 *pFractionVisible, int static_prop_index_to_ignore) {
   FourRays myrays;
