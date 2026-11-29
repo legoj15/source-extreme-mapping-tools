@@ -69,6 +69,11 @@ if [ "$build_all" -eq 1 ]; then
     "-clp:Summary;Verbosity=minimal" | tail -15
 fi
 for p in "${projects[@]}"; do
+  # a single-project VRAD build does not always rebuild the tracer it links (src/raytrace)
+  if [ "$p" = vrad ]; then
+    "$msbuild" "$(cygpath -w "$root/src/raytrace/raytrace_win64.vcxproj")" -p:Configuration=Release \
+      -p:Platform=x64 -nodeReuse:false "-clp:Summary;Verbosity=minimal" | tail -15
+  fi
   for proj in "$root/src/utils/$p"/*.vcxproj; do
     "$msbuild" "$(cygpath -w "$proj")" -p:Configuration=Release -p:Platform=x64 \
       -nodeReuse:false "-clp:Summary;Verbosity=minimal" | tail -15
