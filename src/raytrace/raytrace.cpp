@@ -383,6 +383,37 @@ static FORCEINLINE fltx4 RayMissesTriangle(const FourRays &rays,
   return OrSIMD(OrSIMD(miss, notOwned), noSign);
 }
 
+// The callback of a split trace (the dispatcher below) is given only the lanes
+// that carry one of the caller's rays. The tracer takes four rays at a time, so
+// a lane that has no ray of this pass holds a copy of the ray being traced; when
+// that copy hit a transparent triangle, the callback took the triangle's
+// coverage into a lane whose own ray was not traced in this pass and added it to
+// whatever that ray's own pass found: the shadow of an alpha-tested prop was
+// darker for a ray that was traced apart from the others (#190). The path that
+// traces the four rays together has no such lane.
+class CActiveLanesCallback : public ITransparentTriangleCallback {
+public:
+  CActiveLanesCallback(ITransparentTriangleCallback *pInner, fltx4 activeLanes)
+      : m_pInner(pInner), m_ActiveLanes(activeLanes) {}
+
+  virtual bool VisitTriangle_ShouldContinue(const TriIntersectData_t &triangle,
+                                            const FourRays &rays,
+                                            fltx4 *hitMask, fltx4 *b0,
+                                            fltx4 *b1, fltx4 *b2, int32 hitID) {
+    fltx4 activeHits = AndSIMD(*hitMask, m_ActiveLanes);
+    bool bContinue = m_pInner->VisitTriangle_ShouldContinue(
+        triangle, rays, &activeHits, b0, b1, b2, hitID);
+    // a callback that clears lanes of the mask clears them for the tracer too;
+    // the lanes that carry no ray are not the callback's to change
+    *hitMask = OrSIMD(activeHits, AndNotSIMD(m_ActiveLanes, *hitMask));
+    return bContinue;
+  }
+
+private:
+  ITransparentTriangleCallback *m_pInner;
+  fltx4 m_ActiveLanes;
+};
+
 void RayTracingEnvironment::Trace4Rays(
     const FourRays &rays, fltx4 TMin, fltx4 TMax, RayTracingResult *rslt_out,
     int32 skip_id, ITransparentTriangleCallback *pCallback) {
@@ -430,11 +461,17 @@ void RayTracingEnvironment::Trace4Rays(
               tmprays.direction.Z(try2) = rays.direction.Z(try2);
             }
           }
-        // ok, now trace between 1 and 3 rays, and output the results
+        // ok, now trace between 1 and 3 rays, and output the results. The
+        // lanes marked 2 carry a ray of this pass: the callback sees those only.
+        uint32 activeBits[4];
+        for (int i = 0; i < 4; i++)
+          activeBits[i] = (need_trace[i] == 2) ? 0xFFFFFFFFu : 0u;
+        CActiveLanesCallback activeLanes(pCallback, LoadUnalignedSIMD(activeBits));
         RayTracingResult tmpresults;
         msk = tmprays.CalculateDirectionSignMask();
         assert(msk != -1);
-        Trace4Rays(tmprays, TMin, TMax, msk, &tmpresults, skip_id, pCallback);
+        Trace4Rays(tmprays, TMin, TMax, msk, &tmpresults, skip_id,
+                   pCallback ? &activeLanes : NULL);
         // now, move results to proper place
         for (int i = 0; i < 4; i++)
           if (need_trace[i] == 2) {
