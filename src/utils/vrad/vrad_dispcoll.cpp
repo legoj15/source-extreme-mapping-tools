@@ -895,6 +895,95 @@ bool CVRADDispColl::InitParentPatch( int iPatch, Vector *pPoints, float &flArea 
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: the barycentric coordinates of a point in a triangle (the point is
+//			taken to lie in the triangle's plane).
+//-----------------------------------------------------------------------------
+static void PointInTriangleBarycentric( Vector const &p, Vector const &a, Vector const &b, Vector const &c,
+										float &wa, float &wb, float &wc )
+{
+	Vector v0 = b - a;
+	Vector v1 = c - a;
+	Vector v2 = p - a;
+	float d00 = DotProduct( v0, v0 );
+	float d01 = DotProduct( v0, v1 );
+	float d11 = DotProduct( v1, v1 );
+	float d20 = DotProduct( v2, v0 );
+	float d21 = DotProduct( v2, v1 );
+	float flDenom = d00 * d11 - d01 * d01;
+	if ( fabsf( flDenom ) < 1.0e-12f )
+	{
+		wa = 1.0f;
+		wb = wc = 0.0f;
+		return;
+	}
+	wb = ( d11 * d20 - d01 * d21 ) / flDenom;
+	wc = ( d00 * d21 - d01 * d20 ) / flDenom;
+	wa = 1.0f - wb - wc;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: where a patch's corners lie in the displacement's (u, v) square, the
+//			square a lightmap sample's cell is a box of (BuildDispSamples).
+//
+//			The root patch is the whole surface: a quad on the four corners of the
+//			vertex grid. The triangles below it (CreateChildPatchesFromRoot and
+//			CreateChildPatches) have grid vertices for corners and carry their
+//			indices: a vertex's u and v are its column and its row over the grid's
+//			width less one. The last subdivisions (CreateChildPatchesSub) carry no
+//			indices; their corners are corners or edge midpoints of the parent's,
+//			so their (u, v) follow from the parent's by the barycentric coordinates
+//			of each corner in the parent's triangle. The patches tile the square
+//			exactly, whatever the surface does in 3D.
+// Output : the number of corners written to pUV (room for 4): 4 for the root
+//			patch, 3 for a triangle, 0 when they cannot be worked out.
+//-----------------------------------------------------------------------------
+int CVRADDispColl::GetPatchUVCorners( int iPatch, Vector2D *pUV )
+{
+	CPatch *pPatch = &g_Patches[iPatch];
+	if ( !pPatch->winding )
+		return 0;
+
+	if ( pPatch->winding->numpoints == 4 )
+	{
+		// CreateParentPatches: the grid's vertices 0, width*(width-1), width*width-1 and width-1
+		pUV[0].Init( 0.0f, 0.0f );
+		pUV[1].Init( 0.0f, 1.0f );
+		pUV[2].Init( 1.0f, 1.0f );
+		pUV[3].Init( 1.0f, 0.0f );
+		return 4;
+	}
+	if ( pPatch->winding->numpoints != 3 )
+		return 0;
+
+	int nWidth = GetWidth();
+	if ( pPatch->indices[0] >= 0 && pPatch->indices[1] >= 0 && pPatch->indices[2] >= 0 )
+	{
+		for ( int iPoint = 0; iPoint < 3; ++iPoint )
+		{
+			int nIndex = pPatch->indices[iPoint];
+			pUV[iPoint].Init( ( nIndex % nWidth ) / ( float )( nWidth - 1 ), ( nIndex / nWidth ) / ( float )( nWidth - 1 ) );
+		}
+		return 3;
+	}
+
+	// a last subdivision: from the parent
+	if ( pPatch->parent == g_Patches.InvalidIndex() )
+		return 0;
+	CPatch *pParent = &g_Patches[pPatch->parent];
+	Vector2D parentUV[4];
+	if ( !pParent->winding || pParent->winding->numpoints != 3 || GetPatchUVCorners( pPatch->parent, parentUV ) != 3 )
+		return 0;
+	for ( int iPoint = 0; iPoint < 3; ++iPoint )
+	{
+		float wa, wb, wc;
+		PointInTriangleBarycentric( pPatch->winding->p[iPoint], pParent->winding->p[0], pParent->winding->p[1],
+									pParent->winding->p[2], wa, wb, wc );
+		pUV[iPoint] = parentUV[0] * wa + parentUV[1] * wb + parentUV[2] * wc;
+	}
+	return 3;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: 
 // Input  : *pPatch - 
 //			*pPoints - 

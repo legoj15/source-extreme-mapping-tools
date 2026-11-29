@@ -107,6 +107,7 @@ public:
 	// utility
 	void GetDispSurfNormal( int ndxFace, Vector &pt, Vector &ptNormal, bool bInside );
 	void GetDispSurf( int ndxFace, CVRADDispColl **ppDispTree );
+	int GetPatchUVCorners( int ndxFace, int ndxPatch, Vector2D *pUV );
 
 	// bsp tree functions
 	bool ClipRayToDisp( DispTested_t &dispTested, Ray_t const &ray );
@@ -778,6 +779,17 @@ void CVRadDispMgr::GetDispSurf( int ndxFace, CVRADDispColl **ppDispTree )
 {
 	DispCollTree_t &dispTree = m_DispTrees[g_pFaces[ndxFace].dispinfo];
     *ppDispTree = dispTree.m_pDispTree;
+}
+
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+int CVRadDispMgr::GetPatchUVCorners( int ndxFace, int ndxPatch, Vector2D *pUV )
+{
+	DispCollTree_t &dispTree = m_DispTrees[g_pFaces[ndxFace].dispinfo];
+	if ( !dispTree.m_pDispTree )
+		return 0;
+	return dispTree.m_pDispTree->GetPatchUVCorners( ndxPatch, pUV );
 }
 
 

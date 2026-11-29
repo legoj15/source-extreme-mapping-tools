@@ -2271,78 +2271,249 @@ void GatherSampleLightSSE(SSE_sampleLightOutput_t &out, directlight_t *dl,
   }
 }
 
+//-----------------------------------------------------------------------------
+// The light a radiosity patch sends into the first bounce
+//
+// After direct lighting, each leaf patch of a face takes the mean of the light
+// over the patch: every sample (a luxel's square, clipped to the face) gives the
+// patch the part of its area that lies inside the patch, with its light, and the
+// dark samples count as light 0 (#180, which also ends #183).
+//
+// The stock compiler did something else: a sample was taken WHOLE by every patch
+// whose bounds its square reached or touched, and a sample darker than 1 (of 255)
+// was left out, neither its light nor its area. A patch beside a hard shadow then
+// averaged its lit samples only, plus a ring of lit neighbours one luxel wide: at
+// the edge of a shadow it sent out the light of the fully lit floor beside it, as
+// if nothing were in shadow (a patch 4 % in light got the lit value; 2 to 3 % too
+// much light went into the first bounce on maps with hard shadows). And whether a
+// luxel that only touched a patch's edge was taken fell on the last bit of the
+// sample's centre, a whole luxel row at a time, differently in the stock compiler
+// and here wherever the faces are slanted (#183).
+//
+// The overlap is worked out in a plane where both are polygons: a brush face's
+// luxel space (a patch's winding mapped there, the sample's square is the box of
+// its luxel), a displacement's own (u, v) square (a patch is a triangle on the
+// vertex grid, the sample's square a box of the lightmap grid). The patches of a
+// face tile it, so the parts of one sample's square given to the patches add up to
+// the sample's area, and a sample that straddles two patches is split by the share
+// of its square on each side: no tie to fall either way.
+//
+// The patches are built on the CPU for both the CPU path and -cuda, and so is this,
+// so the two paths send out the same light.
+//-----------------------------------------------------------------------------
+
+// The corners of one leaf patch in the plane the overlap is worked out in.
+struct PatchPolygon_t {
+  CPatch *pPatch;
+  int firstPoint; // index into the point pool
+  int numPoints;
+  Vector2D mins, maxs; // bounds of the polygon
+  float area;          // area of the polygon, in the plane's own units
+};
+
+// Room for a patch winding (at most MAX_POINTS_ON_WINDING corners) with the up to
+// four corners clipping it against a box can add.
+#define PATCH_CLIP_MAX_POINTS (MAX_POINTS_ON_WINDING + 8)
+
+// The area of a simple polygon (the sign says which way round it goes).
+static float Polygon2DArea(const Vector2D *pts, int n) {
+  double twiceArea = 0.0;
+  for (int i = 0; i < n; i++) {
+    const Vector2D &a = pts[i];
+    const Vector2D &b = pts[(i + 1) % n];
+    twiceArea += (double)a.x * b.y - (double)b.x * a.y;
+  }
+  return (float)(0.5 * twiceArea);
+}
+
+// Clip a polygon to one side of an axis-aligned line (Sutherland-Hodgman):
+// axis 0 or 1 is the coordinate, keepAbove says which side stays. A convex polygon
+// gains at most one corner; the output stops at PATCH_CLIP_MAX_POINTS.
+static int ClipPolygonToAxisLine(const Vector2D *in, int n, int axis, float value,
+                                 bool keepAbove, Vector2D *out) {
+  int numOut = 0;
+  for (int i = 0; i < n && numOut + 2 <= PATCH_CLIP_MAX_POINTS; i++) {
+    const Vector2D &cur = in[i];
+    const Vector2D &next = in[(i + 1) % n];
+    float dCur = keepAbove ? cur[axis] - value : value - cur[axis];
+    float dNext = keepAbove ? next[axis] - value : value - next[axis];
+    if (dCur >= 0.0f)
+      out[numOut++] = cur;
+    if ((dCur >= 0.0f) != (dNext >= 0.0f)) {
+      // the edge crosses the line: add the crossing
+      float frac = dCur / (dCur - dNext);
+      out[numOut] = cur + (next - cur) * frac;
+      out[numOut][axis] = value;
+      numOut++;
+    }
+  }
+  return numOut;
+}
+
+// The area of the part of a convex polygon that lies inside a box.
+static float PolygonAreaInBox(const Vector2D *pts, int n, const Vector2D &boxMins,
+                              const Vector2D &boxMaxs) {
+  Vector2D buf[2][PATCH_CLIP_MAX_POINTS];
+  const Vector2D *cur = pts;
+  for (int side = 0; side < 4; side++) {
+    int axis = side >> 1;
+    bool keepAbove = (side & 1) == 0;
+    Vector2D *dst = buf[side & 1];
+    n = ClipPolygonToAxisLine(cur, n, axis, keepAbove ? boxMins[axis] : boxMaxs[axis],
+                              keepAbove, dst);
+    if (n < 3)
+      return 0.0f;
+    cur = dst;
+  }
+  return fabsf(Polygon2DArea(cur, n));
+}
+
+// Gives every polygon the sample's square reaches the part of it that lies
+// inside. areaPerUnit turns the overlap in the plane's units into world area.
+static void AddSampleToPatchPolygons(const CUtlVector<PatchPolygon_t> &polygons,
+                                     const CUtlVector<Vector2D> &points,
+                                     const Vector2D &boxMins, const Vector2D &boxMaxs,
+                                     float areaPerUnit, const Vector &light) {
+  for (int i = 0; i < polygons.Count(); i++) {
+    const PatchPolygon_t &poly = polygons[i];
+    if (poly.mins.x >= boxMaxs.x || poly.maxs.x <= boxMins.x ||
+        poly.mins.y >= boxMaxs.y || poly.maxs.y <= boxMins.y)
+      continue;
+
+    const Vector2D *pts = &points[poly.firstPoint];
+    float overlap;
+    if (poly.mins.x >= boxMins.x && poly.maxs.x <= boxMaxs.x &&
+        poly.mins.y >= boxMins.y && poly.maxs.y <= boxMaxs.y) {
+      overlap = poly.area; // the whole patch lies inside the square
+    } else {
+      overlap = PolygonAreaInBox(pts, poly.numPoints, boxMins, boxMaxs);
+    }
+    if (overlap <= 0.0f)
+      continue;
+
+    float weight = overlap * areaPerUnit;
+    CPatch *patch = poly.pPatch;
+    patch->samplearea += weight;
+    VectorMA(patch->samplelight, weight, light, patch->samplelight);
+  }
+}
+
+// Adds the corners of a patch's polygon to the pools. Returns false for one with
+// no area, which no sample can give anything to.
+static bool AddPatchPolygon(CPatch *pPatch, const Vector2D *pts, int n,
+                            CUtlVector<PatchPolygon_t> &polygons,
+                            CUtlVector<Vector2D> &points) {
+  if (n < 3)
+    return false;
+  PatchPolygon_t poly;
+  poly.pPatch = pPatch;
+  poly.firstPoint = points.Count();
+  poly.numPoints = n;
+  poly.mins = poly.maxs = pts[0];
+  for (int i = 0; i < n; i++) {
+    points.AddToTail(pts[i]);
+    poly.mins.x = min(poly.mins.x, pts[i].x);
+    poly.mins.y = min(poly.mins.y, pts[i].y);
+    poly.maxs.x = max(poly.maxs.x, pts[i].x);
+    poly.maxs.y = max(poly.maxs.y, pts[i].y);
+  }
+  poly.area = fabsf(Polygon2DArea(pts, n));
+  if (poly.area <= 0.0f)
+    return false;
+  polygons.AddToTail(poly);
+  return true;
+}
+
 /*
   =============
-  AddSampleToPatch
+  AddFaceSamplesToPatches
 
-  Take the sample's collected light and
-  add it back into the apropriate patch
-  for the radiosity pass.
+  Take the samples' collected light (the style slot given) and add it back
+  into the face's leaf patches for the radiosity pass: see above.
   =============
 */
-void AddSampleToPatch(sample_t *s, LightingValue_t &light, int facenum) {
-  CPatch *patch;
-  Vector mins, maxs;
-  int i;
-
+static void AddFaceSamplesToPatches(int facenum, facelight_t *fl, int slot) {
   if (numbounce == 0)
     return;
-  if (VectorAvg(light.m_vecLighting) < 1)
-    return;
-
-  //
-  // fixed the sample position and normal -- need to find the equiv pos, etc to
-  // set up patches
-  //
   if (g_FacePatches.Element(facenum) == g_FacePatches.InvalidIndex())
     return;
 
-  // The sample is a square of its own area around its position, and a patch takes every sample
-  // whose square reaches its bounds. On a map built on the grid a luxel's edge often lies exactly
-  // on a patch's edge; the luxel beside the patch then only touches it, and whether it is taken
-  // falls on the last bit of the sample's position, a whole luxel row at a time: all or nothing
-  // at a shadow's edge, where the dark samples are skipped. The stock compiler's answer is the
-  // one strict float arithmetic gives, so polylib.cpp, which makes the sample's centre in
-  // lightmap space (WindingAreaAndBalancePoint) and the patch's winding, is compiled that way
-  // in VRAD (#178); LuxelSpaceToWorld, which carries the centre to the world, was measured not
-  // to matter. Do not add a tolerance here: it moves the ties the stock compiler loses (0.6 %
-  // of the first bounce on a sunlit room).
-  float radius = sqrt(s->area) / 2.0;
+  dface_t *f = &g_pFaces[facenum];
+  bool bDisp = (f->dispinfo != -1);
 
-  CPatch *pNextPatch = NULL;
-  for (patch = &g_Patches.Element(g_FacePatches.Element(facenum)); patch;
-       patch = pNextPatch) {
-    // next patch
-    pNextPatch = NULL;
-    if (patch->ndxNext != g_Patches.InvalidIndex()) {
-      pNextPatch = &g_Patches.Element(patch->ndxNext);
-    }
-
-    if (patch->sky)
-      continue;
-
-    // skip patches with children
-    if (patch->child1 != g_Patches.InvalidIndex())
-      continue;
-
-    // see if the point is in this patch (roughly)
-    WindingBounds(patch->winding, mins, maxs);
-
-    for (i = 0; i < 3; i++) {
-      if (mins[i] > s->pos[i] + radius)
-        goto nextpatch;
-      if (maxs[i] < s->pos[i] - radius)
-        goto nextpatch;
-    }
-
-    // add the sample to the patch
-    patch->samplearea += s->area;
-    VectorMA(patch->samplelight, s->area, light.m_vecLighting,
-             patch->samplelight);
-
-  nextpatch:;
+  lightinfo_t l;
+  CVRADDispColl *pDispTree = NULL;
+  if (bDisp) {
+    StaticDispMgr()->GetDispSurf(facenum, &pDispTree);
+    if (!pDispTree)
+      return;
+  } else {
+    InitLightinfo(&l, facenum);
   }
-  // don't worry if some samples don't find a patch
+
+  // The leaf patches of the face, as polygons in the plane the overlap is worked
+  // out in.
+  CUtlVector<PatchPolygon_t> polygons;
+  CUtlVector<Vector2D> points;
+  for (CPatch *patch = &g_Patches.Element(g_FacePatches.Element(facenum)); patch;) {
+    CPatch *pNextPatch = NULL;
+    if (patch->ndxNext != g_Patches.InvalidIndex())
+      pNextPatch = &g_Patches.Element(patch->ndxNext);
+
+    // skip patches with children, and the sky
+    if (!patch->sky && patch->child1 == g_Patches.InvalidIndex()) {
+      Vector2D pts[PATCH_CLIP_MAX_POINTS];
+      int n = 0;
+      if (bDisp) {
+        n = StaticDispMgr()->GetPatchUVCorners(facenum, patch - g_Patches.Base(), pts);
+      } else {
+        winding_t *w = patch->winding;
+        n = min(w->numpoints, (int)MAX_POINTS_ON_WINDING);
+        for (int i = 0; i < n; i++)
+          WorldToLuxelSpace(&l, w->p[i], pts[i]);
+      }
+      AddPatchPolygon(patch, pts, n, polygons, points);
+    }
+    patch = pNextPatch;
+  }
+  if (!polygons.Count())
+    return;
+
+  if (!bDisp) {
+    // A luxel's square: the lightmap cuts the face at whole luxel coordinates (at
+    // half ones with -centersamples; -fast puts the sample on the luxel's centre
+    // the same way). A sample's area (its square clipped to the face) comes from
+    // the luxel's world area.
+    float offset = (do_fast || do_centersamples) ? 0.5f : 1.0f;
+    for (int i = 0; i < fl->numsamples; i++) {
+      const sample_t &s = fl->sample[i];
+      Vector2D boxMaxs(s.s + offset, s.t + offset);
+      Vector2D boxMins(boxMaxs.x - 1.0f, boxMaxs.y - 1.0f);
+      AddSampleToPatchPolygons(polygons, points, boxMins, boxMaxs,
+                               fl->worldAreaPerLuxel, fl->light[slot][0][i].m_vecLighting);
+    }
+  } else {
+    // A displacement's lightmap is a grid over its (u, v) square: a sample's
+    // square is one cell of it (-fast has one cell fewer a side), the world area
+    // its own (the winding's area), spread over the cell.
+    float width = (float)(f->m_LightmapTextureSizeInLuxels[0] + 1);
+    float height = (float)(f->m_LightmapTextureSizeInLuxels[1] + 1);
+    float stepU = do_fast ? 1.0f / max(width - 1.0f, 1.0f) : 1.0f / width;
+    float stepV = do_fast ? 1.0f / max(height - 1.0f, 1.0f) : 1.0f / height;
+    for (int i = 0; i < fl->numsamples; i++) {
+      const sample_t &s = fl->sample[i];
+      Vector2D boxMins(max(s.coord[0] - 0.5f * stepU, 0.0f),
+                       max(s.coord[1] - 0.5f * stepV, 0.0f));
+      Vector2D boxMaxs(min(s.coord[0] + 0.5f * stepU, 1.0f),
+                       min(s.coord[1] + 0.5f * stepV, 1.0f));
+      float cellArea = (boxMaxs.x - boxMins.x) * (boxMaxs.y - boxMins.y);
+      if (cellArea <= 0.0f)
+        continue;
+      AddSampleToPatchPolygons(polygons, points, boxMins, boxMaxs, s.area / cellArea,
+                               fl->light[slot][0][i].m_vecLighting);
+    }
+  }
+  // a sample that finds no patch (the face is not covered by one) gives nothing
 }
 
 void GetPhongNormal(int facenum, Vector const &spot, Vector &phongnormal) {
@@ -4376,9 +4547,7 @@ void BuildPatchLights(int facenum) {
   if (k >= MAXLIGHTMAPS)
     return;
 
-  for (i = 0; i < fl->numsamples; i++) {
-    AddSampleToPatch(&fl->sample[i], fl->light[k][0][i], facenum);
-  }
+  AddFaceSamplesToPatches(facenum, fl, k);
 
   // check for a valid face
   if (g_FacePatches.Element(facenum) == g_FacePatches.InvalidIndex())
