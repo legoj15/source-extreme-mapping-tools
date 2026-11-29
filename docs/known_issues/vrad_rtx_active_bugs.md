@@ -52,3 +52,12 @@ Known leftovers, neither measured as a difference on any map (file an issue with
 2. **The any-hit program ignores `allowBackface` under front-face culling**, and there is no single-any-hit flag. Measured harmless on the comparison maps.
 
 To find a new difference: compare per face and per block (flat, bump 1 to 3), not the whole-map figure; split by light (sun, sky ambient, point) and by `-noextra` and `-bounce 0`; a stock-against-ours difference that appears only with bounces is a sample-to-patch tie or a form factor, not the direct light (#178, #181, #183).
+
+---
+
+## 3. Where our lighting differs from the stock compiler on purpose (the owner's decision of 2026-11-28)
+
+Where the stock `vrad.exe` computes something wrongly, correct light wins over matching its output. Four fixes (#182, #172, #180 with #183, #173) make the CPU path differ from the SDK's compiler; `-cuda` follows because the code is shared or mirrored (each item says how). The comparison tests' reference-against-CPU limits (`RefCpuLightmapThreshold` in `tests/compare/vrad_tests.psd1`) are therefore known-difference limits, with a comment per test naming the fix that moves it; the CPU-against-GPU limits stay strict. When a reference-against-CPU figure moves, check this list before suspecting the code.
+
+1. **The near-patch form factor takes the true angle (#182).** `FormFactorPolyToDiff` (`vrad.cpp`) weighs a near patch for the patch that gathers from it (formula 81 of Dutre's compendium: for each edge, the angle between the directions to its two ends times how much the plane through them faces the gatherer). The stock code took the angle as `asin` of the length of the cross product, which is the sine, so any angle above 90 degrees came back as 180 minus itself. An edge subtends more than 90 degrees whenever the gathering patch is nearer to the edge than half its length: a small patch beside a larger one, which is every corner once the near patches are parents of the hierarchy. The angle is now `atan2` of the sine and the cosine, exact everywhere (the clamp of #181 is no longer needed: `atan2` takes a sine a few float steps over 1). Effect: 0.3 to 2.3 % more light in the first bounce on the comparison maps, up to 3.5 % of the lightmaps beside small geometry (a room with detail boxes against its walls). The transfer lists, and with them the form factors, are built on the CPU for both paths (`MakeTransfer`); the GPU only reads them, so there is no second copy of the formula to keep in step.
+
