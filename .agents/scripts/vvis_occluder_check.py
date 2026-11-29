@@ -99,7 +99,7 @@ SURF_NOT_DRAWN = 0x4 | 0x80 | 0x100 | 0x200 | 0x2   # sky, nodraw, hint, skip, s
 
 # texinfo flags that mean "not an opaque drawn surface": sky2d, sky, warp
 # (water), trans, trigger, nodraw, hint, skip
-TEXINFO_SEE_THROUGH = {0x2: "sky2d", 0x4: "sky", 0x8: "warp (water)", 0x10: "trans", 0x40: "trigger",
+TEXINFO_SEE_THROUGH = {0x2: "sky2d", 0x4: "sky", 0x8: "warp", 0x10: "trans", 0x40: "trigger",
                        0x80: "nodraw", 0x100: "hint", 0x200: "skip"}
 # VMT keys that, set to a non-zero value anywhere in the material (any block, a
 # patch's include, insert and replace), make it see-through or not drawn
@@ -115,6 +115,23 @@ VMT_SEE_THROUGH_KEYS = {
 OPAQUE_SHADERS = {"lightmappedgeneric", "worldvertextransition", "lightmapped_4wayblend",
                   "worldtwotextureblend", "unlitgeneric", "vertexlitgeneric"}
 SHADER_SUFFIXES = ("_hdr_dx9", "_dx9", "_dx8", "_dx6")
+
+# Every see-through rule has a name, so the checker can be mutated (--disable-rule) and its tests
+# shown to fail without the rule: a rule that no fixture needs is a rule nothing checks. The names:
+# "texinfo:<flag>" per TEXINFO_SEE_THROUGH, each key of VMT_SEE_THROUGH_KEYS, and the rest below.
+OTHER_RULES = (
+    "$alpha",                    # $alpha below 1
+    "proxy-key",                 # a Proxies key or block whose name contains "alpha"
+    "proxy-value:alpha",         # a Proxies value that contains "alpha"
+    "proxy-value:$translucent",  # a Proxies value that contains "$translucent"
+    "nested-blocks",             # keys in a block below the shader's own (conditional, fallback, insert)
+    "patch-include",             # a patch's include is read (else the material is missing)
+    "include-keys",              # the keys of a patch's include count
+    "shader",                    # the shader is one of OPAQUE_SHADERS
+    "missing",                   # a material that cannot be read is see-through
+)
+RULE_NAMES = (["texinfo:" + n for n in TEXINFO_SEE_THROUGH.values()] + sorted(VMT_SEE_THROUGH_KEYS)
+              + list(OTHER_RULES))
 
 
 def vmt_path(name):
@@ -141,7 +158,8 @@ class Materials:
     classification: (kind, reason) with kind None (see-through), 1 (opaque,
     front only) or 2 (opaque, both sides)."""
 
-    def __init__(self, pak_bytes, game_dir):
+    def __init__(self, pak_bytes, game_dir, disabled=()):
+        self.disabled = set(disabled)          # rules switched off (mutation testing only)
         self.pak = None
         if pak_bytes:
             try:
@@ -152,6 +170,9 @@ class Materials:
                 self.pak = None
         self.paths = gameinfo_search.search_paths(Path(game_dir)) if game_dir else []
         self.cache = {}
+
+    def on(self, rule):
+        return rule not in self.disabled
 
     def read(self, rel):
         rel = rel.lower().replace("\\", "/").lstrip("/")
@@ -180,13 +201,14 @@ class Materials:
         shader, items = root[0].lower(), root[1]
         if shader == "patch":
             inc = next((v for k, v in items if k.lower() == "include" and isinstance(v, str)), "")
-            if not inc or depth >= 4:
+            if not inc or depth >= 4 or not self.on("patch-include"):
                 return False
             if not self._load(inc, depth + 1, facts):
                 return False
         else:
             facts["shader"] = shader
-        self._scan(items, facts, False)
+        if depth == 0 or self.on("include-keys"):
+            self._scan(items, facts, False)
         return True
 
     def _scan(self, items, facts, in_proxies):
@@ -196,20 +218,25 @@ class Materials:
             # block, a key (a block or a value) whose name contains "alpha", or a value that
             # contains "alpha" or "$translucent" (case ignored), is a proxy that can make the
             # surface see-through at run time
-            if in_proxies and "alpha" in kl:
+            if in_proxies and "alpha" in kl and self.on("proxy-key"):
                 facts["why"].append(f"proxy key {k}")
             if isinstance(v, list):
-                self._scan(v, facts, in_proxies or kl == "proxies")
+                if self.on("nested-blocks"):
+                    self._scan(v, facts, in_proxies or kl == "proxies")
                 continue
             vl = v.strip().lower()
             if in_proxies:
-                if "alpha" in vl or "$translucent" in vl:
+                if "alpha" in vl and self.on("proxy-value:alpha"):
+                    facts["why"].append(f"a proxy value {vl}")
+                elif "$translucent" in vl and self.on("proxy-value:$translucent"):
                     facts["why"].append(f"a proxy value {vl}")
                 continue
             if kl in VMT_SEE_THROUGH_KEYS and _num(v) != 0:
-                facts["why"].append(kl)
+                if self.on(kl):
+                    facts["why"].append(kl)
             elif kl == "$alpha" and _num(v) < 1:
-                facts["why"].append("$alpha below 1")
+                if self.on("$alpha"):
+                    facts["why"].append("$alpha below 1")
             elif kl == "$nocull" and _num(v) != 0:
                 facts["nocull"] = True
 
@@ -223,10 +250,10 @@ class Materials:
 
     def classify(self, name, texflags):
         for bit, label in TEXINFO_SEE_THROUGH.items():
-            if texflags & bit:
+            if texflags & bit and self.on("texinfo:" + label):
                 return None, f"texinfo {label}"
         f = self.material(name)
-        if not f["found"]:
+        if not f["found"] and self.on("missing"):
             return None, "material missing or unreadable"
         if f["why"]:
             return None, ", ".join(sorted(set(f["why"])))
@@ -237,7 +264,7 @@ class Materials:
             if sh.endswith(suf):
                 sh = sh[:-len(suf)]
                 break
-        if sh not in OPAQUE_SHADERS:
+        if sh not in OPAQUE_SHADERS and self.on("shader"):
             return None, f"shader {f['shader'] or '?'} not known to be opaque"
         return (2, "opaque, $nocull") if f["nocull"] else (1, "opaque")
 
@@ -585,13 +612,13 @@ def segments_blocked_by_tris(P, Q, tris, nrms, two):
     return hit
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base", required=True)
-    ap.add_argument("--occ", required=True)
+    ap.add_argument("--base")
+    ap.add_argument("--occ")
     ap.add_argument("--occluders")
     ap.add_argument("--structure-only", action="store_true")
-    ap.add_argument("--game", required=True)
+    ap.add_argument("--game")
     ap.add_argument("--prt")
     ap.add_argument("--samples", type=int, default=24)
     ap.add_argument("--seed", type=int, default=1)
@@ -599,9 +626,39 @@ def main():
     ap.add_argument("--shard", default="", help="K/N: check only every N-th removed pair from the K-th "
                     "(0-based), to run N copies side by side; the N runs together check every pair")
     ap.add_argument("--json")
-    args = ap.parse_args()
-    if args.structure_only and args.occluders:
-        ap.error("--structure-only traces no faces, so it cannot be compared with an --occluders dump")
+    ap.add_argument("--kept", action="append", default=[], metavar="A,B",
+                    help="clusters A and B are a pair the occluder run keeps (visible in --occ) and that "
+                    "is known to be visible: require a clear sampled segment between them (repeatable)")
+    ap.add_argument("--expect-material", action="append", default=[], metavar="NAME=WHY",
+                    help="the drawn faces of material NAME are called see-through for a reason that "
+                    "contains WHY (or opaque, for WHY = opaque) here (repeatable)")
+    ap.add_argument("--disable-rule", action="append", default=[], metavar="RULE",
+                    help="mutation testing: switch one of this script's see-through rules off (repeatable; "
+                    "--list-rules names them), to show that a fixture needs it")
+    ap.add_argument("--list-rules", action="store_true", help="print the rule names --disable-rule takes")
+    args = ap.parse_args(argv)
+    if args.list_rules:
+        print("\n".join(RULE_NAMES))
+        return 0
+    if args.structure_only and (args.occluders or args.kept or args.expect_material or args.disable_rule):
+        ap.error("--structure-only traces no faces, so it cannot be combined with --occluders, --kept, "
+                 "--expect-material or --disable-rule")
+    for r in args.disable_rule:
+        if r not in RULE_NAMES:
+            ap.error(f"unknown rule {r!r} (--list-rules names them)")
+    kept_pairs = []
+    for spec in args.kept:
+        try:
+            ka, kb = (int(x) for x in spec.split(","))
+        except ValueError:
+            ap.error(f"--kept wants two cluster numbers A,B, not {spec!r}")
+        kept_pairs.append((min(ka, kb), max(ka, kb)))
+    expectations = []
+    for spec in args.expect_material:
+        name, eq, why = spec.partition("=")
+        if not eq or not name or not why:
+            ap.error(f"--expect-material wants NAME=WHY, not {spec!r}")
+        expectations.append((name, why))
 
     try:
         base = Bsp(args.base)
@@ -630,8 +687,10 @@ def main():
         tris, nrms, two, verdict = np.zeros((0, 3, 3)), np.zeros((0, 3)), np.zeros(0, dtype=bool), {}
         print("structure only: segments are traced against solid leaves, no face blocks")
     else:
-        mats = Materials(occ.pak, args.game)
+        mats = Materials(occ.pak, args.game, args.disable_rule)
         tris, nrms, two, verdict = build_occluders(occ, mats)
+        if args.disable_rule:
+            print(f"MUTATED: rules switched off: {', '.join(args.disable_rule)}")
     fails, planar_unused, disp_unused = [], 0, 0
     dump_faces, dump_disps = {}, set()
     if args.occluders:
@@ -651,6 +710,21 @@ def main():
         print(f"  DISAGREE {line}")
     if len(fails) > 40:
         print(f"  ... and {len(fails) - 40} more")
+    expect_bad = []
+    for name, why in expectations:
+        seen = {(k, w) for k, w, n in verdict.values() if n.lower() == name.lower()}
+        if not seen:
+            expect_bad.append(f"no drawn face uses material {name}")
+            continue
+        for kind, w in sorted(seen, key=str):
+            ok = kind is not None if why.lower() == "opaque" else (kind is None and why.lower() in w.lower())
+            print(f"  material {name}: {'see-through' if kind is None else 'opaque'} ({w})"
+                  f"{'' if ok else '  <- expected ' + why}")
+            if not ok:
+                expect_bad.append(f"material {name} is {'see-through' if kind is None else 'opaque'} ({w}), "
+                                  f"expected {why}")
+    for line in expect_bad:
+        print(f"  EXPECT-MATERIAL {line}")
     tri_lo = tris.min(axis=1) if len(tris) else np.zeros((0, 3))
     tri_hi = tris.max(axis=1) if len(tris) else np.zeros((0, 3))
 
@@ -805,44 +879,76 @@ def main():
             solid_clusters.add(c)
         return out
 
-    wrong, unchecked, solid_pairs = [], [], []
-    checked_segments = 0
-    for (a, b) in pairs:
+    def trace_pair(a, b):
+        """(status, payload, segments traced): "solid" (a cluster has no air: nothing to see),
+        "unchecked" (a cluster has no sample point), "clear" (payload: the first segment that no
+        occluder and no solid stops) or "blocked" (every sampled segment is stopped)."""
         A, B = samples(a), samples(b)
         if (not A and a in solid_clusters) or (not B and b in solid_clusters):
-            solid_pairs.append([a, b])
-            continue
+            return "solid", None, 0
         if not A or not B:
-            print(f"  UNCHECKED {a}<->{b}: no sample point in {'both' if not A and not B else (a if not A else b)}")
-            unchecked.append([a, b])
-            continue
+            return "unchecked", 'both' if not A and not B else (a if not A else b), 0
         P = np.array([p for p in A for _ in B])
         Q = np.array([q for _ in A for q in B])
-        checked_segments += len(P)
         lo = np.minimum(P.min(axis=0), Q.min(axis=0)) - 1
         hi = np.maximum(P.max(axis=0), Q.max(axis=0)) + 1
         sel = np.all((tri_hi >= lo) & (tri_lo <= hi), axis=1) if len(tris) else np.zeros(0, dtype=bool)
         blocked = segments_blocked_by_tris(P, Q, tris[sel], nrms[sel], two[sel])
-        clear = None
         for k in np.nonzero(~blocked)[0]:
             if not occ.segment_in_solid(tuple(P[k]), tuple(Q[k])):
-                clear = k
-                break
-        if clear is not None:
-            wrong.append({"pair": [a, b], "from": list(map(float, P[clear])), "to": list(map(float, Q[clear]))})
-            print(f"  WRONGLY REMOVED {a}<->{b}: clear segment "
-                  f"({P[clear][0]:.2f} {P[clear][1]:.2f} {P[clear][2]:.2f}) -> "
-                  f"({Q[clear][0]:.2f} {Q[clear][1]:.2f} {Q[clear][2]:.2f})")
+                return "clear", (P[k], Q[k]), len(P)
+        return "blocked", None, len(P)
+
+    def seg_text(p, q):
+        return f"({p[0]:.2f} {p[1]:.2f} {p[2]:.2f}) -> ({q[0]:.2f} {q[1]:.2f} {q[2]:.2f})"
+
+    wrong, unchecked, solid_pairs = [], [], []
+    checked_segments = 0
+    for (a, b) in pairs:
+        status, info, nseg = trace_pair(a, b)
+        checked_segments += nseg
+        if status == "solid":
+            solid_pairs.append([a, b])
+        elif status == "unchecked":
+            print(f"  UNCHECKED {a}<->{b}: no sample point in {info}")
+            unchecked.append([a, b])
+        elif status == "clear":
+            wrong.append({"pair": [a, b], "from": list(map(float, info[0])), "to": list(map(float, info[1]))})
+            print(f"  WRONGLY REMOVED {a}<->{b}: clear segment {seg_text(*info)}")
+    # pairs the flow keeps and that are known to be visible: the other side of the check. A removed
+    # pair shows that a face is not wrongly an occluder only where a pair was dropped; a kept pair
+    # shows this script's own see-through rules: a material it wrongly called opaque would stop
+    # every segment of a pair that is visible through a window of glass, a card, a fade
+    kept_bad, kept_ok = [], []
+    for (a, b) in kept_pairs:
+        if not all(a < len(rows_o) and b < len(rows_o) and (rows_o[x] >> y) & 1 for x, y in ((a, b), (b, a))):
+            print(f"  KEPT {a}<->{b}: the occluder run does not keep this pair (not in both PVS rows)")
+            kept_bad.append([a, b])
+            continue
+        status, info, nseg = trace_pair(a, b)
+        checked_segments += nseg
+        if status == "clear":
+            kept_ok.append([a, b])
+            print(f"  KEPT {a}<->{b}: clear segment {seg_text(*info)}")
+        else:
+            why = {"blocked": "every sampled segment is stopped by this script's opaque faces or solid",
+                   "solid": "a cluster has no air", "unchecked": f"no sample point in {info}"}[status]
+            print(f"  NO CLEAR SEGMENT {a}<->{b}: {why}")
+            kept_bad.append([a, b])
     print(f"{len(pairs)} pairs, {checked_segments} segments traced: {len(wrong)} wrongly removed, "
           f"{len(unchecked)} unchecked, {len(solid_pairs)} with a solid cluster (nothing to see), "
-          f"{len(fails)} disagreements")
+          f"{len(fails)} disagreements"
+          + (f", {len(kept_pairs)} kept pairs: {len(kept_bad)} with no clear segment" if kept_pairs else "")
+          + (f", {len(expect_bad)} material expectations failed" if expectations else ""))
     if args.json:
         with open(args.json, "w") as f:
             json.dump({"clusters": len(rows_b), "removed": total, "gained": len(gained),
                        "checked": len(pairs), "segments": checked_segments, "wrong": wrong,
                        "unchecked": unchecked, "solid_cluster_pairs": solid_pairs,
-                       "disagreements": fails, "opaque_unused": [planar_unused, disp_unused]}, f, indent=1)
-    return 2 if wrong or unchecked or fails else 0
+                       "disagreements": fails, "opaque_unused": [planar_unused, disp_unused],
+                       "kept_clear": kept_ok, "kept_no_clear": kept_bad,
+                       "expect_material_failed": expect_bad}, f, indent=1)
+    return 2 if wrong or unchecked or fails or kept_bad or expect_bad else 0
 
 
 if __name__ == "__main__":
