@@ -57,18 +57,30 @@ behind, a low or translucent ridge) must keep it.  Per fixture:
     sound   .agents/scripts/vvis_occluder_check.py finds no segment between the clusters of any
             pair -occluders removed that misses every occluder and solid, and no face vvis used
             that its own material table calls see-through (it trusts neither the flow's test nor
-            vvis's choice of occluders)
+            vvis's choice of occluders); for a kept pair a straight line connects it also
+            requires a clear sampled segment between the far clusters (--kept: a material the
+            checker wrongly calls opaque would stop them all)
+    why     (hall_detail_patch_glass only) vvis's own -v line for the wall's material and the
+            checker both say $translucent: the patch's include was read (a patch whose include
+            did not resolve would keep the pair too, so the kept verdict alone shows nothing)
+The "rules" case (issue #192) tests the checker's see-through rules themselves: one wall material
+after another goes into the pakfile of the hall_detail_glass map (and the texinfo flags of the
+wall's faces for the texinfo rules), and for each the checker must find a clear segment between
+the far clusters with all its rules on and none with the rule that makes the material see-through
+switched off (--disable-rule); the variants pin every rule of the checker's --list-rules.
 
 Exit code: 0 every check passed; 1 at least one check failed and nothing errored; 2 a VVIS run,
 the PVS read or a proof failed, or a usage error.  A temporary folder with a non-passing case is
 kept (its path is printed).
 """
 from __future__ import annotations
-import os
 
 import argparse
+import concurrent.futures
+import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import struct
@@ -99,6 +111,7 @@ VVIS_NAME = "vvis_optix.exe"
 VBSP_NAME = "vbsp_lmo.exe"
 OCCLUDER_CHECK = binpaths.REPO / ".agents" / "scripts" / "vvis_occluder_check.py"
 LUMP_ENTITIES, LUMP_VISIBILITY, LUMP_PAKFILE = 0, 4, 40
+LUMP_TEXDATA, LUMP_TEXINFO, LUMP_TEXSTRDATA, LUMP_TEXSTRTABLE = 2, 6, 43, 44
 
 
 class RunError(Exception):
@@ -264,17 +277,20 @@ def point_cluster(bsp: Path, p: Sequence[float]) -> int:
     return -1 if contents & 1 else cluster
 
 
-def add_pak(bsp: Path, files: dict) -> None:
-    """Adds files ({path: text}) to the BSP's pakfile lump: a stored zip with the old entries and
-    these, appended to the file (the old lump's bytes stay unreferenced; vvis rewrites the file)."""
+def add_pak(bsp: Path, files: dict, remove=()) -> None:
+    """Adds files ({path: text}) to the BSP's pakfile lump, replacing entries of the same name and
+    dropping those in `remove`: a stored zip with the old entries and these, appended to the file
+    (the old lump's bytes stay unreferenced; vvis rewrites the file)."""
     data = bytearray(bsp.read_bytes())
     ofs, length = struct.unpack_from("<ii", data, 8 + 16 * LUMP_PAKFILE)
     buf = io.BytesIO()
+    replaced = {n.lower() for n in list(files) + list(remove)}
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as out:
         if length:
             with zipfile.ZipFile(io.BytesIO(bytes(data[ofs:ofs + length]))) as old:
                 for info in old.infolist():
-                    out.writestr(info.filename, old.read(info))
+                    if info.filename.lower() not in replaced:
+                        out.writestr(info.filename, old.read(info))
         for name, text in files.items():
             out.writestr(name, text.encode("utf-8"))
     blob = buf.getvalue()
@@ -284,10 +300,45 @@ def add_pak(bsp: Path, files: dict) -> None:
     bsp.write_bytes(bytes(data))
 
 
-def run_occluder_case(name: str, vmf: Path, far, removed: bool, pak: dict, work: Path, args
-                      ) -> List[Tuple[str, bool, str]]:
+def set_texinfo_flags(bsp: Path, material: str, flags: int) -> int:
+    """ORs `flags` into every texinfo whose material (texdata name) is `material`, in the BSP file;
+    returns how many texinfos that was.  The flags a VBSP that read the material would have set."""
+    data = bytearray(bsp.read_bytes())
+
+    def lmp(i: int):
+        return struct.unpack_from("<ii", data, 8 + 16 * i)
+
+    texinfo_ofs, texinfo_len = lmp(LUMP_TEXINFO)
+    texdata_ofs, texdata_len = lmp(LUMP_TEXDATA)
+    str_ofs, str_len = lmp(LUMP_TEXSTRDATA)
+    tab_ofs, tab_len = lmp(LUMP_TEXSTRTABLE)
+    table = struct.unpack_from(f"<{tab_len // 4}i", data, tab_ofs)
+    strings = bytes(data[str_ofs:str_ofs + str_len])
+    names = []
+    for o in range(texdata_ofs, texdata_ofs + texdata_len // 32 * 32, 32):
+        start = table[struct.unpack_from("<i", data, o + 12)[0]]
+        names.append(strings[start:strings.index(b"\0", start)].decode("latin-1").lower())
+    hit = 0
+    for o in range(texinfo_ofs, texinfo_ofs + texinfo_len // 72 * 72, 72):
+        if names[struct.unpack_from("<i", data, o + 68)[0]] == material.lower():
+            struct.pack_into("<i", data, o + 64, struct.unpack_from("<i", data, o + 64)[0] | flags)
+            hit += 1
+    bsp.write_bytes(bytes(data))
+    return hit
+
+
+def vvis_material_line(out_file: Path, material: str):
+    """(verdict, reason) of vvis -v's line "occluder material NAME: VERDICT (REASON)" for material
+    in the log vvis wrote, or None."""
+    m = re.search(r"occluder material " + re.escape(material) + r": (no|one-sided|two-sided) \((.*)\)",
+                  out_file.read_text(encoding="utf-8", errors="replace"), re.IGNORECASE)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, str]]:
     """One occluder_fixtures map: compile, add its pak files, vis without and with -occluders, check
     the far pair."""
+    name, far, removed, pak = fx.name, fx.far, fx.removed, fx.pak
     vbsp = args.bin / VBSP_NAME
     if not vbsp.is_file():
         raise RunError(f"{VBSP_NAME} not found in {args.bin}")
@@ -299,12 +350,16 @@ def run_occluder_case(name: str, vmf: Path, far, removed: bool, pak: dict, work:
     src = vmf.with_suffix(".bsp")
     if proc.returncode != 0 or not src.is_file() or not src.with_suffix(".prt").is_file():
         raise RunError(f"{VBSP_NAME} exited {describe_exit(proc.returncode)} without a BSP and portal file")
+    if fx.post:
+        fx.post(src)
     if pak:
         add_pak(src, pak)
     runs = {}
-    for label, extra in (("plain", []), ("occl", ["-occluders", "-occluderdump", str(work / "occl.txt")]),
-                         ("threads", ["-occluders", "-threads", "1"]),
-                         ("merge", ["-occluders", "-mergeflow"])):
+    plan = [("plain", []), ("occl", ["-occluders", "-occluderdump", str(work / "occl.txt")]
+                            + (["-v"] if fx.why else []))]
+    if fx.full:
+        plan += [("threads", ["-occluders", "-threads", "1"]), ("merge", ["-occluders", "-mergeflow"])]
+    for label, extra in plan:
         bsp = work / label / f"{name}.bsp"
         bsp.parent.mkdir(parents=True)
         shutil.copyfile(src, bsp)
@@ -322,19 +377,31 @@ def run_occluder_case(name: str, vmf: Path, far, removed: bool, pak: dict, work:
     ok = (not any(kept)) if removed else all(kept)
     checks.append(("occl", ok, f"with -occluders {a}->{b} is {'kept' if kept[0] else 'removed'}, {b}->{a} is "
                                f"{'kept' if kept[1] else 'removed'} (want {'removed' if removed else 'kept'})"))
-    same = lump(runs["occl"].read_bytes(), LUMP_VISIBILITY) == lump(runs["threads"].read_bytes(), LUMP_VISIBILITY)
-    checks.append(("threads", same, f"the -occluders visibility lump is {'byte-identical' if same else 'DIFFERENT'} "
-                                    f"at -threads 1"))
-    merge = read_pvs_rows(runs["merge"])
-    mkept = [bool((merge[x] >> y) & 1) for x, y in ((a, b), (b, a))]
-    ok = (not any(mkept)) if removed else all(mkept)
-    checks.append(("merge", ok, f"with -occluders -mergeflow {a}->{b} is {'kept' if mkept[0] else 'removed'}, "
-                                f"{b}->{a} is {'kept' if mkept[1] else 'removed'}"))
+    if fx.full:
+        same = lump(runs["occl"].read_bytes(), LUMP_VISIBILITY) == lump(runs["threads"].read_bytes(), LUMP_VISIBILITY)
+        checks.append(("threads", same, f"the -occluders visibility lump is "
+                                        f"{'byte-identical' if same else 'DIFFERENT'} at -threads 1"))
+        merge = read_pvs_rows(runs["merge"])
+        mkept = [bool((merge[x] >> y) & 1) for x, y in ((a, b), (b, a))]
+        ok = (not any(mkept)) if removed else all(mkept)
+        checks.append(("merge", ok, f"with -occluders -mergeflow {a}->{b} is {'kept' if mkept[0] else 'removed'}, "
+                                    f"{b}->{a} is {'kept' if mkept[1] else 'removed'}"))
+    if fx.why:
+        line = vvis_material_line(runs["occl"].with_suffix(".vvis.out"), fx.material)
+        ok = line is not None and line[0].lower() == "no" and fx.why.lower() in line[1].lower()
+        checks.append(("why", ok, f"vvis -v says {fx.material}: {line[0] + ' (' + line[1] + ')' if line else '(no line)'}"
+                                  f", wanted {fx.why}"))
+    args.artifacts[name] = {"plain": runs["plain"], "occl": runs["occl"], "a": a, "b": b}
+    extra_check = []
+    if not removed and fx.visible:
+        extra_check += ["--kept", f"{a},{b}"]
+    if fx.why:
+        extra_check += ["--expect-material", f"{fx.material}={fx.why}"]
     if OCCLUDER_CHECK.is_file():
         try:
             proc = subprocess.run([sys.executable, "-I", str(OCCLUDER_CHECK), "--base", str(runs["plain"]),
                                    "--occ", str(runs["occl"]), "--occluders", str(work / "occl.txt"),
-                                   "--game", args.game],
+                                   "--game", args.game, *extra_check],
                                   capture_output=True, text=True, encoding="utf-8", errors="replace",
                                   timeout=args.timeout)
         except (subprocess.TimeoutExpired, OSError) as exc:
@@ -376,6 +443,81 @@ def run_options(args, work: Path) -> List[Tuple[str, bool, str]]:
         ok = proc.returncode == 1 and reached == accepted
         checks.append((check, ok, f"{' '.join(extra)}: exit {describe_exit(proc.returncode)}, "
                                   f"{'reached' if reached else 'stopped before'} the map"))
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# the checker's own see-through rules (occluder_fixtures.RULE_VARIANTS)
+# ---------------------------------------------------------------------------
+def checker_run(ck, argv: List[str]) -> Tuple[int, str]:
+    """Runs vvis_occluder_check.main(argv) in this process: (exit code, everything it printed)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            rc = ck.main(argv)
+        except SystemExit as exc:                              # argparse: usage errors exit
+            rc = exc.code if isinstance(exc.code, int) else 2
+    return rc, out.getvalue()
+
+
+def rule_variant_job(job: dict) -> Tuple[bool, str]:
+    """In a worker process: one RuleVariant on its own copy of the compiled template map.  The
+    checker with all its rules on must find a clear segment between the far clusters and say the
+    intended reason (a control, an opaque wall, must find none); with each rule set of `pins`
+    switched off it must find none (or, for `pins_expect`, must call the material otherwise)."""
+    try:
+        sys.path.insert(0, str(OCCLUDER_CHECK.parent))
+        import vvis_occluder_check as ck                       # noqa: E402 -- needs numpy
+        work = Path(job["work"])
+        work.mkdir(parents=True)
+        bsp = work / "variant.bsp"
+        shutil.copyfile(job["occl"], bsp)
+        shutil.copyfile(Path(job["occl"]).with_suffix(".prt"), bsp.with_suffix(".prt"))
+        files = dict(job["extra"])
+        if job["vmt"] is not None:
+            files[occluder_fixtures.RULE_VMT] = job["vmt"]
+        add_pak(bsp, files, remove=[] if job["vmt"] is not None else [occluder_fixtures.RULE_VMT])
+        if job["texflags"] and set_texinfo_flags(bsp, occluder_fixtures.RULE_MATERIAL, job["texflags"]) == 0:
+            return False, "the wall has no texinfo to set the flags on"
+        kept = ["--base", job["plain"], "--occ", str(bsp), "--game", job["game"], "--kept", f"{job['a']},{job['b']}"]
+        expect = ["--expect-material", f"{occluder_fixtures.RULE_MATERIAL}={job['why']}"] if job["why"] else []
+        rc, out = checker_run(ck, kept + expect)
+        if job["control"]:
+            if not (rc == 2 and "NO CLEAR SEGMENT" in out):
+                return False, f"an opaque wall: wanted no clear segment, exit {rc}: {out.strip().splitlines()[-1:]}"
+            return True, "opaque wall: no clear segment (so every variant's wall blocks unless a rule frees it)"
+        if rc != 0 or "EXPECT-MATERIAL" in out:
+            tail = [l for l in out.splitlines() if "NO CLEAR" in l or "EXPECT-MATERIAL" in l or "error" in l.lower()]
+            return False, f"all rules on: exit {rc}, {tail[:2]}"
+        notes = ["clear segment"]
+        for rules, via_expect in [(r, False) for r in job["pins"]] + [(r, True) for r in job["pins_expect"]]:
+            off = [x for r in rules for x in ("--disable-rule", r)]
+            rc, out = checker_run(ck, kept + (expect if via_expect else []) + off)
+            marker = "EXPECT-MATERIAL" if via_expect else "NO CLEAR SEGMENT"
+            if rc != 2 or marker not in out:
+                return False, (f"with {'+'.join(rules)} switched off the check still passes (exit {rc}): "
+                               f"nothing needs that rule")
+            notes.append(f"{'+'.join(rules)} off: fails")
+        return True, "; ".join(notes)
+    except Exception as exc:                                   # noqa: BLE001 -- reported as this variant's failure
+        return False, f"unexpected {type(exc).__name__}: {exc}"
+
+
+def run_rules_case(args, work: Path) -> List[Tuple[str, bool, str]]:
+    """Each variant of the checker's see-through rules passes with every rule on and fails with its rule off."""
+    tpl = args.artifacts.get(occluder_fixtures.RULE_TEMPLATE)
+    if tpl is None:                                            # the template's case did not run: run it now
+        (fx, vmf), = occluder_fixtures.write_all(work / "template_maps", {occluder_fixtures.RULE_TEMPLATE})
+        run_occluder_case(fx, vmf, work / "template", args)
+        tpl = args.artifacts[occluder_fixtures.RULE_TEMPLATE]
+    variants = occluder_fixtures.RULE_VARIANTS
+    checks = []
+    jobs = [dict(work=str(work / f"variant_{i:02d}"), occl=str(tpl["occl"]), plain=str(tpl["plain"]), a=tpl["a"],
+                 b=tpl["b"], game=args.game, vmt=v.vmt, extra=v.extra, texflags=v.texflags, why=v.why,
+                 pins=v.pins, pins_expect=v.pins_expect, control=v.control) for i, v in enumerate(variants)]
+    with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
+        for v, (ok, detail) in zip(variants, pool.map(rule_variant_job, jobs)):
+            checks.append(("rule", ok, f"{v.name}: {detail}"))
     return checks
 
 
@@ -425,7 +567,13 @@ def main(argv=None) -> int:
     ap.add_argument("--bin", default=str(X64_DIR), help=f"folder holding {VVIS_NAME} (default: game/bin/x64)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary folder (always kept when a case does not pass)")
     ap.add_argument("--timeout", type=float, default=300, help="seconds per vvis run (default 300)")
+    ap.add_argument("--only", default="", help="comma-separated case names to run (a fixture, an occluder "
+                    "fixture, 'options' or 'rules'); default: all")
+    ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4),
+                    help="worker processes of the 'rules' case (default min(8, cpus))")
     args = ap.parse_args(argv)
+    args.artifacts = {}                                        # per occluder fixture: what the rules case reuses
+    only = {n for n in args.only.split(",") if n} or None
 
     args.game = str(Path(args.game).expanduser().resolve())
     args.bin = Path(args.bin).expanduser().resolve()
@@ -452,9 +600,14 @@ def main(argv=None) -> int:
                 for i, (name, prt, spec) in enumerate(cases)]
         jobs.append(("options", lambda: run_options(args, tmp / "options")))
         occ_dir = tmp / "occluder_maps"
-        for name, vmf, far, removed, pak in occluder_fixtures.write_all(occ_dir):
-            jobs.append((name, lambda name=name, vmf=vmf, far=far, removed=removed, pak=pak:
-                         run_occluder_case(name, vmf, far, removed, pak, tmp / f"occ_{name}", args)))
+        for fx, vmf in occluder_fixtures.write_all(occ_dir):
+            jobs.append((fx.name, lambda fx=fx, vmf=vmf: run_occluder_case(fx, vmf, tmp / f"occ_{fx.name}", args)))
+        jobs.append(("rules", lambda: run_rules_case(args, tmp / "rules")))
+        if only is not None:
+            unknown = only - {n for n, _ in jobs}
+            if unknown:
+                usage_error(f"--only names no case: {', '.join(sorted(unknown))}")
+            jobs = [(n, j) for n, j in jobs if n in only]
         for name, job in jobs:
             print(f"  running {name}", flush=True)
             try:
