@@ -698,6 +698,12 @@ void DumpFaces(lightinfo_t *pLightInfo, int ndxFace) {
 }
 
 //-----------------------------------------------------------------------------
+// A brush face's samples on its luxel grid: one for every luxel of the lightmap
+// rectangle, at the luxel's whole coordinate, whether the face covers it or not.
+// A brush face is lit with BuildFacesamples under -fast too (#193: the grid put
+// the cells the face does not reach beside it, in the wall or the open air, and
+// gave the lightmap point samples); this is for the incremental lighting of the
+// Hammer DLL, which keeps its per-light values per luxel (UseFastLuxelGrid).
 //-----------------------------------------------------------------------------
 bool BuildFacesamplesAndLuxels_DoFast(lightinfo_t *pLightInfo,
                                       facelight_t *pFaceLight) {
@@ -743,6 +749,7 @@ bool BuildFacesamplesAndLuxels_DoFast(lightinfo_t *pLightInfo,
       pSamples->maxs[0] = s + 0.5;
       pSamples->maxs[1] = t + 0.5;
       pSamples->area = pFaceLight->worldAreaPerLuxel;
+      pSamples->normal = pLightInfo->facenormal; // as BuildFacesamples: the GPU upload copies it
       LuxelSpaceToWorld(pLightInfo, pSamples->coord[0], pSamples->coord[1],
                         pSamples->pos);
       VectorCopy(pSamples->pos, *pLuxels);
@@ -1013,7 +1020,7 @@ void CalcPoints(lightinfo_t *pLightInfo, facelight_t *pFaceLight, int ndxFace) {
   }
 
   // quick and dirty!
-  if (do_fast) {
+  if (UseFastLuxelGrid(pLightInfo->face)) {
     if (!BuildSamplesAndLuxels_DoFast(pLightInfo, pFaceLight, ndxFace)) {
       Msg("Face %d: (Fast)Error Building Samples and Luxels\n", ndxFace);
     }
@@ -2481,10 +2488,10 @@ static void AddFaceSamplesToPatches(int facenum, facelight_t *fl, int slot) {
 
   if (!bDisp) {
     // A luxel's square: the lightmap cuts the face at whole luxel coordinates (at
-    // half ones with -centersamples; -fast puts the sample on the luxel's centre
-    // the same way). A sample's area (its square clipped to the face) comes from
-    // the luxel's world area.
-    float offset = (do_fast || do_centersamples) ? 0.5f : 1.0f;
+    // half ones with -centersamples; the luxel grid -fast uses for the incremental
+    // lighting puts the sample on the luxel's centre the same way). A sample's
+    // area (its square clipped to the face) comes from the luxel's world area.
+    float offset = (UseFastLuxelGrid(f) || do_centersamples) ? 0.5f : 1.0f;
     for (int i = 0; i < fl->numsamples; i++) {
       const sample_t &s = fl->sample[i];
       Vector2D boxMaxs(s.s + offset, s.t + offset);
@@ -3397,7 +3404,8 @@ static int SupersampleLightAtPoint(lightinfo_t &l, SSE_SampleInfo_t &info,
 // depended on that. With PointsInWinding's stale mask this was the whole of
 // VRAD's run-to-run difference, on both paths (#174).
 //
-// A luxel beside such a position always qualifies for supersampling
+// A luxel beside such a position always qualifies for supersampling (not under
+// -fast: LuxelGradient below)
 // (SS_EDGE_GRADIENT is over any threshold; it still keeps its value when none
 // of its sub-positions falls in the face). That is what the stock code did nearly every time, by
 // accident: the stale entry was some other face's intensity, and the difference
@@ -3416,9 +3424,14 @@ static void ClearSampleIntensities(float *pIntensity, int count) {
     pIntensity[i] = SS_NO_SAMPLE;
 }
 
+// -fast leaves the luxels beside an empty one to the gradient of their light like
+// any other: forcing them costs a sixth of its CPU time (every luxel along a
+// face's border is supersampled) and moved the lightmaps by 0.01 % of the light
+// (#193).
 static inline float LuxelGradient(float intensity, float neighbour) {
-  return (neighbour == SS_NO_SAMPLE) ? SS_EDGE_GRADIENT
-                                     : fabs(intensity - neighbour);
+  if (neighbour == SS_NO_SAMPLE)
+    return do_fast ? 0.0f : SS_EDGE_GRADIENT;
+  return fabs(intensity - neighbour);
 }
 
 //-----------------------------------------------------------------------------
@@ -4698,8 +4711,20 @@ void PrecompLightmapOffsets() {
     if (texinfo[f->texinfo].flags & TEX_SPECIAL)
       continue; // non-lit texture
 
-    if (dlight_map != 0)
+    if (dlight_map != 0) {
       f->styles[1] = 0;
+      // nothing lights the slot -dlightmap reserves: it holds a copy of style 0,
+      // since FinalLightFace and BuildLuxelRadial read every slot styles[] marks
+      facelight_t *fl = &facelight[facenum];
+      for (int n = 0; n < NUM_BUMP_VECTS + 1; ++n) {
+        if (fl->light[0][n] && !fl->light[1][n]) {
+          fl->light[1][n] =
+              (LightingValue_t *)malloc(fl->numsamples * sizeof(LightingValue_t));
+          memcpy(fl->light[1][n], fl->light[0][n],
+                 fl->numsamples * sizeof(LightingValue_t));
+        }
+      }
+    }
 
     for (lightstyles = 0; lightstyles < MAXLIGHTMAPS; lightstyles++) {
       if (f->styles[lightstyles] == 255)

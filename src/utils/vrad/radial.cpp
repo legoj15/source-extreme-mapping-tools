@@ -600,37 +600,6 @@ void GetRandomColor( unsigned char *color )
 	color[2] = ( unsigned char )( rand() * ( 255.0f / VALVE_RAND_MAX ) ); 
 }
 
-
-#if 0
-// debugging! -- not accurate!
-void DumpLuxels( facelight_t *pFaceLight, Vector *luxelColors, int ndxFace )
-{
-	static FileHandle_t pFpLuxels = NULL;
-
-	ThreadLock();
-
-	if( !pFpLuxels )
-	{
-		pFpLuxels = g_pFileSystem->Open( "luxels.txt", "w" );
-	}
-
-	dface_t *pFace = &g_pFaces[ndxFace];
-	bool bDisp = ( pFace->dispinfo != -1 );
-
-	for( int ndx = 0; ndx < pFaceLight->numluxels; ndx++ )
-	{
-		WriteWinding( pFpLuxels, pFaceLight->sample[ndx].w, luxelColors[ndx] );
-		if( bDumpNormals && bDisp )
-		{
-			WriteNormal( pFpLuxels, pFaceLight->luxel[ndx], pFaceLight->luxelNormals[ndx], 15.0f, Vector( 255, 255, 0 ) );
-		}
-	}
-
-	ThreadUnlock();
-}
-#endif
-
-
 static FileHandle_t pFileLuxels[4] = { NULL, NULL, NULL, NULL };
 
 void DumpDispLuxels( int iFace, Vector &color, int iLuxel, int nBump )
@@ -717,6 +686,10 @@ void FinalLightFace( int iThread, int facenum )
 
 	bool bDisp = ( f->dispinfo != -1 );
 
+	// -fast takes the direct light per luxel as it was sampled, without the resampling
+	// a full compile does (a brush face is resampled under -fast too, #193)
+	bool bFastGrid = UseFastLuxelGrid( f );
+
 //#define RANDOM_COLOR
 
 #ifdef RANDOM_COLOR
@@ -740,7 +713,7 @@ void FinalLightFace( int iThread, int facenum )
 		m_Green.RemoveAll();
 		m_Blue.RemoveAll();
 
-		if (!do_fast)
+		if (!bFastGrid)
 		{
 			if( !bDisp )
 			{
@@ -785,7 +758,7 @@ void FinalLightFace( int iThread, int facenum )
 			// garymct - direct lighting
 			bool baseSampleOk = true;
 
-			if (!do_fast)
+			if (!bFastGrid)
 			{
 				if( !bDisp )
 				{
@@ -800,7 +773,7 @@ void FinalLightFace( int iThread, int facenum )
 			{
 				for ( int iBump = 0 ; iBump < bumpSampleCount; iBump++ )
 				{
-					lb[iBump] = fl->light[0][iBump][j];
+					lb[iBump] = fl->light[k][iBump][j]; // this lightstyle's light, not style 0's
 				}
 			}
 
