@@ -1403,14 +1403,19 @@ static void TestVis()
 	}
 
 	// h7a2: the window sweep a capped face mirror runs (MirrorWindowSweep, its count cache included)
-	// skips eye runs by the window (#140) and keeps every window pair the old sweep had, with the
-	// same hashed samples, on synthetic runs; the pairs stop at TestPair's window test
+	// skips eye runs by the window (#140) and, in the runs it pairs, the eyes no pair of which can be in
+	// the window (MirrorEyeMayPass), and keeps every window pair the old sweep had, with the same hashed
+	// samples, on synthetic runs; the pairs stop at TestPair's window test
 	{
-		long long skipped = 0, all = 0, counted = 0, fronted = 0, paired = 0;
-		int bad = BwVis_MirrorWindowSelftest( skipped, all, counted, fronted, paired );
-		Check( bad == 0 && skipped > 0 && all > 0 && counted > 0 && fronted > 0 && paired > 0,
+		long long skipped = 0, all = 0, counted = 0, fronted = 0, paired = 0, eyesOut = 0, chunksOut = 0;
+		int linScenes = 0;
+		int bad = BwVis_MirrorWindowSelftest( skipped, all, counted, fronted, paired, eyesOut, chunksOut, linScenes );
+		Check( bad == 0 && skipped > 0 && all > 0 && counted > 0 && fronted > 0 && paired > 0 && eyesOut > 0 && chunksOut > 0 &&
+				   linScenes > 0 && linScenes < 9,
 			   "mirror window sweep: the old sweep's window pairs (%d of 9 scenes differ; %lld runs skipped: %lld kept whole, %lld "
-			   "counted, %lld by the mirror's count; %lld pairs in the window)", bad, skipped, all, counted, fronted, paired );
+			   "counted, %lld by the mirror's count; %lld eyes of paired runs left unpaired, %lld chunks of them by their box; %lld pairs "
+			   "in the window; %d of 9 scenes by the linear window test, the others by the hull test)", bad, skipped, all, counted, fronted,
+			   eyesOut, chunksOut, paired, linScenes );
 	}
 
 	// h7b: a camera in a solid leaf (#76) against the box occluder 0..10, shrunk by
