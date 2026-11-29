@@ -44,10 +44,10 @@ if [ "$root" != "$main" ]; then
   (cd "$main" && git ls-files -oi --exclude-standard src/lib game/bin/x64/tests/maps \
       | grep -v '\.pdb$' || true) | while IFS= read -r f; do
     mkdir -p "$root/$(dirname "$f")"
-    cp -n "$main/$f" "$root/$f"
+    [ -e "$root/$f" ] || cp "$main/$f" "$root/$f"
   done
   for f in tier0.dll vstdlib.dll filesystem_stdio.dll; do
-    [ -f "$main/game/bin/x64/$f" ] && cp -n "$main/game/bin/x64/$f" "$root/game/bin/x64/$f"
+    [ -f "$main/game/bin/x64/$f" ] && { [ -e "$root/game/bin/x64/$f" ] || cp "$main/game/bin/x64/$f" "$root/game/bin/x64/$f"; }
   done
   echo "[setup] untracked inputs copied from $main"
 fi
