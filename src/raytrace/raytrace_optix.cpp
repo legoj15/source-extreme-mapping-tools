@@ -628,7 +628,11 @@ void RayTraceOptiX::BuildScene(
 
   // Disable face culling to match CUDA's double-sided plane-equation
   // intersection
-  uint32_t inputFlags[] = {OPTIX_GEOMETRY_FLAG_DISABLE_TRIANGLE_FACE_CULLING};
+  // The any-hit program adds a transparent triangle's alpha to the ray's
+  // coverage, so it must see each triangle once: without the flag OptiX may
+  // call it more than once for the same triangle (#190).
+  uint32_t inputFlags[] = {OPTIX_GEOMETRY_FLAG_DISABLE_TRIANGLE_FACE_CULLING |
+                           OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL};
   buildInput.triangleArray.flags = inputFlags;
   buildInput.triangleArray.numSbtRecords = 1;
 
