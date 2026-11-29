@@ -647,7 +647,9 @@ void DumpDispLuxels( int iFace, Vector &color, int iLuxel, int nBump )
 	{
 		if ( pFileLuxels[iBump] == NULL )
 		{
-			sprintf( szFileName, "luxels_bump%d.txt", iBump );
+			char szName[64];
+			sprintf( szName, "luxels_bump%d.txt", iBump );
+			DumpFilePath( szName, szFileName, sizeof( szFileName ) );
 			pFileLuxels[iBump] = g_pFileSystem->Open( szFileName, "w" );
 		}
 	}
