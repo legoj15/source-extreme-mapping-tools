@@ -383,6 +383,13 @@ struct PairPoints
 // slide's slide top (WalkGraph::slideTop) without -exploits, its box top
 // otherwise (and for every floor). The size guard keeps a graph the flood never
 // ran on reading like -exploits.
+// The lift to the node's bottom is the player's real lowest standing height, so it stays (#188):
+// a slide reached from a lower slide within a step keeps that slide's level, which can be under
+// its own bottom by up to the step (d1_trainstation_02: 94 nodes, 17.9u at most, 8.7u on
+// average), and a player who steps onto it stands at its bottom. Without the lift no point of
+// the node is at or under its level, so every walk-off arc of those nodes would go: measured
+// on d1 that changes no face (34 fewer eye samples), but it drops the launches of a player who
+// stepped onto the slide.
 static inline double NodeTop( const WalkGraph &g, const WalkNode &A, int a )
 {
 	if ( !A.slide || SlideClimbAllowed() || a >= (int)g.slideTop.size() )

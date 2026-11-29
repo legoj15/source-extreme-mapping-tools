@@ -161,6 +161,19 @@ bool EyePolyClip( const EyePiece &in, const dvec3 &n, double d, EyePiece &out )
 	return EyePolyFromPlanes( planes, out );
 }
 
+bool EyePolyClipWithin( const EyePiece &in, const dvec3 &n, double d, EyePiece &out )
+{
+	if ( !EyePolyClip( in, n, d, out ) )
+		return false;
+	const double tol = 1e-3;
+	for ( int a = 0; a < 3; a++ )
+	{
+		if ( out.mins[a] < in.mins[a] - tol || out.maxs[a] > in.maxs[a] + tol )
+			return false;
+	}
+	return true;
+}
+
 // Every vertex of 'verts' has n . x - d >= EYE_TOUCH: all strictly outside the
 // half-space n . x <= d. A set that touches the plane is not all outside.
 static bool AllOutside( const std::vector<dvec3> &verts, const dvec3 &n, double d )
@@ -1003,22 +1016,16 @@ static void PolyClusters( int node, const EyePiece &p, std::vector<unsigned char
 		for ( int side = 0; side < 2; side++ )
 		{
 			EyePiece part;
-			bool ok = side == 0 ? EyePolyClip( p, -n, -( (double)pl.dist - EYE_SPLIT_EPS ), part )
-								: EyePolyClip( p, n, (double)pl.dist + EYE_SPLIT_EPS, part );
-			// A clipped part lies inside the piece, so inside its box. EyePolyClip rebuilds the part
-			// from the planes alone, and a piece with no width (two of its planes facing each other
-			// on one line, as a column peeled down to a sheet has) is not bounded along that line by
-			// its planes: the rebuilt part then reaches thousands of units past the piece (on
-			// d1_trainstation_02 a 6u sheet over static prop node 29219 gave a part out to x -6317,
-			// which put a far corner in eye cluster 7's region with no sample there and kept 58 faces
-			// visible untested). Such a side goes on as a point set like a side that does not build:
-			// that set is the piece's own vertices and edge crossings, so no eye position is lost.
-			if ( ok )
-			{
-				const double tol = 1e-3;
-				for ( int a = 0; a < 3 && ok; a++ )
-					ok = part.mins[a] >= p.mins[a] - tol && part.maxs[a] <= p.maxs[a] + tol;
-			}
+			// A clipped part lies inside the piece, so inside its box. EyePolyClipWithin refuses a part
+			// that does not (EyePolyClip rebuilds it from the planes alone, and a piece with no width,
+			// two of its planes facing each other on one line, as a column peeled down to a sheet has,
+			// is not bounded along that line by its planes: on d1_trainstation_02 a 6u sheet over static
+			// prop node 29219 gave a part out to x -6317, which put a far corner in eye cluster 7's
+			// region with no sample there and, without this check, kept 58 faces visible untested, #187). Such a side goes on
+			// as a point set like a side that does not build: that set is the piece's own vertices and
+			// edge crossings, so no eye position is lost.
+			bool ok = side == 0 ? EyePolyClipWithin( p, -n, -( (double)pl.dist - EYE_SPLIT_EPS ), part )
+								: EyePolyClipWithin( p, n, (double)pl.dist + EYE_SPLIT_EPS, part );
 			if ( ok )
 			{
 				PolyClusters( dn.children[side], part, clusters );
@@ -3967,7 +3974,8 @@ struct FallLaunch
 	int comp;			// air component, -1 when unknown
 	int node;			// a rim launch: its node, whose component is looked up when first used; else -1
 	dvec3 seedMins, seedMaxs;	// where its flight starts: the eye over it (#38 flood seeds)
-	bool walkOff;		// a slide: no jump (FallGain); the flood's admission keeps the jump curve (a superset)
+	bool walkOff;		// a slide: no jump (FallGain); the flood's admission keeps the jump curve (a superset;
+						// admitting by the walk-off curve instead changed no eye sample or face on d1, #188)
 };
 
 static std::vector<FallLaunch> s_FallLaunch;
