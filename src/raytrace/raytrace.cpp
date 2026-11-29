@@ -401,6 +401,10 @@ public:
                                             fltx4 *hitMask, fltx4 *b0,
                                             fltx4 *b1, fltx4 *b2, int32 hitID) {
     fltx4 activeHits = AndSIMD(*hitMask, m_ActiveLanes);
+    // no lane that carries a ray hit it: nothing for the callback (callbacks
+    // read an empty mask as "stop")
+    if (!TestSignSIMD(activeHits))
+      return true;
     bool bContinue = m_pInner->VisitTriangle_ShouldContinue(
         triangle, rays, &activeHits, b0, b1, b2, hitID);
     // a callback that clears lanes of the mask clears them for the tracer too;

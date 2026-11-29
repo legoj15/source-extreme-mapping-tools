@@ -2897,7 +2897,7 @@ void VRAD_LoadBSP(char const *pFilename) {
 
   // This part is just for VMPI. VMPI's file system needs the basedir in front
   // of all filenames, so we prepend qdir here.
-  strcpy(source, ExpandPath(source));
+  V_strncpy(source, ExpandPath(source), sizeof(source));
 
   // The debug files of -dump and -dumptrace go to <map>_dump next to the BSP.
   // This must come after InitFileSystem because the file system pointer might
@@ -3068,7 +3068,7 @@ void VRAD_LoadBSP(char const *pFilename) {
       RayTraceOptiX::BuildScene(
           g_RtEnv.OptimizedTriangleList, g_RtEnv.OptimizedKDTree,
           g_RtEnv.TriangleIndexList, g_RtEnv.TriangleVertices,
-          g_RtEnv.m_MinBound, g_RtEnv.m_MaxBound);
+          g_RtEnv.m_MinBound, g_RtEnv.m_MaxBound, g_bTextureShadows);
 
       // Upload texture shadow data to GPU if enabled
       if (g_bTextureShadows) {

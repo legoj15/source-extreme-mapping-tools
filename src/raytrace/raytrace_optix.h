@@ -33,7 +33,8 @@ public:
              const CUtlVector<CacheOptimizedKDNode> &nodes,
              const CUtlVector<int> &triangle_indices,
              const CUtlVector<Vector> &vertices, // 3 vertices per triangle
-             const Vector &scene_min, const Vector &scene_max);
+             const Vector &scene_min, const Vector &scene_max,
+             bool bSingleAnyHit = true); // false: no alpha coverage is summed (no -textureshadows)
 
   // Visibility Data Management
   static void UploadVisibilityData(const CUtlVector<int> &clusterLeafOffsets,

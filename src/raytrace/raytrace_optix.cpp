@@ -564,7 +564,7 @@ void RayTraceOptiX::BuildScene(
     const CUtlBlockVector<CacheOptimizedTriangle> &triangles,
     const CUtlVector<CacheOptimizedKDNode> &nodes,
     const CUtlVector<int> &triangle_indices, const CUtlVector<Vector> &vertices,
-    const Vector &scene_min, const Vector &scene_max) {
+    const Vector &scene_min, const Vector &scene_max, bool bSingleAnyHit) {
 
   if (!s_bInitialized) {
     Warning("RayTraceOptiX::BuildScene called before Initialize!\n");
@@ -630,9 +630,11 @@ void RayTraceOptiX::BuildScene(
   // intersection
   // The any-hit program adds a transparent triangle's alpha to the ray's
   // coverage, so it must see each triangle once: without the flag OptiX may
-  // call it more than once for the same triangle (#190).
-  uint32_t inputFlags[] = {OPTIX_GEOMETRY_FLAG_DISABLE_TRIANGLE_FACE_CULLING |
-                           OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL};
+  // call it more than once for the same triangle (#190). Without texture
+  // shadows a repeated call only re-runs the skip test, so the flag is left off.
+  uint32_t inputFlags[] = {
+      OPTIX_GEOMETRY_FLAG_DISABLE_TRIANGLE_FACE_CULLING |
+      (bSingleAnyHit ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL : 0u)};
   buildInput.triangleArray.flags = inputFlags;
   buildInput.triangleArray.numSbtRecords = 1;
 

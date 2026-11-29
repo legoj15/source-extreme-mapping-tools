@@ -15,7 +15,7 @@
 #                      e.g. --project vbsp --project vvis. Its library
 #                      dependencies must already be built or copied.
 #
-# Copies never overwrite (cp -n). Re-run it after a .vpc changes: it always
+# Copies never overwrite existing files. Re-run it after a .vpc changes: it always
 # regenerates the projects. Build output: src/build_tools.log (whole solution)
 # or the console (single projects). Exit code: 0 on success.
 set -euo pipefail
