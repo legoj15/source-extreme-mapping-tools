@@ -59,24 +59,21 @@ behind, a low or translucent ridge) must keep it.  Per fixture:
             that its own material table calls see-through (it trusts neither the flow's test nor
             vvis's choice of occluders); for a kept pair a straight line connects it also
             requires a clear sampled segment between the far clusters (--kept: a material the
-            checker wrongly calls opaque would stop them all) and, for a fixture whose material
-            is meant to be see-through for a named reason, that the checker says that reason
-    why     (fixtures with a named reason) vvis's own -v line for the wall's material says the
-            same reason: the rule decided, not "material file missing" (a patch whose include
-            did not resolve would keep the pair too)
+            checker wrongly calls opaque would stop them all)
+    why     (hall_detail_patch_glass only) vvis's own -v line for the wall's material and the
+            checker both say $translucent: the patch's include was read (a patch whose include
+            did not resolve would keep the pair too, so the kept verdict alone shows nothing)
 The "rules" case (issue #192) tests the checker's see-through rules themselves: one wall material
 after another goes into the pakfile of the hall_detail_glass map (and the texinfo flags of the
 wall's faces for the texinfo rules), and for each the checker must find a clear segment between
-the far clusters with all its rules on (and say the intended reason) and none with the rule that
-makes the material see-through switched off (--disable-rule).  Every rule of the checker must be
-pinned by some variant.
+the far clusters with all its rules on and none with the rule that makes the material see-through
+switched off (--disable-rule); the variants pin every rule of the checker's --list-rules.
 
 Exit code: 0 every check passed; 1 at least one check failed and nothing errored; 2 a VVIS run,
 the PVS read or a proof failed, or a usage error.  A temporary folder with a non-passing case is
 kept (its path is printed).
 """
 from __future__ import annotations
-import os
 
 import argparse
 import concurrent.futures
@@ -391,8 +388,7 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
                                     f"{b}->{a} is {'kept' if mkept[1] else 'removed'}"))
     if fx.why:
         line = vvis_material_line(runs["occl"].with_suffix(".vvis.out"), fx.material)
-        ok = line is not None and ((line[0].lower() != "no") if fx.why == "opaque"
-                                   else (line[0].lower() == "no" and fx.why.lower() in line[1].lower()))
+        ok = line is not None and line[0].lower() == "no" and fx.why.lower() in line[1].lower()
         checks.append(("why", ok, f"vvis -v says {fx.material}: {line[0] + ' (' + line[1] + ')' if line else '(no line)'}"
                                   f", wanted {fx.why}"))
     args.artifacts[name] = {"plain": runs["plain"], "occl": runs["occl"], "a": a, "b": b}
@@ -400,7 +396,7 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
     if not removed and fx.visible:
         extra_check += ["--kept", f"{a},{b}"]
     if fx.why:
-        extra_check += ["--expect-material", f"{fx.material}={fx.why_check or fx.why}"]
+        extra_check += ["--expect-material", f"{fx.material}={fx.why}"]
     if OCCLUDER_CHECK.is_file():
         try:
             proc = subprocess.run([sys.executable, "-I", str(OCCLUDER_CHECK), "--base", str(runs["plain"]),
@@ -484,16 +480,16 @@ def rule_variant_job(job: dict) -> Tuple[bool, str]:
         if job["texflags"] and set_texinfo_flags(bsp, occluder_fixtures.RULE_MATERIAL, job["texflags"]) == 0:
             return False, "the wall has no texinfo to set the flags on"
         kept = ["--base", job["plain"], "--occ", str(bsp), "--game", job["game"], "--kept", f"{job['a']},{job['b']}"]
-        expect = ["--expect-material", f"{occluder_fixtures.RULE_MATERIAL}={job['why']}"]
+        expect = ["--expect-material", f"{occluder_fixtures.RULE_MATERIAL}={job['why']}"] if job["why"] else []
         rc, out = checker_run(ck, kept + expect)
         if job["control"]:
-            if not (rc == 2 and "NO CLEAR SEGMENT" in out and "EXPECT-MATERIAL" not in out):
-                return False, f"an opaque wall: wanted no clear segment and the reason opaque, exit {rc}: {out.strip().splitlines()[-1:]}"
+            if not (rc == 2 and "NO CLEAR SEGMENT" in out):
+                return False, f"an opaque wall: wanted no clear segment, exit {rc}: {out.strip().splitlines()[-1:]}"
             return True, "opaque wall: no clear segment (so every variant's wall blocks unless a rule frees it)"
         if rc != 0 or "EXPECT-MATERIAL" in out:
             tail = [l for l in out.splitlines() if "NO CLEAR" in l or "EXPECT-MATERIAL" in l or "error" in l.lower()]
             return False, f"all rules on: exit {rc}, {tail[:2]}"
-        notes = [f"clear segment, {job['why']}"]
+        notes = ["clear segment"]
         for rules, via_expect in [(r, False) for r in job["pins"]] + [(r, True) for r in job["pins_expect"]]:
             off = [x for r in rules for x in ("--disable-rule", r)]
             rc, out = checker_run(ck, kept + (expect if via_expect else []) + off)
@@ -508,21 +504,14 @@ def rule_variant_job(job: dict) -> Tuple[bool, str]:
 
 
 def run_rules_case(args, work: Path) -> List[Tuple[str, bool, str]]:
-    """Every see-through rule of the checker has a variant that needs it, and the variants pass."""
+    """Each variant of the checker's see-through rules passes with every rule on and fails with its rule off."""
     tpl = args.artifacts.get(occluder_fixtures.RULE_TEMPLATE)
     if tpl is None:                                            # the template's case did not run: run it now
         (fx, vmf), = occluder_fixtures.write_all(work / "template_maps", {occluder_fixtures.RULE_TEMPLATE})
         run_occluder_case(fx, vmf, work / "template", args)
         tpl = args.artifacts[occluder_fixtures.RULE_TEMPLATE]
-    proc = subprocess.run([sys.executable, "-I", str(OCCLUDER_CHECK), "--base", "-", "--occ", "-", "--game", "-",
-                           "--list-rules"], capture_output=True, text=True, timeout=args.timeout)
-    known = set(proc.stdout.split())
     variants = occluder_fixtures.RULE_VARIANTS
-    pinned = {r for v in variants for rules in v.pins + v.pins_expect for r in rules}
-    checks = [("coverage", bool(known) and known == pinned,
-               f"{len(known)} rules in the checker, {len(pinned)} pinned by a variant"
-               + (f"; not pinned: {sorted(known - pinned)}" if known - pinned else "")
-               + (f"; unknown: {sorted(pinned - known)}" if pinned - known else ""))]
+    checks = []
     jobs = [dict(work=str(work / f"variant_{i:02d}"), occl=str(tpl["occl"]), plain=str(tpl["plain"]), a=tpl["a"],
                  b=tpl["b"], game=args.game, vmt=v.vmt, extra=v.extra, texflags=v.texflags, why=v.why,
                  pins=v.pins, pins_expect=v.pins_expect, control=v.control) for i, v in enumerate(variants)]

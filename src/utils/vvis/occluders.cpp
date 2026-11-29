@@ -65,13 +65,15 @@
 // slab's front from its back; a line that passes through the slab with its
 // whole passage over that inside meets the surface, from its front. That holds
 // for any thickness, and for any way the engine splits a face into triangles
-// (every triangle of a fan that turns one way covers the projected polygon
-// exactly): the surface is some graph over the polygon inside the slab, and
-// the line goes from above it to below it. Two conditions keep that true and
-// are checked per face when the faces are read: the face lies within
+// (a fan whose triangles all turn one way covers its projected polygon, with
+// multiplicity): the surface is some graph over the polygon inside the slab,
+// and the line goes from above it to below it. Two conditions keep that true
+// and are checked per face when the faces are read: the face lies within
 // EPS_SLAB_MAX of its plane (a thicker slab would be too coarse to prove
 // anything, and a face that far off is not flat), and every triangle of its
-// fan faces the plane's way (no fold: the projection is one-to-one).
+// fan turns clockwise seen from the front (no fold: the projection is
+// one-to-one; and the winding the engine culls by agrees with the side the
+// plane names: a face wound the other way is left out).
 //
 // Displacements (heightfields). A displacement whose grid cells, projected
 // along its base face's normal ("up") onto the base plane, are all strictly
@@ -80,8 +82,10 @@
 // surface is drawn on its upper side) is a surface over its projected cells; the
 // vertices may move sideways as far as they like (a sculpted terrain). A group
 // of coplanar displacements sewn edge to edge (the shared edge's vertices at
-// exactly the same positions) is one continuous surface over the union of the
-// projected cells. Where cells of the surface overlap in projection (a
+// exactly the same float32 positions, built as CCoreDispInfo builds them) is
+// one continuous surface over the union of the projected cells. A cell must
+// stay strictly convex and turning the same way when each of its vertices
+// moves by EPS_LATERAL. Where cells of the surface overlap in projection (a
 // member bending over its neighbour) several layers lie over a point; the
 // tests below treat a point as above (under) the surface only when it is above
 // (under) every layer over it, and count layers: with every triangle facing up,
@@ -130,6 +134,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -179,12 +184,15 @@ const double EPS_ROUNDING = 0.004;
 // skipped one, outside the leaf, where no sight line runs.
 const double EPS_BOUNDS = 2e-3;
 const double EPS_H = 0.1;      // displacement height margin
-// How far the engine's float32 positions of a displacement vertex may sit
-// from the double ones computed here, sideways (the cells are grown by this
-// before they are tested): float32 spacing is at most 2^-9 within +-16384.
+// How far the engine's position of a displacement vertex may sit sideways
+// from the one computed here. The positions are built with the engine's own
+// float32 operations (BuildDispMember), so this is room for whatever that
+// model does not capture, not a rounding allowance. Every displacement cell is
+// grown by EPS_GROW before it is tested, and must stay strictly convex, turning
+// the same way, when each of its vertices moves by EPS_LATERAL (BuildDispMember).
 const double EPS_LATERAL = 0.01;
-// A displacement cell must turn by at least this (twice its area, units
-// squared) at every corner: strictly convex with room for that rounding.
+const double EPS_GROW = EPS_LATERAL + 1e-3;
+// The absolute term of the cell margin (twice the cell's area, units squared).
 const double EPS_CELL = 0.02;
 // (no sewing tolerance: two displacements count as one surface only where the
 // vertices of their shared edge are at exactly the same positions)
@@ -387,6 +395,37 @@ void Bounds2(const std::vector<V2> &p, double b[4]) {
   }
 }
 
+// Bounds of convex polygon q (counter-clockwise) with every edge pushed out by
+// g, the polygon ClipOverQuad clips to: each vertex moves to the mitre point,
+// g * (n1 + n2) / (1 + n1 . n2) for the two outward unit normals, which is
+// how far the grown polygon reaches at a sharp corner. A degenerate corner
+// gets a generous box.
+void GrownBounds(const V2 *q, int nq, double g, double b[4]) {
+  b[0] = b[1] = 1e300;
+  b[2] = b[3] = -1e300;
+  for (int k = 0; k < nq; k++) {
+    const V2 &p0 = q[(k + nq - 1) % nq], &p1 = q[k], &p2 = q[(k + 1) % nq];
+    V2 e1 = p1 - p0, e2 = p2 - p1;
+    double l1 = std::sqrt(e1.x * e1.x + e1.y * e1.y);
+    double l2 = std::sqrt(e2.x * e2.x + e2.y * e2.y);
+    double mx = 0, my = 0;
+    double d = 0;
+    if (l1 > 1e-12 && l2 > 1e-12) {
+      double n1x = e1.y / l1, n1y = -e1.x / l1, n2x = e2.y / l2, n2y = -e2.x / l2;
+      d = 1 + n1x * n2x + n1y * n2y;
+      if (d >= 1e-6) {
+        mx = g * (n1x + n2x) / d;
+        my = g * (n1y + n2y) / d;
+      }
+    }
+    double pad = (l1 > 1e-12 && l2 > 1e-12 && d >= 1e-6) ? 1e-6 : 1e3 * g;
+    b[0] = std::min(b[0], p1.x + mx - pad);
+    b[1] = std::min(b[1], p1.y + my - pad);
+    b[2] = std::max(b[2], p1.x + mx + pad);
+    b[3] = std::max(b[3], p1.y + my + pad);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // materials: which faces are opaque and drawn, and from which side
 //
@@ -522,11 +561,72 @@ bool ReadVmtFile(const char *pszPath, CUtlBuffer &buf) {
   return true;
 }
 
-// A key's own value. The (const char *) cast matters: a bare NULL is the
-// integer 0 and picks the GetFloat(int keySymbol, ...) overload, which looks
-// up symbol 0 and returns the default, so every flag read as off (the first
-// build did that; vvis_occluder_check.py's own material table caught it).
-bool KeyOn(KeyValues *k) { return k->GetFloat((const char *)NULL, 0.0f) != 0.0f; }
+// A VMT value as a number, only when it is one: [+-] digits [. digits] [e[+-]
+// digits] with nothing else (no hex, no second token, no trailing text).
+// KeyValues::GetFloat of a string is atof, which reads "abc" as 0 and "0.5x" as
+// 0.5, and what the material system makes of such a value is not known here,
+// so a value that is not a clean number is never trusted to mean "opaque":
+// see-through flags and $alpha read it as on / below 1, $nocull as off.
+// vvis_occluder_check.py's clean_number is the same grammar.
+bool CleanNumber(const char *s, double &v) {
+  const char *p = s;
+  while (*p == ' ' || *p == '\t')
+    p++;
+  const char *start = p;
+  if (*p == '+' || *p == '-')
+    p++;
+  int digits = 0;
+  while (*p >= '0' && *p <= '9') {
+    p++;
+    digits++;
+  }
+  if (*p == '.') {
+    p++;
+    while (*p >= '0' && *p <= '9') {
+      p++;
+      digits++;
+    }
+  }
+  if (!digits)
+    return false;
+  if (*p == 'e' || *p == 'E') {
+    const char *q = p + 1;
+    if (*q == '+' || *q == '-')
+      q++;
+    if (!(*q >= '0' && *q <= '9'))
+      return false;
+    while (*q >= '0' && *q <= '9')
+      q++;
+    p = q;
+  }
+  while (*p == ' ' || *p == '\t')
+    p++;
+  if (*p)
+    return false;
+  v = atof(start);
+  return true;
+}
+
+// A key's own value, read as a string (the (const char *) cast matters: a bare
+// NULL is the integer 0 and picks the GetFloat(int keySymbol, ...) overload,
+// which looks up symbol 0 and returns the default, so every flag read as off:
+// the first build did that, and vvis_occluder_check.py's own material table
+// caught it). A flag that removes occlusion is on when it is nonzero or not a
+// clean number; $nocull, which adds occlusion, only when it is a clean nonzero
+// number.
+bool KeyOn(KeyValues *k) {
+  double v;
+  return !CleanNumber(k->GetString((const char *)NULL, ""), v) || v != 0;
+}
+bool KeyOnStrict(KeyValues *k) {
+  double v;
+  return CleanNumber(k->GetString((const char *)NULL, ""), v) && v != 0;
+}
+// $alpha is opaque only as a clean number of at least 1.
+bool CleanAtLeastOne(KeyValues *k) {
+  double v;
+  return CleanNumber(k->GetString((const char *)NULL, ""), v) && v >= 1.0;
+}
 
 // OR-s the flags of every key under kv (all depths) into f.
 void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
@@ -556,7 +656,7 @@ void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
     else if (!Q_stricmp(name, "$additive"))
       f.additive |= KeyOn(k);
     else if (!Q_stricmp(name, "$alpha"))
-      f.alphaBelowOne |= k->GetFloat((const char *)NULL, 1.0f) < 1.0f;
+      f.alphaBelowOne |= !CleanAtLeastOne(k);
     else if (!Q_stricmp(name, "$vertexalpha"))
       f.vertexAlpha |= KeyOn(k);
     else if (!Q_stricmp(name, "$distancealpha"))
@@ -568,7 +668,7 @@ void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
     else if (!Q_stricmp(name, "$softedges"))
       f.softEdges |= KeyOn(k);
     else if (!Q_stricmp(name, "$nocull"))
-      f.nocull |= KeyOn(k);
+      f.nocull |= KeyOnStrict(k);
     else if (!Q_stricmp(name, "%compilenodraw") || !Q_stricmp(name, "$no_draw"))
       f.toolNodraw |= KeyOn(k);
     else if (!Q_stricmp(name, "%compilewater") ||
@@ -695,9 +795,11 @@ struct DispMember {
   std::vector<V2> proj;  // the vertices projected onto the group's plane, in its 2D
   std::vector<V2> hull;  // convex hull of proj, counter-clockwise: covers every cell
   std::vector<double> cellBox; // per cell [i * (n - 1) + j]: min x, min y, max x, max y
+                               // of the cell grown by EPS_GROW (what ClipOverQuad clips to)
   V2 quad[4];            // the base quad in 2D, counter-clockwise
   double hmin, hmax;
   double bb2[4];
+  double bb2G[4];        // bounds of the hull grown by EPS_GROW
   double bb3[6];
 };
 
@@ -979,7 +1081,7 @@ void LeafPlanes(std::vector<std::vector<LeafPlane>> &out) {
 // building the displacement groups
 
 // Why BuildDispMember left a displacement out.
-enum DispSkip { DISP_OK, DISP_NOT_OPAQUE, DISP_PROBLEM, DISP_FOLDED };
+enum DispSkip { DISP_OK, DISP_NOT_OPAQUE, DISP_PROBLEM, DISP_FOLDED, DISP_WINDING };
 
 DispSkip BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base,
                          bool &sideways) {
@@ -1025,22 +1127,54 @@ DispSkip BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base,
     m.bb3[a + 3] = -1e300;
   }
   std::vector<V3> flatPts((size_t)n * n);
-  // CCoreDispInfo::GenerateDispSurf: flat point + vector * distance
+  // CCoreDispInfo::GenerateDispSurf (public/builddisp.cpp), operation for
+  // operation in float32 as the engine runs it, so these positions are the bits
+  // the engine draws and two members' shared edge is compared as drawn: the
+  // base quad's edge vectors scaled by 1/(n-1), the segment between the two
+  // opposite edge points scaled again, flat = end point + step * j, and the
+  // vertex = flat + vector * distance (a BSP's displacements have no elevation
+  // or subdivision offset). vvis_occluder_check.py builds them the same way,
+  // written apart in numpy float32.
+  float pt[4][3];
+  for (int k = 0; k < 4; k++) {
+    pt[k][0] = (float)m.corner[k].x;
+    pt[k][1] = (float)m.corner[k].y;
+    pt[k][2] = (float)m.corner[k].z;
+  }
+  float ooInt = 1.0f / (float)(n - 1);
+  float edge0[3], edge1[3];
+  for (int a = 0; a < 3; a++) {
+    edge0[a] = (pt[1][a] - pt[0][a]) * ooInt;
+    edge1[a] = (pt[2][a] - pt[3][a]) * ooInt;
+  }
   for (int i = 0; i < n; i++) {
-    double fi = (double)i / (n - 1);
-    V3 e0 = m.corner[0] + (m.corner[1] - m.corner[0]) * fi;
-    V3 e1 = m.corner[3] + (m.corner[2] - m.corner[3]) * fi;
+    float end0[3], step[3];
+    for (int a = 0; a < 3; a++) {
+      float s0 = edge0[a] * (float)i;
+      float s1 = edge1[a] * (float)i;
+      end0[a] = s0 + pt[0][a];
+      float end1 = s1 + pt[3][a];
+      float seg = end1 - end0[a];
+      step[a] = seg * ooInt;
+    }
     for (int j = 0; j < n; j++) {
-      double fj = (double)j / (n - 1);
-      V3 flat = e0 + (e1 - e0) * fj;
       const CDispVert &dv = g_DispVerts[di.m_iDispVertStart + i * n + j];
-      V3 off = ToV3(dv.m_vVector) * (double)dv.m_flDist;
+      const float vec[3] = {dv.m_vVector.x, dv.m_vVector.y, dv.m_vVector.z};
+      float flat[3], vert[3];
+      for (int a = 0; a < 3; a++) {
+        float sj = step[a] * (float)j;
+        flat[a] = end0[a] + sj;
+        float off = vec[a] * dv.m_flDist;
+        vert[a] = flat[a] + off;
+      }
+      V3 flatD = {flat[0], flat[1], flat[2]};
+      V3 pos = {vert[0], vert[1], vert[2]};
+      V3 off = pos - flatD;
       double up = Dot(off, base.n);
       V3 lat = off - base.n * up;
       if (std::sqrt(Dot(lat, lat)) > EPS_LATERAL)
         sideways = true;
-      flatPts[i * n + j] = flat;
-      V3 pos = flat + off;
+      flatPts[i * n + j] = flatD;
       double h = base.Dist(pos);
       m.h[i * n + j] = h;
       m.pos[i * n + j] = pos;
@@ -1053,24 +1187,40 @@ DispSkip BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base,
       }
     }
   }
+  // The winding: the engine draws a displacement's triangles in the grid's
+  // index order, and the base face's vertices (hence the flat cells) wind
+  // clockwise seen from the front, as VBSP writes every face; the front, which
+  // this file takes to be the side the base normal points to, is the side the
+  // triangles' winding says. A grid that turns the other way is drawn from the
+  // other side and is not used.
+  //
   // Every cell, projected along the base normal, must be strictly convex and
-  // turn the way the flat cell does (seen along the normal): then it is one
-  // piece of a surface over the plane, whichever way its diagonal runs. The
-  // turn at a corner is n . (e1 x e2) of the two edges there, which is the 2D
-  // cross product of their projections.
+  // turn the way the flat cell does (clockwise): then it is one piece of a
+  // surface over the plane, whichever way its diagonal runs. The turn at a
+  // corner is n . (e1 x e2) of the two edges there, which is the 2D cross
+  // product of their projections. It must stay that way when each vertex moves
+  // by EPS_LATERAL: the cross product of the two edges changes by at most
+  // 2 d (|e1| + |e2|) + 4 d^2 when each of the three vertices moves by d and
+  // so each edge by 2 d, so the margin is that plus EPS_CELL.
   auto turn = [&](const V3 *c, int k) {
     return Dot(Cross(c[(k + 1) % 4] - c[k], c[(k + 2) % 4] - c[(k + 1) % 4]),
                base.n);
   };
   V3 fc[4] = {flatPts[0], flatPts[n], flatPts[n + 1], flatPts[1]};
-  double flip = turn(fc, 0) >= 0 ? 1.0 : -1.0;
+  if (turn(fc, 0) >= 0)
+    return DISP_WINDING;
   for (int i = 0; i + 1 < n; i++)
     for (int j = 0; j + 1 < n; j++) {
       V3 c[4] = {m.pos[i * n + j], m.pos[(i + 1) * n + j],
                  m.pos[(i + 1) * n + j + 1], m.pos[i * n + j + 1]};
-      for (int k = 0; k < 4; k++)
-        if (turn(c, k) * flip < EPS_CELL)
+      for (int k = 0; k < 4; k++) {
+        V3 e1 = c[(k + 1) % 4] - c[k], e2 = c[(k + 2) % 4] - c[(k + 1) % 4];
+        double margin =
+            2 * EPS_LATERAL * (std::sqrt(Dot(e1, e1)) + std::sqrt(Dot(e2, e2))) +
+            4 * EPS_LATERAL * EPS_LATERAL + EPS_CELL;
+        if (-turn(c, k) <= margin)
           return DISP_FOLDED;
+      }
     }
   return DISP_OK;
 }
@@ -1355,10 +1505,12 @@ bool CoverOneWay(const CompUse &u, const visvec_t *A, int na, const visvec_t *M,
 // --- heightfields
 
 // The part of 3D polygon p over the convex 2D quad q (counter-clockwise) of
-// frame f, grown by EPS_LATERAL + 1e-3: a vertex may sit up to EPS_LATERAL
-// sideways of its grid point, so the triangles over a point can belong to any
-// cell whose quad comes that close; growing every cell by more than that tests
-// the point against all of them (conservative).
+// frame f, grown by EPS_GROW (EPS_LATERAL + 1e-3): a vertex may sit up to
+// EPS_LATERAL sideways of where it is computed, so the triangles over a point
+// can belong to any cell whose quad comes that close; growing every cell by
+// more than that tests the point against all of them (conservative). The boxes
+// that decide which cells and members are visited are grown the same way
+// (GrownBounds).
 void ClipOverQuad(const Frame &f, const V2 *q, int nq, std::vector<V3> &p,
                   std::vector<V3> &tmp) {
   for (int e = 0; e < nq && p.size() >= 1; e++) {
@@ -1370,7 +1522,7 @@ void ClipOverQuad(const Frame &f, const V2 *q, int nq, std::vector<V3> &p,
     double nx = -ed.y / len, ny = ed.x / len; // inward
     V3 N = f.u * nx + f.v * ny;
     V3 A3 = f.o + f.u * a.x + f.v * a.y;
-    double dist = Dot(N, A3) - (EPS_LATERAL + 1e-3);
+    double dist = Dot(N, A3) - EPS_GROW;
     tmp.clear();
     size_t n = p.size();
     for (size_t i = 0; i < n; i++) {
@@ -1430,7 +1582,7 @@ bool SideOfSurface(const DispGroup &g, const std::vector<V3> &p, bool above) {
   Flat2Bounds(p, g.f, pb);
   for (int mi : g.members) {
     const DispMember &m = s_Disps[mi];
-    if (!Boxes2Meet(pb, m.bb2))
+    if (!Boxes2Meet(pb, m.bb2G))
       continue;
     sc.p3a = p;
     ClipOverQuad(g.f, m.hull.data(), (int)m.hull.size(), sc.p3a, sc.p3c);
@@ -1790,7 +1942,8 @@ void VerifyDispBlock(int gi, const visvec_t *A, int na, const visvec_t *B,
 
 // ---------------------------------------------------------------------------
 
-int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0, s_nUnusable = 0, s_nOffPlane = 0;
+int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0, s_nUnusable = 0, s_nOffPlane = 0,
+    s_nWrongWinding = 0;
 double s_maxOffPlane = 0;
 
 } // namespace
@@ -1812,6 +1965,7 @@ void Occluders_Init(const char *dumpPath) {
   s_Disps.clear();
   s_Groups.clear();
   s_nPlanarFaces = s_nTwoSided = s_nDispUsed = s_nUnusable = s_nOffPlane = 0;
+  s_nWrongWinding = 0;
   s_maxOffPlane = 0;
 
   int maxCluster = -1;
@@ -1905,10 +2059,13 @@ void Occluders_Init(const char *dumpPath) {
       a.pts.push_back(FaceVertex(f, k));
     // the slab test's conditions (header): within EPS_SLAB_MAX of its plane,
     // and every fan triangle (the engine draws the face as a fan from its
-    // first vertex) turned the same way round seen along the plane: no fold.
-    // A fan triangle of zero area (three collinear vertices: VBSP adds
-    // vertices along edges where it fixes T-junctions) covers nothing and
-    // turns no way; it is allowed.
+    // first vertex) turned clockwise seen from the front, against the normal:
+    // no fold, and the winding the engine culls by (VBSP writes every face
+    // that way) draws the face on the side its plane names. A face wound the
+    // other way (counter-clockwise, or a mix) is left out: which side the
+    // engine draws it on is not known. A fan triangle of zero area (three
+    // collinear vertices: VBSP adds vertices along edges where it fixes
+    // T-junctions) covers nothing and turns no way; it is allowed.
     bool usable = true;
     double off = 0;
     for (const V3 &p : a.pts) {
@@ -1922,9 +2079,11 @@ void Occluders_Init(const char *dumpPath) {
       pos += t > 0;
       neg += t < 0;
     }
-    usable = usable && (pos == 0 || neg == 0) && pos + neg > 0;
+    bool wrong = usable && pos > 0 && neg == 0;
+    usable = usable && pos == 0 && neg > 0;
     if (!usable) {
       s_nUnusable++;
+      s_nWrongWinding += wrong;
       continue;
     }
     s_nPlanarFaces++;
@@ -2132,7 +2291,7 @@ void Occluders_Init(const char *dumpPath) {
 
   // displacements
   int nDispFaces = 0, nDispSideways = 0, nDispFolded = 0, nDispProblem = 0,
-      nDispNotOpaque = 0;
+      nDispNotOpaque = 0, nDispWinding = 0, nSeamSewn = 0, nSeamOpen = 0;
   std::map<int, std::vector<int>> byKey;
   std::vector<Frame> dispFrames;
   for (int fi = wf0; fi < wf1 && fi < numfaces; fi++) {
@@ -2146,6 +2305,7 @@ void Occluders_Init(const char *dumpPath) {
     DispSkip why = BuildDispMember(fi, faceClass(fi, NULL), m, base, sideways);
     if (why != DISP_OK) {
       nDispFolded += why == DISP_FOLDED;
+      nDispWinding += why == DISP_WINDING;
       nDispProblem += why == DISP_PROBLEM;
       nDispNotOpaque += why == DISP_NOT_OPAQUE;
       continue;
@@ -2172,20 +2332,13 @@ void Occluders_Init(const char *dumpPath) {
         std::vector<V2> tmp = m.proj;
         Hull2(tmp, m.hull);
       }
+      GrownBounds(m.hull.data(), (int)m.hull.size(), EPS_GROW, m.bb2G);
       m.cellBox.resize((size_t)(n - 1) * (n - 1) * 4);
       for (int i = 0; i + 1 < n; i++)
         for (int j = 0; j + 1 < n; j++) {
-          const V2 c[4] = {m.proj[i * n + j], m.proj[(i + 1) * n + j],
-                           m.proj[(i + 1) * n + j + 1], m.proj[i * n + j + 1]};
-          double *cb = &m.cellBox[((size_t)i * (n - 1) + j) * 4];
-          cb[0] = cb[1] = 1e300;
-          cb[2] = cb[3] = -1e300;
-          for (int k = 0; k < 4; k++) {
-            cb[0] = std::min(cb[0], c[k].x);
-            cb[1] = std::min(cb[1], c[k].y);
-            cb[2] = std::max(cb[2], c[k].x);
-            cb[3] = std::max(cb[3], c[k].y);
-          }
+          V2 cq[4];
+          CellQuad(m, i, j, cq);
+          GrownBounds(cq, 4, EPS_GROW, &m.cellBox[((size_t)i * (n - 1) + j) * 4]);
         }
       V2 q[4];
       for (int k = 0; k < 4; k++)
@@ -2219,11 +2372,11 @@ void Occluders_Init(const char *dumpPath) {
             if (!(near(a0, b1) && near(a1, b0)))
               continue;
             // One surface only where the edge's vertices coincide exactly
-            // (both corners included): any step, however small, is a slit
-            // a line could pass through, so the edge stays an outline edge
-            // that the projection must not cross. On d2_coast_11 129 of 139
-            // coplanar shared edges match exactly, the others differ by
-            // 6e-5 to 54 units; on fightspace3 549 of 556.
+            // (both corners included) as the engine computes them in float32:
+            // any step, however small, is a slit a line could pass through,
+            // so the edge stays an outline edge that the projection must not
+            // cross. The log line counts the edges sewn and the edges whose
+            // corners meet but whose vertices differ.
             bool match = true;
             int n = A.n;
             for (int s = 0; s < n && match; s++) {
@@ -2231,8 +2384,11 @@ void Occluders_Init(const char *dumpPath) {
               const V3 &pb = B.pos[EdgeVertex(n, eb, n - 1 - s)];
               match = pa.x == pb.x && pa.y == pb.y && pa.z == pb.z;
             }
-            if (!match)
+            if (!match) {
+              nSeamOpen++;
               continue;
+            }
+            nSeamSewn++;
             parent[FindRoot(parent, a)] = FindRoot(parent, b);
             // record the grid edges (EdgeVertex's numbering) the vertices of
             // which coincide exactly
@@ -2314,15 +2470,20 @@ void Occluders_Init(const char *dumpPath) {
 
   Msg("Occluders: %d drawn opaque faces (%d two-sided, %d more than %.3f off "
       "their plane, up to %.3f) in %d coplanar groups "
-      "(%lld forward and %lld reverse cluster uses), %d more not flat enough; "
+      "(%lld forward and %lld reverse cluster uses), %d more not usable (%d of "
+      "them wound counter-clockwise seen from the front); "
       "%d of %d displacements in %d sewn groups (%.1fs); %d of them move "
       "sideways of their base normal; left out: %d not opaque, %d folded over "
-      "themselves in projection, %d malformed; %d of %d cluster uses of a "
-      "displacement group have a portal that reaches it\n",
+      "themselves in projection (or too nearly), %d wound the wrong way, %d "
+      "malformed; %d shared grid edges sewn, %d left as outline (corners "
+      "meet, vertices differ); %d of %d cluster uses of a displacement group "
+      "have a portal that reaches it\n",
       s_nPlanarFaces, s_nTwoSided, s_nOffPlane, EPS_ROUNDING, s_maxOffPlane,
-      (int)s_Comps.size(), nFwd, nRev, s_nUnusable, s_nDispUsed, nDispFaces,
+      (int)s_Comps.size(), nFwd, nRev, s_nUnusable, s_nWrongWinding, s_nDispUsed,
+      nDispFaces,
       (int)s_Groups.size(), Plat_FloatTime() - t0, nDispSideways,
-      nDispNotOpaque, nDispFolded, nDispProblem, nGroupUsesKept, nGroupUses);
+      nDispNotOpaque, nDispFolded, nDispWinding, nDispProblem, nSeamSewn,
+      nSeamOpen, nGroupUsesKept, nGroupUses);
 
   if (dumpPath && dumpPath[0]) {
     FILE *fp = fopen(dumpPath, "w");

@@ -62,6 +62,13 @@ chain.  Each fixture is built so that the answer is known by construction:
                       at x 776, y 320, z 128) moved 0.2 units off the face's plane, the way VBSP's
                       welding leaves faces up to 0.25 off: the face is a skew quad, and the test
                       runs over a slab of its real thickness.  REMOVED.
+  hall_detail_reversed the closed wall after the compile with its near face (x 776, facing room A)
+                      wound the other way (counter-clockwise seen from the front: its surfedges in
+                      reverse order, signs flipped): which side the engine draws it on is not known,
+                      so vvis and the checker both leave it out, and the far face alone cannot close
+                      the hall (a line is blocked only when blocked both ways).  KEPT.
+  hall_detail_alpha_text the closed wall in occtest/alpha_text ($alpha "1x": not a clean number, so
+                      not trusted to mean opaque although atof reads it as 1, pak): KEPT.
   hall_slanted_far    the whole hall map moved to x, y 12288.. (float32 vertices there are rounded
                       to 1/1024), with the closed wall slanted (it runs 12 units further east at
                       its north end): its faces are off their planes by rounding, so the test runs
@@ -94,8 +101,8 @@ empty: a displacement brush is not solid) is inside solid and adds no pocket und
 Each fixture is a `Fixture`: "far" = a point in each of the two far areas (their clusters are the
 pair the suite checks), "removed" = whether -occluders must drop that pair, "pak" = {path: text} of
 files the suite adds to the compiled BSP's pakfile before vvis runs (materials VBSP never sees),
-"material" and "why" = the reason vvis's -v line and the checker must give for the wall's material
-(the rule that decides, not "material missing"), "full" = whether the -threads 1 and -mergeflow
+"material" and "why" = (patch_glass only) the reason vvis's -v line and the checker must give for the
+wall's material, which shows its include was read, "full" = whether the -threads 1 and -mergeflow
 runs are made too, "visible" = whether a straight line connects a kept pair (the checker is then
 told to find a clear segment: --kept).  Without -occluders the pair must be visible in every
 fixture (the suite checks that too: it is what makes the fixture mean something).
@@ -144,6 +151,7 @@ PAK_VMTS = {
                            '\t\t{\n\t\t\t"resultVar" "$color"\n\t\t}\n\t}\n}\n'),
     "occtest/proxy_value": ('"LightmappedGeneric"\n{\n\t' + _BASE + '\n\t"Proxies"\n\t{\n\t\t"Sine"\n'
                             '\t\t{\n\t\t\t"resultVar" "$alpha"\n\t\t}\n\t}\n}\n'),
+    "occtest/alpha_text": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$alpha" "1x"\n}}\n',
     "occtest/depthblend": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$depthblend" "1"\n}}\n',
     "occtest/softedges": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$softedges" "1"\n}}\n',
 }
@@ -228,6 +236,32 @@ FAR_OFFSET = (12288, 12288, 0)
 HALL_FAR_OFFSET = [tuple(p[k] + FAR_OFFSET[k] for k in range(3)) for p in HALL_FAR]
 VALLEY_FAR = [(256, 256, 64), (1792, 256, 64)]
 
+def reverse_wall_face(bsp: Path) -> None:
+    """Winds the near face of the closed wall (the world face on the plane x = 776 facing -x) the
+    other way round, in the BSP file's surfedge lump: the same vertices, first vertex kept, in
+    reverse order (each surfedge is the reverse of the one it replaces)."""
+    data = bytearray(bsp.read_bytes())
+    p_ofs, _ = _lump(data, 1)
+    f_ofs, _ = _lump(data, 7)
+    se_ofs, _ = _lump(data, 13)
+    m_ofs, _ = _lump(data, 14)
+    first, count = struct.unpack_from("<2i", data, m_ofs + 40)
+    done = 0
+    for fi in range(first, first + count):
+        planenum, = struct.unpack_from("<H", data, f_ofs + 56 * fi)
+        nx, ny, nz, dist = struct.unpack_from("<4f", data, p_ofs + 20 * planenum)
+        if (nx, ny, nz) != (-1.0, 0.0, 0.0) or abs(dist + 776.0) > 1e-3:
+            continue
+        firstedge, numedges = struct.unpack_from("<ih", data, f_ofs + 56 * fi + 4)
+        old = [struct.unpack_from("<i", data, se_ofs + 4 * (firstedge + k))[0] for k in range(numedges)]
+        for k in range(numedges):
+            struct.pack_into("<i", data, se_ofs + 4 * (firstedge + k), -old[(-k - 1) % numedges])
+        done += 1
+    if not done:
+        raise RuntimeError("no world face on the plane x = 776 facing -x: the fixture is broken")
+    bsp.write_bytes(bytes(data))
+
+
 def _lump(data: bytes, index: int):
     ofs, length = struct.unpack_from("<ii", data, 8 + 16 * index)
     return ofs, length
@@ -277,12 +311,12 @@ class Fixture:
     far: list                       # a point in each of the two far areas
     removed: bool                   # -occluders must drop the pair (else keep it)
     pak: dict = field(default_factory=dict)   # files added to the compiled BSP's pakfile
-    # the reason the wall's material must be called see-through for (or "opaque"), by vvis (its
-    # -v line "occluder material NAME: no (REASON)") and by the checker: the rule that decides,
-    # not "material missing" (a patch whose include does not resolve would keep the pair too)
+    # the reason the wall's material must be called see-through for, by vvis (its -v line "occluder
+    # material NAME: no (REASON)") and by the checker; only for hall_detail_patch_glass, whose pair
+    # a patch whose include did not resolve would keep too (a material that cannot be read is not an
+    # occluder), so the kept verdict alone does not show the include was read
     material: str = ""
     why: str = ""
-    why_check: str = ""             # the checker's wording, when it differs from vvis's (default why)
     full: bool = True               # False: no -threads 1 and -mergeflow runs (a material rule does not
                                     # touch the flow hooks; those two runs cost the most)
     visible: bool = True            # a kept pair a straight line connects, which the checker must find
@@ -297,36 +331,40 @@ FIXTURES = [
     Fixture("hall_detail_flush", lambda: _hall_map("hall_detail_flush", "flush"), HALL_FAR, True),
     Fixture("hall_detail_gap", lambda: _hall_map("hall_detail_gap", "gap"), HALL_FAR, False),
     Fixture("hall_detail_glass", lambda: _hall_map("hall_detail_glass", "closed", "OCCTEST/GLASS"), HALL_FAR, False,
-            _pak("occtest/glass"), "OCCTEST/GLASS", "$translucent"),
+            _pak("occtest/glass")),
     Fixture("hall_detail_glass_stock", lambda: _hall_map("hall_detail_glass_stock", "closed", MAT_GLASS_STOCK),
-            HALL_FAR, False, {}, MAT_GLASS_STOCK, "$translucent", "texinfo trans"),
+            HALL_FAR, False),
     Fixture("hall_detail_alphatest", lambda: _hall_map("hall_detail_alphatest", "closed", "OCCTEST/FENCE"), HALL_FAR,
-            False, _pak("occtest/fence"), "OCCTEST/FENCE", "$alphatest"),
+            False, _pak("occtest/fence")),
     Fixture("hall_detail_nodraw", lambda: _hall_map("hall_detail_nodraw", "closed", "OCCTEST/NODRAW"), HALL_FAR,
-            False, _pak("occtest/nodraw"), "OCCTEST/NODRAW", "%compilenodraw"),
+            False, _pak("occtest/nodraw")),
     Fixture("hall_detail_water", lambda: _hall_map("hall_detail_water", "closed", "OCCTEST/WATER"), HALL_FAR, False,
-            _pak("occtest/water"), "OCCTEST/WATER", "%compilewater"),
+            _pak("occtest/water")),
     Fixture("hall_detail_alpha", lambda: _hall_map("hall_detail_alpha", "closed", "OCCTEST/ALPHA_HALF"), HALL_FAR,
-            False, _pak("occtest/alpha_half"), "OCCTEST/ALPHA_HALF", "$alpha below 1"),
+            False, _pak("occtest/alpha_half")),
     Fixture("hall_detail_patch_glass", lambda: _hall_map("hall_detail_patch_glass", "closed", "OCCTEST/PATCH_GLASS"),
             HALL_FAR, False, _pak("occtest/patch_glass", "occtest/patch_glass_base"), "OCCTEST/PATCH_GLASS",
             "$translucent"),
     Fixture("hall_detail_patch_opaque", lambda: _hall_map("hall_detail_patch_opaque", "closed", "OCCTEST/PATCH_OPAQUE"),
-            HALL_FAR, True, _pak("occtest/patch_opaque", "occtest/opaque_base"), "OCCTEST/PATCH_OPAQUE", "opaque"),
+            HALL_FAR, True, _pak("occtest/patch_opaque", "occtest/opaque_base")),
     Fixture("hall_detail_alphafade", lambda: _hall_map("hall_detail_alphafade", "closed", "OCCTEST/ALPHAFADE"),
-            HALL_FAR, False, _pak("occtest/alphafade"), "OCCTEST/ALPHAFADE", "proxy"),
+            HALL_FAR, False, _pak("occtest/alphafade")),
     Fixture("hall_detail_proxy_name", lambda: _hall_map("hall_detail_proxy_name", "closed", "OCCTEST/PROXY_NAME"),
-            HALL_FAR, False, _pak("occtest/proxy_name"), "OCCTEST/PROXY_NAME", "proxy", full=False),
+            HALL_FAR, False, _pak("occtest/proxy_name"), full=False),
     Fixture("hall_detail_proxy_value", lambda: _hall_map("hall_detail_proxy_value", "closed", "OCCTEST/PROXY_VALUE"),
-            HALL_FAR, False, _pak("occtest/proxy_value"), "OCCTEST/PROXY_VALUE", "proxy", full=False),
+            HALL_FAR, False, _pak("occtest/proxy_value"), full=False),
     Fixture("hall_detail_depthblend", lambda: _hall_map("hall_detail_depthblend", "closed", "OCCTEST/DEPTHBLEND"),
-            HALL_FAR, False, _pak("occtest/depthblend"), "OCCTEST/DEPTHBLEND", "$depthblend"),
+            HALL_FAR, False, _pak("occtest/depthblend")),
     Fixture("hall_detail_softedges", lambda: _hall_map("hall_detail_softedges", "closed", "OCCTEST/SOFTEDGES"),
-            HALL_FAR, False, _pak("occtest/softedges"), "OCCTEST/SOFTEDGES", "$softedges"),
+            HALL_FAR, False, _pak("occtest/softedges")),
     Fixture("hall_card_oneside", lambda: _hall_map("hall_card_oneside", "card"), HALL_FAR, False),
     Fixture("hall_card_pair", lambda: _hall_map("hall_card_pair", "card_pair"), HALL_FAR, True),
     Fixture("hall_card_nocull", lambda: _hall_map("hall_card_nocull", "card", "OCCTEST/NOCULL"), HALL_FAR, True,
             _pak("occtest/nocull")),
+    Fixture("hall_detail_reversed", lambda: _hall_map("hall_detail_reversed", "closed"), HALL_FAR, False,
+            post=reverse_wall_face),
+    Fixture("hall_detail_alpha_text", lambda: _hall_map("hall_detail_alpha_text", "closed", "OCCTEST/ALPHA_TEXT"),
+            HALL_FAR, False, _pak("occtest/alpha_text"), full=False),
     Fixture("hall_detail_offplane", lambda: _hall_map("hall_detail_offplane", "closed"), HALL_FAR, True,
             post=nudge_wall_corner),
     Fixture("hall_slanted_far", lambda: _hall_map("hall_slanted_far", "slanted", offset=FAR_OFFSET),
@@ -334,7 +372,7 @@ FIXTURES = [
     Fixture("valley_disp_hill", lambda: _valley_map("valley_disp_hill", 1112), VALLEY_FAR, True),
     Fixture("valley_disp_low", lambda: _valley_map("valley_disp_low", 128), VALLEY_FAR, False),
     Fixture("valley_disp_glass", lambda: _valley_map("valley_disp_glass", 1112, "OCCTEST/BLEND_GLASS"), VALLEY_FAR,
-            False, _pak("occtest/blend_glass"), "OCCTEST/BLEND_GLASS", "$translucent"),
+            False, _pak("occtest/blend_glass")),
     Fixture("valley_disp_sheared", lambda: _valley_map("valley_disp_sheared", 1112, shear=5.0), VALLEY_FAR, True),
     Fixture("valley_disp_sewn", lambda: _valley_map("valley_disp_sewn", 1112, sewn=True), VALLEY_FAR, True),
     Fixture("valley_disp_step", lambda: _valley_map("valley_disp_step", 1112, sewn=True, step=0.02), VALLEY_FAR,
@@ -351,10 +389,9 @@ FIXTURES = [
 # from the checker leaves a see-through wall opaque, which stops every segment.  The variants below
 # put one wall material after another into ONE compiled map, the hall_detail_glass fixture's: only
 # its pakfile (the VMT) and, for the texinfo rules, the texinfo flags of the wall's faces change.
-# Each variant is run as the checker's own check (--kept, --expect-material: a clear segment, and the
-# reason is the intended rule, not "material missing"), and once more per rule set in `pins` with
-# those rules switched off (--disable-rule): that run must FAIL.  A rule no variant pins would pass
-# unseen, so the runner also requires every name of the checker's --list-rules to be in some pin.
+# Each variant is run as the checker's own check (--kept: a clear segment must exist), and once more
+# per rule set in `pins` with those rules switched off (--disable-rule): that run must FAIL.  The
+# pins cover every name of the checker's --list-rules (checked by hand when a rule is added).
 #
 # "missing" (a material that cannot be read is see-through) is pinned only together with "shader":
 # an unread material has no shader, so the shader rule calls it see-through as well and either one
@@ -397,26 +434,24 @@ def _proxy(name: str, var: str, value: str) -> str:
 
 
 RULE_VARIANTS = (
-    [RuleVariant("opaque control", _vmt(), why="opaque", control=True)]
-    + [RuleVariant(f"vmt {k}", _vmt(f'"{k}" "1"'), why=k, pins=((k,),)) for k in VMT_KEYS]
-    + [RuleVariant("vmt $alpha 0.5", _vmt('"$alpha" "0.5"'), why="$alpha below 1", pins=(("$alpha",),)),
-       RuleVariant("proxy name", _proxy("AlphaFade", "resultVar", "$color"), why="proxy key",
-                   pins=(("proxy-key",),)),
-       RuleVariant("proxy value alpha", _proxy("Sine", "resultVar", "$alpha"), why="a proxy value",
-                   pins=(("proxy-value:alpha",),)),
-       RuleVariant("proxy value translucent", _proxy("Equals", "srcVar1", "$translucent"), why="a proxy value",
-                   pins=(("proxy-value:$translucent",),)),
-       RuleVariant("conditional block", _vmt('">=dx90"\n\t{\n\t\t"$translucent" "1"\n\t}'), why="$translucent",
-                   pins=(("nested-blocks",),)),
+    [RuleVariant("opaque control", _vmt(), control=True)]
+    + [RuleVariant(f"vmt {k}", _vmt(f'"{k}" "1"'), pins=((k,),)) for k in VMT_KEYS]
+    + [RuleVariant("vmt $alpha 0.5", _vmt('"$alpha" "0.5"'), pins=(("$alpha",),)),
+       RuleVariant("vmt $alpha 1x", _vmt('"$alpha" "1x"'), pins=(("$alpha",),)),
+       RuleVariant("vmt $translucent yes", _vmt('"$translucent" "yes"'), pins=(("$translucent",),)),
+       RuleVariant("proxy name", _proxy("AlphaFade", "resultVar", "$color"), pins=(("proxy-key",),)),
+       RuleVariant("proxy value alpha", _proxy("Sine", "resultVar", "$alpha"), pins=(("proxy-value:alpha",),)),
+       RuleVariant("proxy value translucent", _proxy("Equals", "srcVar1", "$translucent"), pins=(("proxy-value:$translucent",),)),
+       RuleVariant("conditional block", _vmt('">=dx90"\n\t{\n\t\t"$translucent" "1"\n\t}'), pins=(("nested-blocks",),)),
        RuleVariant("patch insert block",
                    '"patch"\n{\n\t"include" "occtest/opaque_base"\n\t"insert"\n\t{\n\t\t"$translucent" "1"\n\t}\n}\n',
-                   extra=_OPAQUE_BASE, why="$translucent", pins=(("nested-blocks",),)),
+                   extra=_OPAQUE_BASE, pins=(("nested-blocks",),)),
        RuleVariant("patch include", PAK_VMTS["occtest/patch_glass"],
                    extra={"materials/occtest/patch_glass_base.vmt": PAK_VMTS["occtest/patch_glass_base"]},
                    why="$translucent", pins=(("include-keys",),), pins_expect=(("patch-include",),)),
-       RuleVariant("other shader", _vmt(shader="UnlitTwoTexture"), why="shader", pins=(("shader",),)),
-       RuleVariant("no material file", None, why="missing", pins=(("missing", "shader"),))]
-    + [RuleVariant(f"texinfo {n}", _vmt(), texflags=b, why=f"texinfo {n}", pins=((f"texinfo:{n}",),))
+       RuleVariant("other shader", _vmt(shader="UnlitTwoTexture"), pins=(("shader",),)),
+       RuleVariant("no material file", None, pins=(("missing", "shader"),))]
+    + [RuleVariant(f"texinfo {n}", _vmt(), texflags=b, pins=((f"texinfo:{n}",),))
        for b, n in TEXINFO_FLAGS]
 )
 

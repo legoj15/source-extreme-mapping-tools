@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 r"""Check that vvis -occluders removed no cluster pair a straight line connects.
 
-Trusts nothing of vvis's: for every cluster pair the occluder run drops (visible in
-the base BSP, not in the occluder BSP), it samples points in the two clusters and
-traces the segments between them against what a player's view is stopped by,
-decided here from the BSP and the materials, not from vvis's choice:
+Shares no code and no choice with vvis: for every cluster pair the occluder run drops
+(visible in the base BSP, not in the occluder BSP), it samples points in the two clusters
+and traces the segments between them against what a player's view is stopped by, decided
+here from the BSP and the materials, not from vvis's choice. What it does share with vvis
+is the engine's published construction of a displacement (public/builddisp.cpp), which
+both read from the same source and write apart (vvis in C++ float, this script in numpy
+float32), so an error in one is not an error in the other:
   * structural solid: the segment enters a solid leaf of the BSP tree;
   * the world model's drawn faces that this script's own material table calls
     opaque (texinfo flags, then the VMT read from the map's pak and the game's
     search paths, a patch through its include). A planar face blocks a segment
     that crosses it from its front, or from either side when its material has
-    $nocull. Every displacement face with an opaque material blocks as its
-    full-power triangle grid (CCoreDispInfo's positions and diagonals), from
-    the front only, whether or not vvis used it as a heightfield. A triangle's
+    $nocull. A planar face wound the other way than the engine draws front faces
+    (not clockwise seen from the front, by its fan from its first vertex) blocks
+    nothing: which side the engine draws it on is not known. Every displacement face
+    with an opaque material blocks as its full-power triangle grid (the vertices in
+    float32 as CCoreDispInfo::GenerateDispSurf computes them, and its diagonals),
+    from the front only, whether or not vvis used it as a heightfield. A triangle's
     front is the side its base face's plane normal points to: each triangle is
     oriented so that its flat counterpart (the same grid indices on the base
     quad) faces along the base plane's normal. Back faces never block.
@@ -74,6 +80,7 @@ import io
 import json
 import os
 import random
+import re
 import struct
 import sys
 import zipfile
@@ -146,11 +153,33 @@ def vmt_path(name):
     return f"materials/{s}.vmt"
 
 
-def _num(v):
-    try:
-        return float(str(v).strip().split()[0])
-    except (ValueError, IndexError):
-        return 0.0
+_CLEAN_NUMBER = re.compile(r"[ \t]*[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t]*")
+
+
+def clean_number(v):
+    """The value as a float when it is a clean number ([+-] digits [. digits] [e[+-]digits], nothing
+    else), else None. vvis's CleanNumber is the same grammar: KeyValues::GetFloat of a string is atof,
+    which reads "abc" as 0 and "0.5x" as 0.5, and what the material system makes of such a value is not
+    known, so a value that is not a clean number is never trusted to mean opaque."""
+    s_ = str(v)
+    return float(s_.strip(" \t")) if _CLEAN_NUMBER.fullmatch(s_) else None
+
+
+def flag_on(v):
+    """A flag that removes occlusion: on when nonzero or not a clean number."""
+    x = clean_number(v)
+    return x is None or x != 0
+
+
+def flag_on_strict(v):
+    """$nocull, which adds occlusion: on only when a clean nonzero number."""
+    x = clean_number(v)
+    return x is not None and x != 0
+
+
+def alpha_at_least_one(v):
+    x = clean_number(v)
+    return x is not None and x >= 1.0
 
 
 class Materials:
@@ -231,13 +260,13 @@ class Materials:
                 elif "$translucent" in vl and self.on("proxy-value:$translucent"):
                     facts["why"].append(f"a proxy value {vl}")
                 continue
-            if kl in VMT_SEE_THROUGH_KEYS and _num(v) != 0:
+            if kl in VMT_SEE_THROUGH_KEYS and flag_on(v):
                 if self.on(kl):
                     facts["why"].append(kl)
-            elif kl == "$alpha" and _num(v) < 1:
+            elif kl == "$alpha" and not alpha_at_least_one(v):
                 if self.on("$alpha"):
                     facts["why"].append("$alpha below 1")
-            elif kl == "$nocull" and _num(v) != 0:
+            elif kl == "$nocull" and flag_on_strict(v):
                 facts["nocull"] = True
 
     def material(self, name):
@@ -409,8 +438,9 @@ class Bsp:
         return (self.texnames[td] if 0 <= td < len(self.texnames) else ""), self.texflags[ti]
 
     def disp_triangles(self, fi):
-        """(tris [k,3,3], front normals [k,3]) of displacement face fi: its full-power grid split
-        the way CCoreDispInfo does. A triangle's front normal is its own (displaced) normal, turned
+        """(tris [k,3,3], front normals [k,3]) of displacement face fi: its full-power grid, the
+        vertices in float32 operation for operation as CCoreDispInfo::GenerateDispSurf computes them
+        (public/builddisp.cpp), split the way CCoreDispInfo does. A triangle's front normal is its own (displaced) normal, turned
         so that the same triangle on the flat base quad faces along the base face's plane normal:
         the index lists below wind either way round, the base plane says which side is drawn."""
         f = self.faces[fi]
@@ -423,14 +453,22 @@ class Bsp:
         c = [pts[(k + s) % 4] for k in range(4)]
         n = (1 << power) + 1
         dv = self.dispverts[vstart:vstart + n * n]
-        flat = np.zeros((n * n, 3))
+        f32 = np.float32
+        p = [np.asarray(x, dtype=f32) for x in c]           # the face's float32 vertices, from the start corner
+        oo = f32(1.0) / f32(n - 1)
+        edge0 = (p[1] - p[0]) * oo
+        edge1 = (p[2] - p[3]) * oo
+        flat32 = np.zeros((n, n, 3), dtype=f32)
         for i in range(n):
-            fi_ = i / (n - 1)
-            e0 = c[0] + (c[1] - c[0]) * fi_
-            e1 = c[3] + (c[2] - c[3]) * fi_
+            end0 = edge0 * f32(i) + p[0]
+            end1 = edge1 * f32(i) + p[3]
+            step = (end1 - end0) * oo
             for j in range(n):
-                flat[i * n + j] = e0 + (e1 - e0) * (j / (n - 1))
-        pos = flat + dv[:, :3] * dv[:, 3:4]
+                flat32[i, j] = end0 + step * f32(j)
+        flat32 = flat32.reshape(n * n, 3)
+        pos32 = flat32 + dv[:, :3].astype(f32) * dv[:, 3:4].astype(f32)
+        flat = flat32.astype(np.float64)
+        pos = pos32.astype(np.float64)
         idx = []
         for iv in range(n - 1):
             for iu in range(n - 1):
@@ -517,6 +555,19 @@ def read_dump(listpath):
     return faces, disps
 
 
+def fan_clockwise(pts, n):
+    """Every fan triangle (from the first vertex) turns clockwise seen from the front, against the plane
+    normal n, the winding VBSP gives front faces and the engine culls by; a zero-area triangle turns no
+    way. A face wound the other way, or a mix, blocks nothing here: which side the engine draws it on
+    is not known."""
+    pos = neg = 0
+    for k in range(1, len(pts) - 1):
+        t = float(np.dot(np.cross(pts[k] - pts[0], pts[k + 1] - pts[0]), n))
+        pos += t > 0
+        neg += t < 0
+    return pos == 0 and neg > 0
+
+
 def build_occluders(bsp, mats):
     """This script's occluders over the world model's faces: (tris, front normals, two-sided
     flags, {face: (kind, reason, material)}). A planar face counts only when some leaf with a
@@ -549,6 +600,9 @@ def build_occluders(bsp, mats):
             continue
         pts = bsp.face_points(fi)
         n = bsp.face_normal(fi)
+        if kind == 1 and not fan_clockwise(pts, n):
+            verdict[fi] = (None, "wound against its plane (not clockwise seen from the front)", name)
+            continue
         for k in range(1, len(pts) - 1):
             tris.append([pts[0], pts[k], pts[k + 1]])
             nrms.append(n)
@@ -640,6 +694,10 @@ def main(argv=None):
     if args.list_rules:
         print("\n".join(RULE_NAMES))
         return 0
+    for need in ("base", "occ", "game"):
+        if not getattr(args, need):
+            ap.error(f"--{need} is required (every mode except --list-rules; without --game the VMTs of "
+                     f"the game's search paths are not read and every material of them looks missing)")
     if args.structure_only and (args.occluders or args.kept or args.expect_material or args.disable_rule):
         ap.error("--structure-only traces no faces, so it cannot be combined with --occluders, --kept, "
                  "--expect-material or --disable-rule")
@@ -652,7 +710,7 @@ def main(argv=None):
             ka, kb = (int(x) for x in spec.split(","))
         except ValueError:
             ap.error(f"--kept wants two cluster numbers A,B, not {spec!r}")
-        kept_pairs.append((min(ka, kb), max(ka, kb)))
+        kept_pairs.append((ka, kb))
     expectations = []
     for spec in args.expect_material:
         name, eq, why = spec.partition("=")
@@ -671,6 +729,10 @@ def main(argv=None):
     if len(rows_b) != len(rows_o) or not rows_b:
         print("error: the two BSPs have different or no visibility data", file=sys.stderr)
         return 2
+    for ka, kb in kept_pairs:
+        if not (0 <= ka < len(rows_o) and 0 <= kb < len(rows_o) and ka != kb):
+            ap.error(f"--kept {ka},{kb}: wants two different cluster numbers in 0..{len(rows_o) - 1}")
+    kept_pairs = [(min(ka, kb), max(ka, kb)) for ka, kb in kept_pairs]
     pairs = removed_pairs(rows_b, rows_o)
     gained = removed_pairs(rows_o, rows_b)
     total = len(pairs)
@@ -921,7 +983,7 @@ def main(argv=None):
     # every segment of a pair that is visible through a window of glass, a card, a fade
     kept_bad, kept_ok = [], []
     for (a, b) in kept_pairs:
-        if not all(a < len(rows_o) and b < len(rows_o) and (rows_o[x] >> y) & 1 for x, y in ((a, b), (b, a))):
+        if not all((rows_o[x] >> y) & 1 for x, y in ((a, b), (b, a))):
             print(f"  KEPT {a}<->{b}: the occluder run does not keep this pair (not in both PVS rows)")
             kept_bad.append([a, b])
             continue
