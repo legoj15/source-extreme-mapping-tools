@@ -6,6 +6,13 @@
 #include <filesystem_tools.h>
 #include <stdio.h>
 
+// The tracer's answer for a ray that passes exactly through a triangle's edge
+// must not depend on how the compiler arranges the arithmetic (#173): strict
+// floating point for this file, like polylib.cpp (#178): no fused multiply-add
+// and no reordering, so the edge test below gives the same result, to the last
+// bit, wherever its operands are the same.
+#pragma float_control(precise, on)
+#pragma fp_contract(off)
 
 static bool SameSign(float a, float b) {
   int32 aa = *((int *)&a);
@@ -229,6 +236,10 @@ int CacheOptimizedTriangle::ClassifyAgainstAxisSplit(int split_plane,
   return PLANECHECK_STRADDLING;
 }
 
+// room given to the ray's interval when it is compared with a crossing distance in the
+// traversal: the distances carry a few parts in 10 million of rounding
+#define RT_TRAVERSAL_SLACK 2.0e-6f
+
 #define MAILBOX_HASH_SIZE 256
 #define MAX_TREE_DEPTH 21
 #define MAX_NODE_STACK_LEN (40 * MAX_TREE_DEPTH)
@@ -249,11 +260,136 @@ static float BoxSurfaceArea(Vector const &boxmin, Vector const &boxmax) {
                 (boxdim[1] * boxdim[2]));
 }
 
+// The edge test is done in a space where the ray is the z axis (Woop, Benthin and Wald,
+// "Watertight Ray/Triangle Intersection", JCGT 2013): every corner is moved so the
+// ray's origin is the origin, and sheared so that the direction becomes (0, 0, 1);
+// the ray then passes through a triangle when the origin lies inside the triangle's
+// x, y outline. kz is the axis along which the rays are sheared, the one whose
+// component of the direction is largest in the weakest of the four lanes, so the
+// shear factors stay small; kx and ky are the other two.
+#define RT_MIN_SHEAR_COMPONENT 0.1f
+
+struct RayShear_t {
+  int kx, ky, kz;
+  fltx4 sx, sy; // direction[kx] / direction[kz], and the same for ky: per lane
+};
+
+// The axis the four rays are best sheared along, and the smallest component of
+// the four directions along it.
+static int ShearAxisFor(const FourRays &rays, float *pWeakestComponent) {
+  int bestAxis = 0;
+  float best = -1.0f;
+  for (int axis = 0; axis < 3; axis++) {
+    float weakest = fabsf(SubFloat(rays.direction[axis], 0));
+    for (int lane = 1; lane < 4; lane++)
+      weakest = min(weakest, fabsf(SubFloat(rays.direction[axis], lane)));
+    if (weakest > best) {
+      best = weakest;
+      bestAxis = axis;
+    }
+  }
+  if (pWeakestComponent)
+    *pWeakestComponent = best;
+  return bestAxis;
+}
+
+static FORCEINLINE void MakeRayShear(const FourRays &rays, RayShear_t &shear) {
+  shear.kz = ShearAxisFor(rays, NULL);
+  shear.kx = (shear.kz + 1) % 3;
+  shear.ky = (shear.kz + 2) % 3;
+  shear.sx = DivSIMD(rays.direction[shear.kx], rays.direction[shear.kz]);
+  shear.sy = DivSIMD(rays.direction[shear.ky], rays.direction[shear.kz]);
+}
+
+// An edge direction (dx, dy) in the sheared plane that the triangle owns (see
+// RayMissesTriangle): of two opposite directions exactly one is owned.
+#define RT_EDGE_OWNED(dx, dy)                                                   \
+  OrSIMD(CmpGtSIMD((dy), Four_Zeros),                                           \
+         AndSIMD(CmpEqSIMD((dy), Four_Zeros), CmpGtSIMD((dx), Four_Zeros)))
+
+// Which of the four rays miss the triangle: the mask is all ones in a lane whose
+// ray passes outside the triangle's outline. The caller has already checked that
+// the ray crosses the triangle's plane in range.
+//
+// A ray passes through the triangle when the three edge functions of its sheared
+// corners have one sign. What makes that watertight is that the two triangles
+// sharing an edge get the same two sheared corners (each is worked out from the
+// corner and the ray alone) and compute that edge's function from them in
+// opposite order with the same strict arithmetic (this file is compiled without
+// fused multiply-add): the two results are exact opposites, so a ray cannot be
+// outside both. The test used before took the hit point in each triangle's own
+// plane and compared it against that triangle's own edge equations; each rounded
+// differently, and a ray through the seam between two triangles could miss both
+// (the 45-degree sun through the sky's seams on validation_radiosity, #173).
+//
+// A function that is exactly zero is a ray exactly on an edge, which a grid-built
+// map under a 45-degree sun is full of. It is decided by the top-left rule of a
+// rasterizer (the GPU's triangle hardware breaks ties too): the ray belongs to the
+// triangle that owns the edge, owning going by the edge's direction in the sheared
+// plane seen from the inside of the triangle (its interior is on the side where
+// the other edge functions have their sign, so the direction is turned round for
+// a triangle whose functions are negative). Of two triangles that share the edge,
+// with it in opposite directions, exactly one owns it: a ray through a seam hits
+// one of them, not both and not neither. A ray that only grazes the edge of a
+// lone surface is a hit when the triangle owns the edge and a miss when it does not.
+// The convention is the one that matches the GPU on validation_radiosity, which
+// has such rays by the thousand: its lightmap comes out the same on the CPU and
+// with -cuda (0.0000 %), and 0.09 % apart with the opposite convention.
+static FORCEINLINE fltx4 RayMissesTriangle(const FourRays &rays,
+                                           const RayShear_t &shear,
+                                           const Vector *tri) {
+  const fltx4 &ox = rays.origin[shear.kx];
+  const fltx4 &oy = rays.origin[shear.ky];
+  const fltx4 &oz = rays.origin[shear.kz];
+
+  fltx4 az = SubSIMD(ReplicateX4(tri[0][shear.kz]), oz);
+  fltx4 ax = SubSIMD(SubSIMD(ReplicateX4(tri[0][shear.kx]), ox), MulSIMD(shear.sx, az));
+  fltx4 ay = SubSIMD(SubSIMD(ReplicateX4(tri[0][shear.ky]), oy), MulSIMD(shear.sy, az));
+  fltx4 bz = SubSIMD(ReplicateX4(tri[1][shear.kz]), oz);
+  fltx4 bx = SubSIMD(SubSIMD(ReplicateX4(tri[1][shear.kx]), ox), MulSIMD(shear.sx, bz));
+  fltx4 by = SubSIMD(SubSIMD(ReplicateX4(tri[1][shear.ky]), oy), MulSIMD(shear.sy, bz));
+  fltx4 cz = SubSIMD(ReplicateX4(tri[2][shear.kz]), oz);
+  fltx4 cx = SubSIMD(SubSIMD(ReplicateX4(tri[2][shear.kx]), ox), MulSIMD(shear.sx, cz));
+  fltx4 cy = SubSIMD(SubSIMD(ReplicateX4(tri[2][shear.ky]), oy), MulSIMD(shear.sy, cz));
+
+  fltx4 u = SubSIMD(MulSIMD(cx, by), MulSIMD(cy, bx)); // edge b -> c
+  fltx4 v = SubSIMD(MulSIMD(ax, cy), MulSIMD(ay, cx)); // edge c -> a
+  fltx4 w = SubSIMD(MulSIMD(bx, ay), MulSIMD(by, ax)); // edge a -> b
+
+  fltx4 negative = OrSIMD(OrSIMD(CmpLtSIMD(u, Four_Zeros), CmpLtSIMD(v, Four_Zeros)),
+                          CmpLtSIMD(w, Four_Zeros));
+  fltx4 positive = OrSIMD(OrSIMD(CmpGtSIMD(u, Four_Zeros), CmpGtSIMD(v, Four_Zeros)),
+                          CmpGtSIMD(w, Four_Zeros));
+  fltx4 miss = AndSIMD(negative, positive); // signs of both kinds: outside
+
+  fltx4 uZero = CmpEqSIMD(u, Four_Zeros);
+  fltx4 vZero = CmpEqSIMD(v, Four_Zeros);
+  fltx4 wZero = CmpEqSIMD(w, Four_Zeros);
+  if (!IsAnyNegative(OrSIMD(OrSIMD(uZero, vZero), wZero)))
+    return miss; // no ray is exactly on an edge
+
+  // a ray exactly on an edge (or at a corner): the owner of the edge takes it
+  fltx4 turned = AndNotSIMD(positive, negative); // only negative functions
+  fltx4 signBits = ReplicateX4(-0.0f);
+  turned = AndSIMD(turned, signBits);
+
+  fltx4 ownU = RT_EDGE_OWNED(XorSIMD(SubSIMD(cx, bx), turned), XorSIMD(SubSIMD(cy, by), turned)); // b -> c
+  fltx4 ownV = RT_EDGE_OWNED(XorSIMD(SubSIMD(ax, cx), turned), XorSIMD(SubSIMD(ay, cy), turned)); // c -> a
+  fltx4 ownW = RT_EDGE_OWNED(XorSIMD(SubSIMD(bx, ax), turned), XorSIMD(SubSIMD(by, ay), turned)); // a -> b
+  // an edge that is not a tie is inside by its sign; one that is takes the owner's answer
+  fltx4 notOwned = OrSIMD(OrSIMD(AndNotSIMD(ownU, uZero), AndNotSIMD(ownV, vZero)), AndNotSIMD(ownW, wZero));
+  // a ray on all three edges (the triangle seen edge on) hits nothing
+  fltx4 noSign = AndNotSIMD(OrSIMD(negative, positive), CmpEqSIMD(Four_Zeros, Four_Zeros));
+  return OrSIMD(OrSIMD(miss, notOwned), noSign);
+}
+
 void RayTracingEnvironment::Trace4Rays(
     const FourRays &rays, fltx4 TMin, fltx4 TMax, RayTracingResult *rslt_out,
     int32 skip_id, ITransparentTriangleCallback *pCallback) {
   int msk = rays.CalculateDirectionSignMask();
-  if (msk != -1)
+  float weakestComponent = 0.0f;
+  ShearAxisFor(rays, &weakestComponent);
+  if (msk != -1 && weakestComponent >= RT_MIN_SHEAR_COMPONENT)
     Trace4Rays(rays, TMin, TMax, msk, rslt_out, skip_id, pCallback);
   else {
     // sucky case - can't trace 4 rays at once. in the worst case, need to trace
@@ -274,12 +410,20 @@ void RayTracingEnvironment::Trace4Rays(
         tmprays.direction.y = ReplicateX4(rays.direction.Y(try_trace));
         tmprays.direction.z = ReplicateX4(rays.direction.Z(try_trace));
         // now, see if any of the other remaining rays can be handled at the
-        // same time.
+        // same time: the same signs, and a component along the axis this ray
+        // is sheared along (its largest) big enough for the edge test.
+        int seedAxis = 0;
+        for (int axis = 1; axis < 3; axis++)
+          if (fabsf(SubFloat(rays.direction[axis], try_trace)) >
+              fabsf(SubFloat(rays.direction[seedAxis], try_trace)))
+            seedAxis = axis;
         for (int try2 = try_trace + 1; try2 < 4; try2++)
           if (need_trace[try2]) {
             if (SameSign(rays.direction.X(try2), rays.direction.X(try_trace)) &&
                 SameSign(rays.direction.Y(try2), rays.direction.Y(try_trace)) &&
-                SameSign(rays.direction.Z(try2), rays.direction.Z(try_trace))) {
+                SameSign(rays.direction.Z(try2), rays.direction.Z(try_trace)) &&
+                fabsf(SubFloat(rays.direction[seedAxis], try2)) >=
+                    RT_MIN_SHEAR_COMPONENT) {
               need_trace[try2] = 2;
               tmprays.direction.X(try2) = rays.direction.X(try2);
               tmprays.direction.Y(try2) = rays.direction.Y(try2);
@@ -313,6 +457,11 @@ void RayTracingEnvironment::Trace4Rays(
     ITransparentTriangleCallback *pCallback) {
   rays.Check();
 
+  // how the rays are sheared for the edge test (the dispatcher above sends
+  // rays together only when they share the axis)
+  RayShear_t shear;
+  MakeRayShear(rays, shear);
+
   memset(rslt_out->HitIds, 0xff, sizeof(rslt_out->HitIds));
 
   rslt_out->HitDistance = ReplicateX4(1.0e23);
@@ -330,7 +479,19 @@ void RayTracingEnvironment::Trace4Rays(
     TMin = MaxSIMD(TMin, MinSIMD(isect_min_t, isect_max_t));
     TMax = MinSIMD(TMax, MaxSIMD(isect_min_t, isect_max_t));
   }
-  fltx4 active = CmpLeSIMD(TMin, TMax); // mask of which rays are active
+  // The distances to the bounding box and to the split planes below are rounded
+  // (a reciprocal, a product): a ray that crosses a plane exactly where a
+  // triangle's edge or corner lies, or leaves the box exactly where the sky's
+  // triangles are, could be sent into one child of a node only, and miss the
+  // triangle that the edge test would take (#173). So every comparison of a
+  // crossing distance with the ray's interval gives the interval this much
+  // room on both sides, and a ray visits both children when it is that close.
+  // Visiting a child too many costs a little time and changes no result.
+  const fltx4 SlackBelow = ReplicateX4(1.0f - RT_TRAVERSAL_SLACK);
+  const fltx4 SlackAbove = ReplicateX4(1.0f + RT_TRAVERSAL_SLACK);
+
+  fltx4 active = CmpLeSIMD(MulSIMD(TMin, SlackBelow),
+                           MulSIMD(TMax, SlackAbove)); // mask of which rays are active
   if (!IsAnyNegative(active))
     return; // missed bounding box
 
@@ -341,6 +502,10 @@ void RayTracingEnvironment::Trace4Rays(
   // where the mailbox is lossy (#172). Starts in this frame, grows on the heap
   // for a ray through more than 128 of them.
   CUtlVectorFixedGrowable<int32, 128> transparentCounted;
+
+  // the triangles' corners, three per triangle in triangle order, for the edge
+  // test (the intersection format keeps edge equations, not corners)
+  const Vector *pTriangleVertices = TriangleVertices.Base();
 
   int front_idx[3], back_idx[3]; // based on ray direction, whether to
                                  // visit left or right node first
@@ -381,11 +546,13 @@ void RayTracingEnvironment::Trace4Rays(
           MulSIMD(SubSIMD(ReplicateX4(CurNode->SplittingPlaneValue),
                           rays.origin[split_plane_number]),
                   OneOverRayDir[split_plane_number]);
-      active = CmpLeSIMD(TMin, TMax); // mask of which rays are active
+      fltx4 TMinLow = MulSIMD(TMin, SlackBelow);
+      fltx4 TMaxHigh = MulSIMD(TMax, SlackAbove);
+      active = CmpLeSIMD(TMinLow, TMaxHigh); // mask of which rays are active
 
       // now, decide how to traverse children. can either do front,back, or do
       // front and push back.
-      fltx4 hits_front = AndSIMD(active, CmpGeSIMD(dist_to_sep_plane, TMin));
+      fltx4 hits_front = AndSIMD(active, CmpGeSIMD(dist_to_sep_plane, TMinLow));
       if (!IsAnyNegative(hits_front)) {
         // missed the front. only traverse back
         // printf("only visit back
@@ -394,7 +561,7 @@ void RayTracingEnvironment::Trace4Rays(
         TMin = MaxSIMD(TMin, dist_to_sep_plane);
 
       } else {
-        fltx4 hits_back = AndSIMD(active, CmpLeSIMD(dist_to_sep_plane, TMax));
+        fltx4 hits_back = AndSIMD(active, CmpLeSIMD(dist_to_sep_plane, TMaxHigh));
         if (!IsAnyNegative(hits_back)) {
           // missed the back - only need to traverse front node
           // printf("only visit front
@@ -454,37 +621,9 @@ void RayTracingEnvironment::Trace4Rays(
           if (!IsAnyNegative(did_hit))
             continue;
 
-          // now, check 3 edges
-          fltx4 hitc1 =
-              AddSIMD(rays.origin[tri->m_nCoordSelect0],
-                      MulSIMD(isect_t, rays.direction[tri->m_nCoordSelect0]));
-          fltx4 hitc2 =
-              AddSIMD(rays.origin[tri->m_nCoordSelect1],
-                      MulSIMD(isect_t, rays.direction[tri->m_nCoordSelect1]));
-
-          // do barycentric coordinate check
-          fltx4 B0 =
-              MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[0]), hitc1);
-
-          B0 =
-              AddSIMD(B0, MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[1]),
-                                  hitc2));
-          B0 = AddSIMD(B0, ReplicateX4(tri->m_ProjectedEdgeEquations[2]));
-
-          did_hit = AndSIMD(did_hit, CmpGeSIMD(B0, FourZeros));
-
-          fltx4 B1 =
-              MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[3]), hitc1);
-          B1 =
-              AddSIMD(B1, MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[4]),
-                                  hitc2));
-
-          B1 = AddSIMD(B1, ReplicateX4(tri->m_ProjectedEdgeEquations[5]));
-
-          did_hit = AndSIMD(did_hit, CmpGeSIMD(B1, FourZeros));
-
-          fltx4 B2 = AddSIMD(B1, B0);
-          did_hit = AndSIMD(did_hit, CmpLeSIMD(B2, Four_Ones));
+          // now, check the three edges (watertight: see RayMissesTriangle)
+          did_hit = AndNotSIMD(
+              RayMissesTriangle(rays, shear, pTriangleVertices + 3 * tnum), did_hit);
 
           if (!IsAnyNegative(did_hit))
             continue;
@@ -504,6 +643,29 @@ void RayTracingEnvironment::Trace4Rays(
               if (transparentCounted.Find(tnum) != -1)
                 continue;
               transparentCounted.AddToTail(tnum);
+
+              // The barycentric coordinates of the hit, for the texture
+              // lookup only: whether the ray hit was decided above. They come
+              // from the edge equations at the hit point in the triangle's
+              // plane, so a ray on an edge can see one a hair outside 0..1,
+              // which the lookup takes as the nearest texel.
+              fltx4 hitc1 =
+                  AddSIMD(rays.origin[tri->m_nCoordSelect0],
+                          MulSIMD(isect_t, rays.direction[tri->m_nCoordSelect0]));
+              fltx4 hitc2 =
+                  AddSIMD(rays.origin[tri->m_nCoordSelect1],
+                          MulSIMD(isect_t, rays.direction[tri->m_nCoordSelect1]));
+              fltx4 B0 =
+                  MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[0]), hitc1);
+              B0 = AddSIMD(B0, MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[1]),
+                                       hitc2));
+              B0 = AddSIMD(B0, ReplicateX4(tri->m_ProjectedEdgeEquations[2]));
+              fltx4 B1 =
+                  MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[3]), hitc1);
+              B1 = AddSIMD(B1, MulSIMD(ReplicateX4(tri->m_ProjectedEdgeEquations[4]),
+                                       hitc2));
+              B1 = AddSIMD(B1, ReplicateX4(tri->m_ProjectedEdgeEquations[5]));
+              fltx4 B2 = AddSIMD(B1, B0);
 
               // assuming a triangle indexed as v0, v1, v2
               // the projected edge equations are set up such that the vert
