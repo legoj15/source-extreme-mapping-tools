@@ -749,6 +749,7 @@ bool BuildFacesamplesAndLuxels_DoFast(lightinfo_t *pLightInfo,
       pSamples->maxs[0] = s + 0.5;
       pSamples->maxs[1] = t + 0.5;
       pSamples->area = pFaceLight->worldAreaPerLuxel;
+      pSamples->normal = pLightInfo->facenormal; // as BuildFacesamples: the GPU upload copies it
       LuxelSpaceToWorld(pLightInfo, pSamples->coord[0], pSamples->coord[1],
                         pSamples->pos);
       VectorCopy(pSamples->pos, *pLuxels);
@@ -3403,7 +3404,8 @@ static int SupersampleLightAtPoint(lightinfo_t &l, SSE_SampleInfo_t &info,
 // depended on that. With PointsInWinding's stale mask this was the whole of
 // VRAD's run-to-run difference, on both paths (#174).
 //
-// A luxel beside such a position always qualifies for supersampling
+// A luxel beside such a position always qualifies for supersampling, except under
+// -fast (LuxelGradient below)
 // (SS_EDGE_GRADIENT is over any threshold; it still keeps its value when none
 // of its sub-positions falls in the face). That is what the stock code did nearly every time, by
 // accident: the stale entry was some other face's intensity, and the difference

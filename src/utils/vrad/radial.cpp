@@ -601,34 +601,6 @@ void GetRandomColor( unsigned char *color )
 }
 
 
-#if 0
-// debugging! -- not accurate!
-void DumpLuxels( facelight_t *pFaceLight, Vector *luxelColors, int ndxFace )
-{
-	static FileHandle_t pFpLuxels = NULL;
-
-	ThreadLock();
-
-	if( !pFpLuxels )
-	{
-		pFpLuxels = g_pFileSystem->Open( "luxels.txt", "w" );
-	}
-
-	dface_t *pFace = &g_pFaces[ndxFace];
-	bool bDisp = ( pFace->dispinfo != -1 );
-
-	for( int ndx = 0; ndx < pFaceLight->numluxels; ndx++ )
-	{
-		WriteWinding( pFpLuxels, pFaceLight->sample[ndx].w, luxelColors[ndx] );
-		if( bDumpNormals && bDisp )
-		{
-			WriteNormal( pFpLuxels, pFaceLight->luxel[ndx], pFaceLight->luxelNormals[ndx], 15.0f, Vector( 255, 255, 0 ) );
-		}
-	}
-
-	ThreadUnlock();
-}
-#endif
 
 
 static FileHandle_t pFileLuxels[4] = { NULL, NULL, NULL, NULL };
@@ -652,7 +624,8 @@ void DumpDispLuxels( int iFace, Vector &color, int iLuxel, int nBump )
 		}
 	}
 
-	WriteWinding( pFileLuxels[nBump], pFaceLight->sample[iLuxel].w, color );
+	if ( pFaceLight->sample[iLuxel].w ) // -fast displacement samples carry no winding
+		WriteWinding( pFileLuxels[nBump], pFaceLight->sample[iLuxel].w, color );
 
 	ThreadUnlock();
 }
@@ -804,7 +777,7 @@ void FinalLightFace( int iThread, int facenum )
 			{
 				for ( int iBump = 0 ; iBump < bumpSampleCount; iBump++ )
 				{
-					lb[iBump] = fl->light[0][iBump][j];
+					lb[iBump] = fl->light[k][iBump][j]; // this lightstyle's light, not style 0's
 				}
 			}
 
