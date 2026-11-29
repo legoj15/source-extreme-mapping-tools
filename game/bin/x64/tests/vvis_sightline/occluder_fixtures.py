@@ -26,10 +26,31 @@ chain.  Each fixture is built so that the answer is known by construction:
   hall_detail_nodraw  the closed wall in occtest/nodraw (%compilenodraw, pak: VBSP draws it, the
                       VMT says nodraw): KEPT.
   hall_detail_water   the closed wall in occtest/water (Water shader, %compilewater, pak): KEPT.
+  hall_detail_alpha   the closed wall in occtest/alpha_half ($alpha 0.5, pak): KEPT.  The key the
+                      first build could not read (KeyValues::GetFloat(NULL, ...) picked the int
+                      overload, so every VMT key read as its default).
+  hall_detail_patch_glass  the closed wall in occtest/patch_glass, a patch whose include
+                      ("occtest/patch_glass_base", spelled without materials/ and .vmt) carries
+                      $translucent: KEPT.
+  hall_detail_patch_opaque the closed wall in occtest/patch_opaque, a patch of an opaque material
+                      whose include is spelled "occtest\\opaque_base.vmt": REMOVED, and the
+                      soundness check must read the same include (it once read it as missing and
+                      failed).
+  hall_detail_alphafade    the closed wall in occtest/alphafade (Proxies { AlphaFade { resultVar
+                      $alpha } }, pak): KEPT.
+  hall_detail_depthblend   the closed wall in occtest/depthblend ($depthblend 1, pak): KEPT.
+  hall_detail_softedges    the closed wall in occtest/softedges ($softedges 1, pak): KEPT.
   hall_card_oneside   the closed wall with only its side facing room A drawn (opaque); its other
                       sides are nodraw.  From room B the line meets the back of that face, which
-                      the engine does not draw: B sees A, so the pair is KEPT.  (A one-way test, or
-                      a face whose front came out reversed, would drop it.)
+                      the engine does not draw: B sees A, so the pair is KEPT.  A one-way test
+                      would drop it.  It does not pin which way a face is drawn: a card is kept
+                      whichever way it faces (a line is blocked only when blocked both ways).
+  hall_card_pair      two such cards, one at x 776 drawn toward room A (normal -x, the odd plane
+                      of its pair) and one at x 984 drawn toward room B (normal +x, the even
+                      plane): each room's lines meet a front, so the pair is REMOVED.  Turning
+                      every face around leaves the verdict alone (blocked both ways is symmetric),
+                      but turning only the faces on odd planes (the first build's dface.side bug)
+                      makes both cards face B, and the pair is kept: that is what this pins.
   hall_card_nocull    the same card in occtest/nocull ($nocull, pak): drawn from both sides, so it
                       blocks from room B too: REMOVED.
   hall_slanted_far    the whole hall map moved to x, y 12288.. (float32 vertices there are rounded
@@ -48,6 +69,10 @@ chain.  Each fixture is built so that the answer is known by construction:
   valley_disp_sewn    the high ridge built from two displacements side by side (split at y 256,
                       along the valleys), sewn edge to edge: every line from A to B passes over
                       the seam's line in projection, so only the two together close it: REMOVED.
+  valley_disp_step    the same two halves with the north one 0.02 higher everywhere, so their
+                      shared edge has a 0.02 step: a slit a line can pass through.  Displacements
+                      are one surface only where the edge's vertices match exactly: KEPT (the
+                      first build's 0.05 height tolerance sewed them and dropped the pair).
 
 The displacement brush sits in the shell's floor slab, so the brush volume (which VBSP leaves
 empty: a displacement brush is not solid) is inside solid and adds no pocket under the terrain.
@@ -80,6 +105,17 @@ PAK_VMTS = {
     "occtest/nocull": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$nocull" "1"\n}}\n',
     "occtest/blend_glass": ('"WorldVertexTransition"\n{\n\t' + _BASE + '\n\t"$basetexture2" '
                             '"dev/dev_measuregeneric01"\n\t"$translucent" "1"\n}\n'),
+    "occtest/alpha_half": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$alpha" "0.5"\n}}\n',
+    "occtest/patch_glass_base": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$translucent" "1"\n}}\n',
+    "occtest/patch_glass": ('"patch"\n{\n\t"include" "occtest/patch_glass_base"\n\t"insert"\n\t{\n\t\t'
+                            + _BASE + '\n\t}\n}\n'),
+    "occtest/opaque_base": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n}}\n',
+    "occtest/patch_opaque": ('"patch"\n{\n\t"include" "occtest\\opaque_base.vmt"\n\t"insert"\n\t{\n\t\t'
+                             + _BASE + '\n\t}\n}\n'),
+    "occtest/alphafade": ('"LightmappedGeneric"\n{\n\t' + _BASE + '\n\t"Proxies"\n\t{\n\t\t"AlphaFade"\n'
+                          '\t\t{\n\t\t\t"resultVar" "$alpha"\n\t\t}\n\t}\n}\n'),
+    "occtest/depthblend": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$depthblend" "1"\n}}\n',
+    "occtest/softedges": f'"LightmappedGeneric"\n{{\n\t{_BASE}\n\t"$softedges" "1"\n}}\n',
 }
 
 
@@ -107,6 +143,9 @@ def _hall_map(name: str, wall: str, mat: str = MAT_OPAQUE, offset=(0, 0, 0)) -> 
         solids = [m.box(o((776, 176, -16)), o((792, 288, 144)), mat)]
     elif wall == "card":
         solids = [m.box(o((776, 176, -16)), o((792, 336, 144)), MAT_NODRAW, face_materials={"west": mat})]
+    elif wall == "card_pair":
+        solids = [m.box(o((776, 176, -16)), o((792, 336, 144)), MAT_NODRAW, face_materials={"west": mat}),
+                  m.box(o((984, 176, -16)), o((1000, 336, 144)), MAT_NODRAW, face_materials={"east": mat})]
     elif wall == "slanted":
         corners = [(x, y, z) for (x, y) in ((770, 176), (786, 176), (798, 336), (782, 336)) for z in (-16, 144)]
         solids = [m.convex([o(c) for c in corners], mat)]
@@ -116,7 +155,8 @@ def _hall_map(name: str, wall: str, mat: str = MAT_OPAQUE, offset=(0, 0, 0)) -> 
     return m
 
 
-def _valley_map(name: str, ridge_z: float, mat: str = MAT_OPAQUE, sewn: bool = False) -> vmfgen.Map:
+def _valley_map(name: str, ridge_z: float, mat: str = MAT_OPAQUE, sewn: bool = False,
+                step: float = 0.0) -> vmfgen.Map:
     m = vmfgen.Map(name=name, description=f"vvis -occluders fixture: two valleys, displacement ridge at z {ridge_z:g}")
     m.room((0, 0, -128), (2048, 512, 1024), wall=128)
     m.box((0, 0, -128), (512, 512, 0))                      # valley A floor
@@ -128,10 +168,13 @@ def _valley_map(name: str, ridge_z: float, mat: str = MAT_OPAQUE, sewn: bool = F
     ramp += list(reversed(ramp[:7]))
     assert len(ramp) == 17
     spans = [(-64, 256), (256, 576)] if sewn else [(-64, 576)]
-    for y0, y1 in spans:
+    for i, (y0, y1) in enumerate(spans):
         hill = m.box((448, y0, -144), (1600, y1, -128))
         # heights depend on u (along x) only, so both halves agree along the shared edge y 256
-        m.displace(hill, "top", power=4, heights=lambda u, v: ramp[round(u * 16)] - base_z, material=mat)
+        # (unless step lifts the second, north half)
+        lift = step if i == 1 else 0.0
+        m.displace(hill, "top", power=4, heights=lambda u, v, lift=lift: ramp[round(u * 16)] - base_z + lift,
+                   material=mat)
     m.entity("info_player_start", origin=(256, 256, 8))
     m.marker((1792, 256, 8))
     return m
@@ -164,7 +207,20 @@ FIXTURES = [
      _pak("occtest/nodraw")),
     ("hall_detail_water", lambda: _hall_map("hall_detail_water", "closed", "OCCTEST/WATER"), HALL_FAR, False,
      _pak("occtest/water")),
+    ("hall_detail_alpha", lambda: _hall_map("hall_detail_alpha", "closed", "OCCTEST/ALPHA_HALF"), HALL_FAR, False,
+     _pak("occtest/alpha_half")),
+    ("hall_detail_patch_glass", lambda: _hall_map("hall_detail_patch_glass", "closed", "OCCTEST/PATCH_GLASS"),
+     HALL_FAR, False, _pak("occtest/patch_glass", "occtest/patch_glass_base")),
+    ("hall_detail_patch_opaque", lambda: _hall_map("hall_detail_patch_opaque", "closed", "OCCTEST/PATCH_OPAQUE"),
+     HALL_FAR, True, _pak("occtest/patch_opaque", "occtest/opaque_base")),
+    ("hall_detail_alphafade", lambda: _hall_map("hall_detail_alphafade", "closed", "OCCTEST/ALPHAFADE"), HALL_FAR,
+     False, _pak("occtest/alphafade")),
+    ("hall_detail_depthblend", lambda: _hall_map("hall_detail_depthblend", "closed", "OCCTEST/DEPTHBLEND"),
+     HALL_FAR, False, _pak("occtest/depthblend")),
+    ("hall_detail_softedges", lambda: _hall_map("hall_detail_softedges", "closed", "OCCTEST/SOFTEDGES"),
+     HALL_FAR, False, _pak("occtest/softedges")),
     ("hall_card_oneside", lambda: _hall_map("hall_card_oneside", "card"), HALL_FAR, False, {}),
+    ("hall_card_pair", lambda: _hall_map("hall_card_pair", "card_pair"), HALL_FAR, True, {}),
     ("hall_card_nocull", lambda: _hall_map("hall_card_nocull", "card", "OCCTEST/NOCULL"), HALL_FAR, True,
      _pak("occtest/nocull")),
     ("hall_slanted_far", lambda: _hall_map("hall_slanted_far", "slanted", offset=FAR_OFFSET), HALL_FAR_OFFSET, True,
@@ -174,6 +230,8 @@ FIXTURES = [
     ("valley_disp_glass", lambda: _valley_map("valley_disp_glass", 1112, "OCCTEST/BLEND_GLASS"), VALLEY_FAR, False,
      _pak("occtest/blend_glass")),
     ("valley_disp_sewn", lambda: _valley_map("valley_disp_sewn", 1112, sewn=True), VALLEY_FAR, True, {}),
+    ("valley_disp_step", lambda: _valley_map("valley_disp_step", 1112, sewn=True, step=0.02), VALLEY_FAR, False,
+     {}),
 ]
 
 

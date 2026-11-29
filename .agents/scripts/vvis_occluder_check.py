@@ -109,6 +109,18 @@ OPAQUE_SHADERS = {"lightmappedgeneric", "worldvertextransition", "lightmapped_4w
 SHADER_SUFFIXES = ("_hdr_dx9", "_dx9", "_dx8", "_dx6")
 
 
+def vmt_path(name):
+    """The file of a material name or a patch's include: slashes made '/', leading slashes, an
+    optional "materials/" and a trailing ".vmt" (case ignored) dropped, then "materials/" and
+    ".vmt" put back. vvis does the same (occluders.cpp VmtPath)."""
+    s = name.replace("\\", "/").lstrip("/")
+    if s.lower().startswith("materials/"):
+        s = s[10:]
+    if s.lower().endswith(".vmt"):
+        s = s[:-4]
+    return f"materials/{s}.vmt"
+
+
 def _num(v):
     try:
         return float(str(v).strip().split()[0])
@@ -146,8 +158,8 @@ class Materials:
         except OSError:
             return None
 
-    def _load(self, rel, depth, facts):
-        data = self.read(rel)
+    def _load(self, name, depth, facts):
+        data = self.read(vmt_path(name))
         if data is None:
             return False
         text = data.decode("utf-8-sig", errors="replace")
@@ -170,15 +182,19 @@ class Materials:
     def _scan(self, items, facts, in_proxies):
         for k, v in items:
             kl = k.lower()
+            # the proxy rule (vvis's ScanKeys applies the same one): anywhere under a Proxies
+            # block, a key (a block or a value) whose name contains "alpha", or a value that
+            # contains "alpha" or "$translucent" (case ignored), is a proxy that can make the
+            # surface see-through at run time
+            if in_proxies and "alpha" in kl:
+                facts["why"].append(f"proxy key {k}")
             if isinstance(v, list):
                 self._scan(v, facts, in_proxies or kl == "proxies")
-                if in_proxies and "alpha" in kl:
-                    facts["why"].append(f"proxy {k}")
                 continue
             vl = v.strip().lower()
             if in_proxies:
-                if vl in ("$alpha", "$translucent"):
-                    facts["why"].append(f"a proxy writes {vl}")
+                if "alpha" in vl or "$translucent" in vl:
+                    facts["why"].append(f"a proxy value {vl}")
                 continue
             if kl in VMT_SEE_THROUGH_KEYS and _num(v) != 0:
                 facts["why"].append(kl)
@@ -191,10 +207,7 @@ class Materials:
         key = name.lower().replace("\\", "/")
         if key not in self.cache:
             facts = {"shader": "", "why": [], "nocull": False}
-            rel = key if key.startswith("materials/") else f"materials/{key}"
-            if not rel.endswith(".vmt"):
-                rel += ".vmt"
-            facts["found"] = self._load(rel, 0, facts)
+            facts["found"] = self._load(key, 0, facts)
             self.cache[key] = facts
         return self.cache[key]
 
@@ -469,12 +482,21 @@ def read_dump(listpath):
 
 def build_occluders(bsp, mats):
     """This script's occluders over the world model's faces: (tris, front normals, two-sided
-    flags, {face: (kind, reason, material)})."""
+    flags, {face: (kind, reason, material)}). A planar face counts only when some leaf with a
+    cluster that is not solid lists it (what the engine draws; vvis applies the same filter), so
+    an undrawn face cannot block here and hide a clear line. Displacements are in no leaf's list
+    and are all taken."""
     tris, nrms, two, verdict = [], [], [], {}
+    in_leaf = set()
+    for lf in bsp.leafs:
+        if lf[1] >= 0 and not lf[0] & CONTENTS_SOLID:
+            in_leaf.update(bsp.leaffaces[lf[6]:lf[6] + lf[7]])
     m0 = bsp.models[0]
     for fi in range(m0[10], min(m0[10] + m0[11], len(bsp.faces))):
         f = bsp.faces[fi]
         if f[4] < 3:
+            continue
+        if f[6] < 0 and fi not in in_leaf:
             continue
         name, flags = bsp.face_material(fi)
         kind, why = mats.classify(name, flags)
@@ -593,7 +615,11 @@ def main():
 
     mats = Materials(occ.pak, args.game)
     tris, nrms, two, verdict = build_occluders(occ, mats)
-    dump_faces, dump_disps = read_dump(args.occluders)
+    try:
+        dump_faces, dump_disps = read_dump(args.occluders)
+    except (OSError, ValueError, IndexError) as e:
+        print(f"error: occluder dump {args.occluders}: {e}", file=sys.stderr)
+        return 2
     fails, (planar_unused, disp_unused) = compare_with_dump(occ, verdict, dump_faces, dump_disps)
     nop = sum(1 for k, _w, _n in verdict.values() if k is not None)
     print(f"{len(tris)} occluder triangles ({int(two.sum())} two-sided) from {nop} opaque world faces "
@@ -613,7 +639,12 @@ def main():
         if lf[1] >= 0 and not lf[0] & CONTENTS_SOLID:
             leaves_of.setdefault(lf[1], []).append(li)
     portals_of = {}
-    for c0, c1, pts in read_prt(prt):
+    try:
+        prt_portals = read_prt(prt)
+    except (OSError, ValueError, IndexError) as e:
+        print(f"error: portal file {prt}: {e}", file=sys.stderr)
+        return 2
+    for c0, c1, pts in prt_portals:
         portals_of.setdefault(c0, []).append(pts)
         portals_of.setdefault(c1, []).append(pts)
 

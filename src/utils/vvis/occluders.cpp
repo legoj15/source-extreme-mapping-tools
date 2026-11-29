@@ -131,8 +131,14 @@ const double EPS_COVER = 0.1;  // an outline edge must stay this far from C
 // rounding of the plane itself. A face farther off is not a flat face with
 // rounded vertices, and the slab test (see the header) is not used on it.
 const double EPS_SLAB_MAX = 0.004;
-const double EPS_BOUNDS = 2e-3; // slack of the bounds pre-check only (a reject
-                               // test: slack there never decides a block)
+// Slack of the bounds pre-check: C may reach this far past the component's
+// bounding box. That can decide a block: a flush wall's C ends on the hall's
+// walls, where rounding may put it a hair past the wall's own bounds. It stays
+// sound because the only outline edges the cover test skips lie exactly on or
+// outside the leaf region (no tolerance there), so a part of C past the bounds
+// either comes within EPS_COVER of a counted edge (no block) or lies past a
+// skipped one, outside the leaf, where no sight line runs.
+const double EPS_BOUNDS = 2e-3;
 const double EPS_H = 0.1;      // displacement height margin
 const double EPS_LATERAL = 0.01; // largest sideways move of a displacement vertex
 // (no sewing tolerance: two displacements count as one surface only where the
@@ -444,16 +450,20 @@ bool KeyOn(KeyValues *k) { return k->GetFloat((const char *)NULL, 0.0f) != 0.0f;
 void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
   for (KeyValues *k = kv->GetFirstSubKey(); k; k = k->GetNextKey()) {
     const char *name = k->GetName();
+    // The proxy rule (vvis_occluder_check.py applies the same one): anywhere
+    // under a Proxies block, a key (a block or a value) whose name contains
+    // "alpha", or a value that contains "alpha" or "$translucent" (case
+    // ignored), marks a proxy that can make the surface see-through at run
+    // time (AlphaFade, a fade with resultVar $alpha, ...).
+    if (inProxies && Q_stristr(name, "alpha"))
+      f.alphaProxy = true;
     if (k->GetFirstSubKey()) {
       ScanKeys(k, f, inProxies || !Q_stricmp(name, "Proxies"));
       continue;
     }
     if (inProxies) {
-      // a proxy that writes $alpha or $translucent (AlphaFade, a fade with
-      // resultvar $alpha, ...) can make the surface see-through at run time
       const char *val = k->GetString((const char *)NULL, "");
-      if (Q_stristr(name, "alpha") || Q_stristr(val, "alpha") ||
-          Q_stristr(val, "$translucent"))
+      if (Q_stristr(val, "alpha") || Q_stristr(val, "$translucent"))
         f.alphaProxy = true;
       continue;
     }
@@ -505,12 +515,32 @@ void ScanKeys(KeyValues *kv, MatFacts &f, bool inProxies) {
   }
 }
 
-// Reads materials/<name>.vmt into f. False when it (or an include) is
-// missing or does not parse; f.read says the same.
+// The file of a material name or a patch's include: slashes made '/', leading
+// slashes, an optional "materials/" and a trailing ".vmt" (case ignored)
+// dropped, then "materials/" and ".vmt" put back. vvis_occluder_check.py's
+// vmt_path does the same.
+void VmtPath(const char *pszName, char *out, int outSize) {
+  char tmp[MAX_PATH];
+  Q_strncpy(tmp, pszName, sizeof(tmp));
+  Q_FixSlashes(tmp, '/');
+  const char *p = tmp;
+  while (*p == '/')
+    p++;
+  if (!Q_strnicmp(p, "materials/", 10))
+    p += 10;
+  char name[MAX_PATH];
+  Q_strncpy(name, p, sizeof(name));
+  int len = Q_strlen(name);
+  if (len >= 4 && !Q_stricmp(name + len - 4, ".vmt"))
+    name[len - 4] = 0;
+  Q_snprintf(out, outSize, "materials/%s.vmt", name);
+}
+
+// Reads the material's file (VmtPath) into f. False when it (or an include)
+// is missing or does not parse; f.read says the same.
 bool ReadVmt(const char *pszName, int depth, MatFacts &f) {
   char path[MAX_PATH];
-  Q_snprintf(path, sizeof(path), "materials/%s.vmt", pszName);
-  Q_FixSlashes(path, '/');
+  VmtPath(pszName, path, sizeof(path));
   CUtlBuffer buf(0, 0, CUtlBuffer::TEXT_BUFFER);
   if (!ReadVmtFile(path, buf))
     return f.read = false;
@@ -521,14 +551,8 @@ bool ReadVmt(const char *pszName, int depth, MatFacts &f) {
     if (!Q_stricmp(shader, "patch")) {
       const char *inc = kv->GetString("include", "");
       ok = false;
-      if (inc[0] && depth < 4) {
-        const char *p = inc;
-        if (!Q_strnicmp(p, "materials/", 10) || !Q_strnicmp(p, "materials\\", 10))
-          p += 10;
-        char stripped[MAX_PATH];
-        Q_StripExtension(p, stripped, sizeof(stripped));
-        ok = ReadVmt(stripped, depth + 1, f);
-      }
+      if (inc[0] && depth < 4)
+        ok = ReadVmt(inc, depth + 1, f);
       ScanKeys(kv, f, false); // insert / replace blocks
     } else {
       Q_strncpy(f.shader, shader, sizeof(f.shader));
@@ -1357,7 +1381,7 @@ void Occluders_Init(const char *dumpPath) {
   s_Removed.clear();
   s_Disps.clear();
   s_Groups.clear();
-  s_nPlanarFaces = s_nTwoSided = s_nDispUsed = 0;
+  s_nPlanarFaces = s_nTwoSided = s_nDispUsed = s_nUnusable = 0;
 
   int maxCluster = -1;
   for (int i = 0; i < numleafs; i++)
