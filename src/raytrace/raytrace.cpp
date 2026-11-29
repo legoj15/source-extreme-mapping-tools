@@ -337,6 +337,11 @@ void RayTracingEnvironment::Trace4Rays(
   int32 mailboxids[MAILBOX_HASH_SIZE]; // used to avoid redundant triangle tests
   memset(mailboxids, 0xff, sizeof(mailboxids)); // !!speed!! keep around?
 
+  // the transparent triangles this call has already handed to pCallback: exact,
+  // where the mailbox is lossy (#172). Starts in this frame, grows on the heap
+  // for a ray through more than 128 of them.
+  CUtlVectorFixedGrowable<int32, 128> transparentCounted;
+
   int front_idx[3], back_idx[3]; // based on ray direction, whether to
                                  // visit left or right node first
 
@@ -487,6 +492,19 @@ void RayTracingEnvironment::Trace4Rays(
           // if the triangle is transparent
           if (tri->m_nFlags & FCACHETRI_TRANSPARENT) {
             if (pCallback) {
+              // A ray takes a transparent triangle's alpha once. The mailbox
+              // above is a 256-slot table that forgets a triangle when another
+              // one with the same low bits comes along, and a triangle that
+              // stands in two kd-tree leaves is then tested again: its alpha
+              // went in twice and transparent prop textures cast shadows that
+              // were too dark (#172). Which of the four rays hit the triangle
+              // does not depend on the leaf it is reached from, and a later
+              // visit can only see fewer of them (HitDistance only shrinks), so
+              // a triangle that already reached the callback is skipped whole.
+              if (transparentCounted.Find(tnum) != -1)
+                continue;
+              transparentCounted.AddToTail(tnum);
+
               // assuming a triangle indexed as v0, v1, v2
               // the projected edge equations are set up such that the vert
               // opposite the first equation is v2, and the vert opposite the
