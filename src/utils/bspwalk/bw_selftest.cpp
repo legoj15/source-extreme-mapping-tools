@@ -1315,6 +1315,11 @@ static void TestVis()
 			sheet.mins = DMin( sheet.mins, v );
 			sheet.maxs = DMax( sheet.maxs, v );
 		}
+		// the unchecked clip must still build the far part, or the refusal below tests nothing
+		EyePiece rawPart;
+		const bool rawBuilt = EyePolyClip( sheet, dvec3( 0, 0, -1 ), -111.9999, rawPart );
+		Check( rawBuilt && rawPart.mins.x < sheet.mins.x - 1e-3, "the 6u sheet clipped at z 111.9999 without the box check builds a part reaching x %.2f, past the piece's %.2f",
+			   rawBuilt ? rawPart.mins.x : 0.0, sheet.mins.x );
 		EyePiece sheetPart;
 		const bool refused = !EyePolyClipWithin( sheet, dvec3( 0, 0, -1 ), -111.9999, sheetPart );
 		Check( refused, "the 6u sheet clipped at z 111.9999: the part %.2f..%.2fu in x is outside the piece's box (%.2f..%.2f), so it is refused",
