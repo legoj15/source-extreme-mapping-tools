@@ -353,6 +353,8 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
     src = vmf.with_suffix(".bsp")
     if proc.returncode != 0 or not src.is_file() or not src.with_suffix(".prt").is_file():
         raise RunError(f"{VBSP_NAME} exited {describe_exit(proc.returncode)} without a BSP and portal file")
+    if fx.post:
+        fx.post(src)
     if pak:
         add_pak(src, pak)
     runs = {}

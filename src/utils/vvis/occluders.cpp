@@ -52,19 +52,26 @@
 // a detail wall built flush against the hall's structural walls block).
 //
 // Faces are not exactly flat: their vertices are float32, so they sit up to
-// about 1e-3 off their plane. So "the plane" above is the slab |dist| <= delta
-// that the component's vertices span (delta 0 when they all lie on it): S and
-// W must clear the slab in front, T behind; C is the projection of the
+// about 1e-3 off their plane, and VBSP writes some up to 0.25 off (vertices
+// welded or snapped after the plane was fixed). So "the plane" above is the
+// slab |dist| <= delta around the middle plane of the range that the
+// component's vertices span (delta 0 when they all lie on one plane): S and W
+// must clear the slab in front, T behind; C is the projection of the
 // segments' part inside the slab (CrossSection over the slab), and the leaf
 // region is the projection of the leaf's slab part (each bounding line moved
 // out by delta times how far the leaf plane tilts toward P). The faces of a
 // component lie in the slab and meet along exactly shared edges, so over the
 // inside of its outline they form one continuous surface that separates the
 // slab's front from its back; a line that passes through the slab with its
-// whole passage over that inside meets the surface, from its front. Two
-// conditions keep that true and are checked per face when the faces are read:
-// the face lies within EPS_SLAB_MAX of its plane (rounding, not a bent face),
-// and every triangle of its fan faces the plane's way (no fold).
+// whole passage over that inside meets the surface, from its front. That holds
+// for any thickness, and for any way the engine splits a face into triangles
+// (every triangle of a fan that turns one way covers the projected polygon
+// exactly): the surface is some graph over the polygon inside the slab, and
+// the line goes from above it to below it. Two conditions keep that true and
+// are checked per face when the faces are read: the face lies within
+// EPS_SLAB_MAX of its plane (a thicker slab would be too coarse to prove
+// anything, and a face that far off is not flat), and every triangle of its
+// fan faces the plane's way (no fold: the projection is one-to-one).
 //
 // Displacements (heightfields). A displacement whose vertices move only along
 // its base face's normal ("up") is a surface over its base quad; a group of
@@ -124,13 +131,18 @@ namespace {
 
 const double EPS_SIDE = 0.05;  // a window must clear an occluder plane by this
 const double EPS_COVER = 0.1;  // an outline edge must stay this far from C
-// A face counts only when its vertices lie within this of its plane. The
-// tools' coordinates stay within +-16384, where float32 spacing is at most
-// 2^-9 (0.00195), so a vertex rounded to float32 is at most about 0.001 per
-// axis, 0.0017 in all, off the true plane; twice that leaves room for the
-// rounding of the plane itself. A face farther off is not a flat face with
-// rounded vertices, and the slab test (see the header) is not used on it.
-const double EPS_SLAB_MAX = 0.004;
+// A face counts only when its vertices lie within this of the plane it names.
+// float32 vertices within +-16384 are at most about 0.002 off a true plane
+// (spacing 2^-9), but VBSP also writes faces whose vertices were welded or
+// snapped after the plane was fixed: up to 0.25 off (measured on
+// d1_trainstation_02_hrcs, d2_coast_11; 0.18 and 0.12 on d1_trainstation_03
+// and fightspace3). The slab test (see the header) takes the component's real
+// thickness, so such faces are usable; EPS_SLAB_MAX only keeps out a face that
+// is not flat at all, which a slab that thick would not make useful.
+const double EPS_SLAB_MAX = 0.5;
+// Faces off their plane by more than this are counted in the log line (the
+// slab path was meant for rounding alone before they were recovered).
+const double EPS_ROUNDING = 0.004;
 // Slack of the bounds pre-check: C may reach this far past the component's
 // bounding box. That can decide a block: a flush wall's C ends on the hall's
 // walls, where rounding may put it a hair past the wall's own bounds. It stays
@@ -576,8 +588,9 @@ struct FaceInst {
 };
 
 struct Comp {
-  Frame f;
-  double delta;       // largest distance of a face vertex from the plane
+  Frame f;            // the slab's middle plane: f.d and f.o are shifted by the mid of dlo..dhi
+  double dlo, dhi;    // the range of the vertices' distances from the planenum plane (build only)
+  double delta;       // half the slab's thickness: largest distance of a vertex from f's plane
   double bb3[6];      // 3D bounds of its faces
   double bb2[4];      // 2D bounds
   std::vector<V2> seg; // outline: pairs of points, the component on the left
@@ -586,8 +599,8 @@ struct Comp {
 };
 
 // The half-thickness of the slab a component is tested over: the largest
-// distance of one of its vertices from its plane, padded; 0 when every vertex
-// lies exactly on it.
+// distance of one of its vertices from the slab's middle plane, padded; 0 when
+// every vertex lies exactly on it.
 double SlabDelta(const Comp &c) { return c.delta > 0 ? c.delta + 1e-6 : 0.0; }
 
 // A component as one cluster sees it: the cluster's leaf clipped to the
@@ -746,6 +759,8 @@ void BuildPlaneComponents(const std::vector<FaceInst> &all,
       Comp &c = s_Comps.back();
       c.f = fr;
       c.delta = 0;
+      c.dlo = 1e300;
+      c.dhi = -1e300;
       for (int a = 0; a < 3; a++) {
         c.bb3[a] = 1e300;
         c.bb3[a + 3] = -1e300;
@@ -765,7 +780,9 @@ void BuildPlaneComponents(const std::vector<FaceInst> &all,
         c.seg.push_back(polys[k][(e + 1) % n]);
       }
       const V3 &p = pts3[k][e];
-      c.delta = std::max(c.delta, std::fabs(fr.Dist(p)));
+      double dist = fr.Dist(p);
+      c.dlo = std::min(c.dlo, dist);
+      c.dhi = std::max(c.dhi, dist);
       double q[3] = {p.x, p.y, p.z};
       for (int a = 0; a < 3; a++) {
         c.bb3[a] = std::min(c.bb3[a], q[a]);
@@ -777,6 +794,14 @@ void BuildPlaneComponents(const std::vector<FaceInst> &all,
     Comp &c = s_Comps[rc.second];
     c.polyStart.push_back((int)c.poly.size());
     Bounds2(c.poly, c.bb2);
+    // The slab runs from the lowest to the highest vertex of the component:
+    // centre the plane in it, so a component that lies all on one side of the
+    // planenum plane (VBSP's welded vertices) is half as thick as it is far
+    // off. The 2D basis is unchanged (u and v are along the plane).
+    double mid = 0.5 * (c.dlo + c.dhi);
+    c.f.d += mid;
+    c.f.o = c.f.o + c.f.n * mid;
+    c.delta = 0.5 * (c.dhi - c.dlo);
   }
 }
 
@@ -1367,7 +1392,8 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
 
 // ---------------------------------------------------------------------------
 
-int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0, s_nUnusable = 0;
+int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0, s_nUnusable = 0, s_nOffPlane = 0;
+double s_maxOffPlane = 0;
 
 } // namespace
 
@@ -1381,7 +1407,8 @@ void Occluders_Init(const char *dumpPath) {
   s_Removed.clear();
   s_Disps.clear();
   s_Groups.clear();
-  s_nPlanarFaces = s_nTwoSided = s_nDispUsed = s_nUnusable = 0;
+  s_nPlanarFaces = s_nTwoSided = s_nDispUsed = s_nUnusable = s_nOffPlane = 0;
+  s_maxOffPlane = 0;
 
   int maxCluster = -1;
   for (int i = 0; i < numleafs; i++)
@@ -1479,8 +1506,12 @@ void Occluders_Init(const char *dumpPath) {
     // vertices along edges where it fixes T-junctions) covers nothing and
     // turns no way; it is allowed.
     bool usable = true;
-    for (const V3 &p : a.pts)
-      usable = usable && std::fabs(Dot(p, a.n) - a.d) <= EPS_SLAB_MAX;
+    double off = 0;
+    for (const V3 &p : a.pts) {
+      double dist = std::fabs(Dot(p, a.n) - a.d);
+      off = std::max(off, dist);
+      usable = usable && dist <= EPS_SLAB_MAX;
+    }
     int pos = 0, neg = 0;
     for (size_t k = 1; usable && k + 1 < a.pts.size(); k++) {
       double t = Dot(Cross(a.pts[k] - a.pts[0], a.pts[k + 1] - a.pts[0]), a.n);
@@ -1493,6 +1524,10 @@ void Occluders_Init(const char *dumpPath) {
       continue;
     }
     s_nPlanarFaces++;
+    if (off > EPS_ROUNDING) {
+      s_nOffPlane++;
+      s_maxOffPlane = std::max(s_maxOffPlane, off);
+    }
     faceInsts[fi].push_back((int)insts.size());
     insts.push_back(a);
     if (cls == OCC_TWO_SIDED) {
@@ -1801,12 +1836,14 @@ void Occluders_Init(const char *dumpPath) {
     }
   }
 
-  Msg("Occluders: %d drawn opaque faces (%d two-sided) in %d coplanar groups "
+  Msg("Occluders: %d drawn opaque faces (%d two-sided, %d more than %.3f off "
+      "their plane, up to %.3f) in %d coplanar groups "
       "(%lld forward and %lld reverse cluster uses), %d more not flat enough; "
       "%d of %d displacements in "
       "%d sewn groups (%.1fs)\n",
-      s_nPlanarFaces, s_nTwoSided, (int)s_Comps.size(), nFwd, nRev, s_nUnusable,
-      s_nDispUsed, nDispFaces, (int)s_Groups.size(), Plat_FloatTime() - t0);
+      s_nPlanarFaces, s_nTwoSided, s_nOffPlane, EPS_ROUNDING, s_maxOffPlane,
+      (int)s_Comps.size(), nFwd, nRev, s_nUnusable, s_nDispUsed, nDispFaces,
+      (int)s_Groups.size(), Plat_FloatTime() - t0);
 
   if (dumpPath && dumpPath[0]) {
     FILE *fp = fopen(dumpPath, "w");

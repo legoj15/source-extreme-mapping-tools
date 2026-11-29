@@ -58,6 +58,10 @@ chain.  Each fixture is built so that the answer is known by construction:
                       makes both cards face B, and the pair is kept: that is what this pins.
   hall_card_nocull    the same card in occtest/nocull ($nocull, pak): drawn from both sides, so it
                       blocks from room B too: REMOVED.
+  hall_detail_offplane the closed wall after the compile with one corner of its near face (the one
+                      at x 776, y 320, z 128) moved 0.2 units off the face's plane, the way VBSP's
+                      welding leaves faces up to 0.25 off: the face is a skew quad, and the test
+                      runs over a slab of its real thickness.  REMOVED.
   hall_slanted_far    the whole hall map moved to x, y 12288.. (float32 vertices there are rounded
                       to 1/1024), with the closed wall slanted (it runs 12 units further east at
                       its north end): its faces are off their planes by rounding, so the test runs
@@ -96,6 +100,7 @@ map with another material in its pakfile, to pin the checker's own see-through r
 """
 from __future__ import annotations
 
+import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -211,6 +216,48 @@ FAR_OFFSET = (12288, 12288, 0)
 HALL_FAR_OFFSET = [tuple(p[k] + FAR_OFFSET[k] for k in range(3)) for p in HALL_FAR]
 VALLEY_FAR = [(256, 256, 64), (1792, 256, 64)]
 
+def _lump(data: bytes, index: int):
+    ofs, length = struct.unpack_from("<ii", data, 8 + 16 * index)
+    return ofs, length
+
+
+def nudge_wall_corner(bsp: Path, dx: float = 0.2) -> None:
+    """Moves the vertex at the north-top corner (largest y, then z) of the near face of the closed
+    wall (the world face on the plane x = 776 facing -x) by dx along +x, in the BSP file's vertex
+    lump.  The vertex lies on the hall's north wall and ceiling too, but moving it along x keeps it on
+    both planes, so only the wall's face goes off its plane (the corner is 0.2 off, three corners on
+    it)."""
+    data = bytearray(bsp.read_bytes())
+    p_ofs, _ = _lump(data, 1)
+    v_ofs, _ = _lump(data, 3)
+    f_ofs, _ = _lump(data, 7)
+    e_ofs, _ = _lump(data, 12)
+    se_ofs, _ = _lump(data, 13)
+    m_ofs, _ = _lump(data, 14)
+    first, count = struct.unpack_from("<2i", data, m_ofs + 40)
+    corner = None
+    for fi in range(first, first + count):
+        planenum, = struct.unpack_from("<H", data, f_ofs + 56 * fi)
+        nx, ny, nz, dist = struct.unpack_from("<4f", data, p_ofs + 20 * planenum)
+        if (nx, ny, nz) != (-1.0, 0.0, 0.0) or abs(dist + 776.0) > 1e-3:
+            continue
+        firstedge, numedges = struct.unpack_from("<ih", data, f_ofs + 56 * fi + 4)
+        verts = []
+        for k in range(numedges):
+            se, = struct.unpack_from("<i", data, se_ofs + 4 * (firstedge + k))
+            v0, v1 = struct.unpack_from("<2H", data, e_ofs + 4 * abs(se))
+            vi = v0 if se >= 0 else v1
+            verts.append((struct.unpack_from("<3f", data, v_ofs + 12 * vi), vi))
+        best = max(verts, key=lambda t: (t[0][1], t[0][2]))
+        if corner is None or (best[0][1], best[0][2]) > (corner[0][1], corner[0][2]):
+            corner = best
+    if corner is None:
+        raise RuntimeError("no world face on the plane x = 776 facing -x: the fixture is broken")
+    (x, y, z), vi = corner
+    struct.pack_into("<3f", data, v_ofs + 12 * vi, x + dx, y, z)
+    bsp.write_bytes(bytes(data))
+
+
 @dataclass
 class Fixture:
     name: str
@@ -229,6 +276,7 @@ class Fixture:
     visible: bool = True            # a kept pair a straight line connects, which the checker must find
                                     # (--kept); False where the pair is kept only because a slit is too
                                     # thin to prove (valley_disp_step)
+    post: "Callable[[Path], None] | None" = None   # edits the compiled BSP before anything else uses it
 
 
 # name, wall builder, far points, removed by -occluders, pak files, ...
@@ -267,6 +315,8 @@ FIXTURES = [
     Fixture("hall_card_pair", lambda: _hall_map("hall_card_pair", "card_pair"), HALL_FAR, True),
     Fixture("hall_card_nocull", lambda: _hall_map("hall_card_nocull", "card", "OCCTEST/NOCULL"), HALL_FAR, True,
             _pak("occtest/nocull")),
+    Fixture("hall_detail_offplane", lambda: _hall_map("hall_detail_offplane", "closed"), HALL_FAR, True,
+            post=nudge_wall_corner),
     Fixture("hall_slanted_far", lambda: _hall_map("hall_slanted_far", "slanted", offset=FAR_OFFSET),
             HALL_FAR_OFFSET, True),
     Fixture("valley_disp_hill", lambda: _valley_map("valley_disp_hill", 1112), VALLEY_FAR, True),
