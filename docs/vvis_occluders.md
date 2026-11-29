@@ -167,3 +167,16 @@ On the coast the final build costs about twice master's and removes the same fiv
 
 Whether `-occluders` ever becomes the default stays the owner's call; nothing here changes the default (the flag is off, and the lump without it is byte-identical to master's).
 
+### Detail volumes as solid (item 3): measured, not built
+
+The rule would be: a closed convex solid brush with an opaque material on every side blocks, both ways, every line through its inside, so a window pair is dropped when a window lies wholly inside such a brush, or when the cross-section of the windows by one of the brush's planes lies inside the brush's cross-section there (the faces then are not needed for the reverse half, which the face test cannot prove for a window inside or straddling the far face). `.agents/scripts/vvis_occluder_stats.py brushes` counts the most it could act on:
+
+| Map | Solid brushes in air leaves with an opaque material on every non-bevel side | Portals wholly inside one (0.1 margin) | More with a vertex inside one |
+|---|---|---|---|
+| d1_trainstation_03 | 434 of 676 | 0 of 2,499 | 6 |
+| d1_trainstation_02_hrcs | 215 of 853 | 0 of 3,018 | 26 |
+| d2_coast_11 | 223 of 597 | 0 of 3,426 | 3 |
+| fightspace3_unittest | 1,411 of 3,340 | 0 of 4,083 | 23 |
+
+No portal lies wholly inside a brush, and at most 58 portals on four maps touch one, so the rule has nothing to act on here and no map to measure a gain on. The checker could confirm it independently (it blocks only with drawn faces and solid leaves, so every pair the rule dropped would still have to be blocked by the faces; a check of the premise itself would sample segments through each brush the dump names and require the faces to stop them), but the premise is the part the flow cannot prove the way it proves the rest: every part of the brush's boundary that lies in air must be covered by a drawn opaque face (VBSP drops faces hidden by other solid geometry; the planar test never relies on that, it proves coverage from the faces themselves and keeps 0.1 from every outline edge, which the volume rule would not have). Left open on #192 with these numbers.
+
