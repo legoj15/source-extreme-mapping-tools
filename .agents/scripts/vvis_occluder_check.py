@@ -44,10 +44,18 @@ Usage:
   python -I .agents/scripts/vvis_occluder_check.py --base BASE.bsp --occ OCC.bsp \
       --occluders LIST.txt --game GAMEDIR [--prt MAP.prt] [--samples 24] [--seed 1] \
       [--max-pairs N] [--shard K/N] [--json OUT.json]
+  python -I .agents/scripts/vvis_occluder_check.py --base DEFAULT.bsp --occ MERGE.bsp \
+      --game GAMEDIR [--structure-only] [--samples 64] ...
 
   --base       the map vis'd without -occluders
   --occ        the same map vis'd with -occluders (its geometry is used)
-  --occluders  the file vvis -occluderdump wrote on the --occ run (compared only)
+  --occluders  the file vvis -occluderdump wrote on the --occ run (compared only);
+               without it nothing is compared, so any two vis runs of one map can be
+               checked: the pairs --occ drops that --base keeps (#189: --base the
+               default flow, --occ -mergeflow)
+  --structure-only  trace against solid leaves only, no face blocks: what a portal
+               flow (which knows nothing of detail) must keep. A clear segment then
+               means the flow is unsound even where a drawn face happens to hide it
   --game       the game folder vvis ran with (its gameinfo.txt search paths)
   --prt        portal file (default: OCC.bsp with .prt)
   --samples    points per cluster (default 24; segments per pair = samples^2)
@@ -581,7 +589,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", required=True)
     ap.add_argument("--occ", required=True)
-    ap.add_argument("--occluders", required=True)
+    ap.add_argument("--occluders")
+    ap.add_argument("--structure-only", action="store_true")
     ap.add_argument("--game", required=True)
     ap.add_argument("--prt")
     ap.add_argument("--samples", type=int, default=24)
@@ -591,6 +600,8 @@ def main():
                     "(0-based), to run N copies side by side; the N runs together check every pair")
     ap.add_argument("--json")
     args = ap.parse_args()
+    if args.structure_only and args.occluders:
+        ap.error("--structure-only traces no faces, so it cannot be compared with an --occluders dump")
 
     try:
         base = Bsp(args.base)
@@ -612,17 +623,24 @@ def main():
     if args.shard:
         k, n = (int(x) for x in args.shard.split("/"))
         pairs = pairs[k::n]
-    print(f"{len(rows_b)} clusters; {total} pairs removed by -occluders, {len(gained)} gained; "
-          f"checking {len(pairs)}")
+    print(f"{len(rows_b)} clusters; {total} pairs removed by {'-occluders' if args.occluders else '--occ'}, "
+          f"{len(gained)} gained; checking {len(pairs)}")
 
-    mats = Materials(occ.pak, args.game)
-    tris, nrms, two, verdict = build_occluders(occ, mats)
-    try:
-        dump_faces, dump_disps = read_dump(args.occluders)
-    except (OSError, ValueError, IndexError) as e:
-        print(f"error: occluder dump {args.occluders}: {e}", file=sys.stderr)
-        return 2
-    fails, (planar_unused, disp_unused) = compare_with_dump(occ, verdict, dump_faces, dump_disps)
+    if args.structure_only:
+        tris, nrms, two, verdict = np.zeros((0, 3, 3)), np.zeros((0, 3)), np.zeros(0, dtype=bool), {}
+        print("structure only: segments are traced against solid leaves, no face blocks")
+    else:
+        mats = Materials(occ.pak, args.game)
+        tris, nrms, two, verdict = build_occluders(occ, mats)
+    fails, planar_unused, disp_unused = [], 0, 0
+    dump_faces, dump_disps = {}, set()
+    if args.occluders:
+        try:
+            dump_faces, dump_disps = read_dump(args.occluders)
+        except (OSError, ValueError, IndexError) as e:
+            print(f"error: occluder dump {args.occluders}: {e}", file=sys.stderr)
+            return 2
+        fails, (planar_unused, disp_unused) = compare_with_dump(occ, verdict, dump_faces, dump_disps)
     nop = sum(1 for k, _w, _n in verdict.values() if k is not None)
     print(f"{len(tris)} occluder triangles ({int(two.sum())} two-sided) from {nop} opaque world faces "
           f"of {len(verdict)}; vvis used {len(dump_faces)} faces and {len(dump_disps)} displacements")
