@@ -162,7 +162,9 @@ class Materials:
         data = self.read(vmt_path(name))
         if data is None:
             return False
-        text = data.decode("utf-8-sig", errors="replace")
+        # a byte-order mark is kept: vvis reads the VMT with KeyValues, which does not skip one,
+        # so the shader name does not match and the material is not an occluder there either
+        text = data.decode("utf-8", errors="replace")
         kv = gameinfo_search.parse_keyvalues(text)
         root = next(((k, v) for k, v in kv if isinstance(v, list)), None)
         if root is None:
@@ -593,11 +595,11 @@ def main():
     try:
         base = Bsp(args.base)
         occ = Bsp(args.occ)
-    except (OSError, ValueError) as e:
+        rows_b, rows_o = pvs_rows(base.vis_lump()), pvs_rows(occ.vis_lump())
+    except (OSError, ValueError, IndexError, struct.error) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     prt = args.prt or os.path.splitext(args.occ)[0] + ".prt"
-    rows_b, rows_o = pvs_rows(base.vis_lump()), pvs_rows(occ.vis_lump())
     if len(rows_b) != len(rows_o) or not rows_b:
         print("error: the two BSPs have different or no visibility data", file=sys.stderr)
         return 2

@@ -46,7 +46,7 @@ chain.  Each fixture is built so that the answer is known by construction:
                       would drop it.  It does not pin which way a face is drawn: a card is kept
                       whichever way it faces (a line is blocked only when blocked both ways).
   hall_card_pair      two such cards, one at x 776 drawn toward room A (normal -x, the odd plane
-                      of its pair) and one at x 984 drawn toward room B (normal +x, the even
+                      of its pair) and one at x 1000 drawn toward room B (normal +x, the even
                       plane): each room's lines meet a front, so the pair is REMOVED.  Turning
                       every face around leaves the verdict alone (blocked both ways is symmetric),
                       but turning only the faces on odd planes (the first build's dface.side bug)
