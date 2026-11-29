@@ -645,7 +645,8 @@ def _run_pipeline(args, input_path: Path, output_path: Path,
     # sides like any others (its inputs were built long before this), and the
     # drop is only this material rewrite — VBSP then emits no face for them.
     if getattr(args, 'drop_hidden', False) and not args.dry_run:
-        _drop_hidden_sides(root, result)
+        if _drop_hidden_sides(root, result) is None:
+            return 1    # refused: write nothing rather than a map without the drop
 
     # ─── Write ────────────────────────────────────────────────────────────────
     if args.dry_run:
@@ -1122,7 +1123,7 @@ def _apply_vis_debug(root, result: dict) -> Tuple[int, int, int]:
 NODRAW_MATERIAL = 'TOOLS/TOOLSNODRAW'
 
 
-def _drop_hidden_sides(root, result: dict) -> Dict[str, int]:
+def _drop_hidden_sides(root, result: dict) -> Optional[Dict[str, int]]:
     """--drop-hidden (#102): write TOOLS/TOOLSNODRAW on every side the
     visibility check found hidden, so VBSP emits no face for it when the user
     compiles the output. The brush itself stays: collision, the BSP tree and
@@ -1138,7 +1139,8 @@ def _drop_hidden_sides(root, result: dict) -> Dict[str, int]:
     selected; nv_tier_sides splits them per tier for the report. The original
     materials are kept in report_data['pre_vis_debug_materials'] (as --vis-debug
     does), so a side can be restored by hand. Returns how many sides were
-    dropped, per tier."""
+    dropped, per tier, or None when it refuses (a BSP without current side-id
+    lumps): the caller then writes no output."""
     nv_sides = result.get('raw_nv_sides', result.get('never_visible_sides', set()))
     cube_sides = result.get('cubemap_only_sides', set())
     texlight_skip = result.get('texlight_sides', set())
@@ -1162,8 +1164,8 @@ def _drop_hidden_sides(root, result: dict) -> Dict[str, int]:
             or bsp.face_side_ids_version() < 1:
         _log_error("  ERROR: --drop-hidden needs a BSP compiled with "
                    "-emitsideids by a current vbsp_lmo (side-id lumps version 1 "
-                   "or later); nothing was dropped")
-        return {tier: 0 for tier in tier_sides}
+                   "or later); nothing was written")
+        return None
     for holder in _vis_holders(root):
         for solid in holder.get_children_by_name('solid'):
             for side in solid.get_children_by_name('side'):
@@ -2245,7 +2247,7 @@ def _face_tiers(bw: dict) -> Dict[int, str]:
             continue
         try:
             tiers[int(f['face'])] = f.get('tier')
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return tiers
 
@@ -4952,7 +4954,10 @@ def _paint_by_visibility(args, root, bsp_path: Path,
     # displacements, say — stay painted never-visible). The never-visible count
     # then leaves out the dropped ones, which no longer carry the proxy.
     if getattr(args, 'drop_hidden', False):
-        dropped = sum(_drop_hidden_sides(root, vis_result).values())
+        counts = _drop_hidden_sides(root, vis_result)
+        if counts is None:
+            return None     # refused: the caller writes nothing
+        dropped = sum(counts.values())
         never, cube, visible = painted
         painted = (never - dropped, cube, visible)
     return painted

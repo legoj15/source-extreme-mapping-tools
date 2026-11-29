@@ -271,8 +271,8 @@ def test_an_old_side_id_bsp_drops_nothing():
         counts = lmoptimizer._drop_hidden_sides(root, _vis_result(0))
     mats = {int(s.get_property('id')): s.get_property('material')
             for s in root.get_all_recursive('side')}
-    check("side-id lumps older than version 1: nothing is dropped",
-          mats == _ORIGINALS and sum(counts.values()) == 0,
+    check("side-id lumps older than version 1: refused (None), nothing dropped",
+          mats == _ORIGINALS and counts is None,
           f"got {counts}, {mats}")
 
 
