@@ -397,7 +397,7 @@ struct alignas( 64 ) VisCounters
 	int claimedMirrorSweep, claimedMirrorSweepCube, claimedMirrorPicks, claimedMirrorPicksCube;
 	int claimedSolidView, claimedSolidViewCube;
 	int cappedKept;				// faces past the cap kept visible untested (-eyeconfirm 0: nothing to sweep with)
-	long long sweepEyes;		// eyes the candidate sweeps paired
+	long long sweepEyes;		// eyes the candidate sweeps paired, and the kept eyes of the paired runs of a sweep through a capped mirror (some left unpaired by MirrorEyeMayPass)
 	long long fanCheck[2];		// -vischeck with the GPU fan: rays compared, rays the GPU stopped short on
 	double fanShort;			// the largest such shortfall
 	long long sweepListed;		// clear pairs the sweep kernel listed for the CPU re-check (#114)
@@ -5793,6 +5793,7 @@ struct MirrorWindow
 	// real eye p: L(p) = la . p + lb, and L(p) > lt says that corner's projection from p's image onto
 	// the plane lies past edge e by the margin. Why: the comment above MirrorLinSetup.
 	bool lin;
+	double linBound;	// the forms' margins hold for an eye with every coordinate within this (MirrorLinSetup)
 	std::vector<dvec3> la;
 	std::vector<double> lb, lt;
 };
@@ -5834,7 +5835,10 @@ static void MirrorLinSetup( const VisFace &R, double world, MirrorWindow &mw )
 		if ( hc[i] <= 1e-6 * ( 1.0 + Mc ) )
 			return;	// a corner on or below the plane: the hull test only
 	}
-	const double W = 3.0 * MAX( world, Mc );	// bounds every coordinate of a sample, an eye and an image
+	// W bounds every coordinate of a sample, an eye and an image when the eye is within MAX(world, Mc);
+	// an eye or box outside that (a tile the cached world did not see) takes the hull test instead
+	mw.linBound = MAX( world, Mc );
+	const double W = 3.0 * mw.linBound;
 	const double margin = MIRROR_TOL + 1e-3 + 1e-12 * ( 1.0 + W ) * ( 1.0 + 2.0 * W / mw.denMin );
 	const dvec3 &n = R.n;
 	for ( size_t e = 0; e < mw.m.size(); e++ )
@@ -5863,6 +5867,11 @@ static void MirrorLinSetup( const VisFace &R, double world, MirrorWindow &mw )
 // window? False only when, for some edge, every corner's form is past it over the whole box.
 static bool MirrorLinBoxMayPass( const MirrorWindow &mw, const double *b )
 {
+	for ( int a = 0; a < 6; a++ )
+	{
+		if ( fabs( b[a] ) > mw.linBound )
+			return true;	// outside the forms' bound: no claim
+	}
 	const size_t nE = mw.m.size();
 	for ( size_t e = 0; e < nE; e++ )
 	{
@@ -5889,6 +5898,8 @@ static bool MirrorLinEyeMayPass( const MirrorWindow &mw, const float *e, size_t 
 {
 	const size_t nE = mw.m.size();
 	const double x = e[0], y = e[1], z = e[2];
+	if ( fabs( x ) > mw.linBound || fabs( y ) > mw.linBound || fabs( z ) > mw.linBound )
+		return true;	// outside the forms' bound: no claim (the caller pairs it)
 	for ( size_t t = 0; t < nE; t++ )
 	{
 		const size_t ed = ( hint + t ) % nE;
@@ -6498,6 +6509,9 @@ static bool MirrorWindowSweep( MirrorRuns &runs, const VisFace &fm, const VisFac
 	double tNow = Plat_FloatTime();
 	st.decideS += tNow - tPart;
 	tPart = tNow;
+	// read without mc.lock: entries are written once, under the lock, before the call that returns them,
+	// and mc.n is only reassigned when the store or run list changes, which is between refinement levels
+	// (never while a level's faces run)
 	const std::vector<int> *counts = front ? &MirrorFrontCountsOf( mc, mirror, runs, fm, R ) : NULL;
 	tNow = Plat_FloatTime();
 	st.frontS += tNow - tPart;
@@ -8951,7 +8965,10 @@ static void RunFacePass()
 		hook = MAX( 0, atoi( env ) );
 	const size_t maxFaces = hook > 0 ? (size_t)hook : (size_t)FACE_BATCH_MAX;
 	s_FaceOnly.clear();
-	if ( const char *env = getenv( "BSPWALK_FACE_ONLY" ) )
+	const char *faceOnly = getenv( "BSPWALK_FACE_ONLY" );
+	if ( faceOnly && *faceOnly && !getenv( "BSPWALK_DEBUG" ) )
+		Error( "bspwalk: BSPWALK_FACE_ONLY is set: it leaves every other face's tier untested; set BSPWALK_DEBUG=1 as well to measure with it, or unset it\n" );
+	if ( const char *env = faceOnly )
 	{
 		for ( const char *c = env; *c; )
 		{
