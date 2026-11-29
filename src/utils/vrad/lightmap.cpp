@@ -658,7 +658,9 @@ void DumpFaces(lightinfo_t *pLightInfo, int ndxFace) {
 
   if (!out) {
     // open the file
-    out = g_pFileSystem->Open("face.txt", "w");
+    char path[MAX_PATH];
+    DumpFilePath("face.txt", path, sizeof(path));
+    out = g_pFileSystem->Open(path, "w");
     if (!out)
       return;
   }

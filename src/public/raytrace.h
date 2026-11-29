@@ -199,6 +199,7 @@ struct RayTracingSingleResult
 	int32 HitID;											// -1=no hit. otherwise, triangle index
 	float HitDistance;										// distance to intersection
 	float ray_length;										// leng of initial ray
+	float coverage;											// the coverage the stream's callback gathered along the ray (0 without one)
 };
 
 struct RayTracingResult
@@ -228,6 +229,8 @@ enum RayTraceLightingMode_t {
 };
 
 
+class IStreamTransparentCallback;
+
 class RayStream
 {
 	friend class RayTracingEnvironment;
@@ -235,9 +238,12 @@ class RayStream
 	RayTracingSingleResult *PendingStreamOutputs[8][4];
 	int n_in_stream[8];
 	FourRays PendingRays[8];
+	IStreamTransparentCallback *m_pCallback;
 
 public:
-	RayStream(void)
+	// pCallback: called at the transparent triangles of every ray of the stream; the coverage it
+	// gathers along each ray ends up in that ray's RayTracingSingleResult::coverage. Not owned.
+	RayStream(IStreamTransparentCallback *pCallback = NULL) : m_pCallback(pCallback)
 	{
 		memset(n_in_stream,0,sizeof(n_in_stream));
 	}
@@ -251,6 +257,16 @@ class ITransparentTriangleCallback
 {
 public:
 	virtual bool VisitTriangle_ShouldContinue( const TriIntersectData_t &triangle, const FourRays &rays, fltx4 *hitMask, fltx4 *b0, fltx4 *b1, fltx4 *b2, int32 hitID ) = 0;
+};
+
+// The callback of a RayStream: the stream calls StartGroup before it traces each group of four
+// rays and reads GetCoverage (per lane) after it. One object serves one stream, not several threads.
+class IStreamTransparentCallback : public ITransparentTriangleCallback
+{
+public:
+	virtual ~IStreamTransparentCallback() {}
+	virtual void StartGroup() = 0;
+	virtual fltx4 GetCoverage() = 0;
 };
 
 class RayTracingEnvironment

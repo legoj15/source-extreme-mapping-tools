@@ -135,11 +135,16 @@ private:
   RayTracingSingleResult *m_pResults;
   int *m_pShooterPatches;
   int *m_pRecieverPatches;
+  // with -textureshadows the stream's rays take the alpha test of the props
+  // (the GPU's TraceBatch always does); declared before the stream that uses it
+  IStreamTransparentCallback *m_pCoverage;
   RayStream m_RayStream;
 };
 
 CTransferMaker::CTransferMaker(transfer_t *all_transfers)
-    : m_AllTransfers(all_transfers), m_nTests(0), m_iThread(0) {
+    : m_AllTransfers(all_transfers), m_nTests(0), m_iThread(0),
+      m_pCoverage(g_bTextureShadows ? CreatePatchVisibilityCoverage() : NULL),
+      m_RayStream(m_pCoverage) {
   m_pResults = (RayTracingSingleResult *)calloc(
       1, MAX_PATCHES * sizeof(RayTracingSingleResult));
   m_pShooterPatches = (int *)calloc(1, MAX_PATCHES * sizeof(int));
@@ -162,6 +167,7 @@ CTransferMaker::CTransferMaker(transfer_t *all_transfers)
 }
 
 CTransferMaker::~CTransferMaker() {
+  delete m_pCoverage;
   free(m_pResults);
   free(m_pShooterPatches);
   free(m_pRecieverPatches);
@@ -191,9 +197,11 @@ void CTransferMaker::Finish() {
 
   for (int i = 0; i < m_nTests; i++) {
     // Visible if: no hit found, or hit is at/beyond endpoint (matching
-    // Reference SDK)
-    if (m_pResults[i].HitID == -1 ||
-        m_pResults[i].HitDistance >= m_pResults[i].ray_length) {
+    // Reference SDK), and with -textureshadows the transparent triangles on
+    // the way have not covered the ray (coverage 1, as on the GPU)
+    if ((m_pResults[i].HitID == -1 ||
+         m_pResults[i].HitDistance >= m_pResults[i].ray_length) &&
+        m_pResults[i].coverage < 1.0f) {
       MakeTransfer(m_pShooterPatches[i], m_pRecieverPatches[i], m_AllTransfers);
     }
   }

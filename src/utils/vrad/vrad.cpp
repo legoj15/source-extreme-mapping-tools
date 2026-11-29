@@ -1254,6 +1254,18 @@ static void FreeTransferLists(void) {
       freedMB / 1024.0, elapsed);
 }
 
+// "<map>_dump" next to the BSP, set in VRAD_LoadBSP when -dump or -dumptrace is
+// given. A debug file opened by its bare name lands in the game folder, which
+// two compiles dumping at once share (#190).
+static char g_szDumpDir[MAX_PATH] = "";
+
+void DumpFilePath(const char *pFileName, char *pOut, int outSize) {
+  if (g_szDumpDir[0])
+    V_snprintf(pOut, outSize, "%s/%s", g_szDumpDir, pFileName);
+  else
+    V_strncpy(pOut, pFileName, outSize);
+}
+
 /*
 =============
 WriteWorld
@@ -1264,9 +1276,11 @@ void WriteWorld(char *name, int iBump) {
   FileHandle_t out;
   CPatch *patch;
 
-  out = g_pFileSystem->Open(name, "w");
+  char path[MAX_PATH];
+  DumpFilePath(name, path, sizeof(path));
+  out = g_pFileSystem->Open(path, "w");
   if (!out)
-    Error("Couldn't open %s", name);
+    Error("Couldn't open %s", path);
 
   unsigned int uiPatchCount = g_Patches.Size();
   for (j = 0; j < uiPatchCount; j++) {
@@ -1297,9 +1311,11 @@ void WriteWorld(char *name, int iBump) {
 void WriteRTEnv(char *name) {
   FileHandle_t out;
 
-  out = g_pFileSystem->Open(name, "w");
+  char path[MAX_PATH];
+  DumpFilePath(name, path, sizeof(path));
+  out = g_pFileSystem->Open(path, "w");
   if (!out)
-    Error("Couldn't open %s", name);
+    Error("Couldn't open %s", path);
 
   winding_t *triw = AllocWinding(3);
   triw->numpoints = 3;
@@ -1364,9 +1380,11 @@ void WriteTrace(const char *pFileName, const FourRays &rays,
                 const RayTracingResult &result) {
   FileHandle_t out;
 
-  out = g_pFileSystem->Open(pFileName, "a");
+  char path[MAX_PATH];
+  DumpFilePath(pFileName, path, sizeof(path));
+  out = g_pFileSystem->Open(path, "a");
   if (!out)
-    Error("Couldn't open %s", pFileName);
+    Error("Couldn't open %s", path);
 
   // Draws rays
   for (int i = 0; i < 4; ++i) {
@@ -2854,7 +2872,9 @@ void InitDumpPatchesFiles() {
   for (int iStyle = 0; iStyle < 4; ++iStyle) {
     for (int iBump = 0; iBump < 4; ++iBump) {
       char szFilename[MAX_PATH];
-      sprintf(szFilename, "samples_style%d_bump%d.txt", iStyle, iBump);
+      char szName[MAX_PATH];
+      sprintf(szName, "samples_style%d_bump%d.txt", iStyle, iBump);
+      DumpFilePath(szName, szFilename, sizeof(szFilename));
       pFileSamples[iStyle][iBump] = g_pFileSystem->Open(szFilename, "w");
       if (!pFileSamples[iStyle][iBump]) {
         Error("Can't open %s for -dump.\n", szFilename);
@@ -2878,14 +2898,20 @@ void VRAD_LoadBSP(char const *pFilename) {
   // cubemap patch materials live under (maps/<level_name>/).
   Q_FileBase(source, level_name, sizeof(level_name));
 
-  // This must come after InitFileSystem because the file system pointer might
-  // change.
-  if (g_bDumpPatches)
-    InitDumpPatchesFiles();
-
   // This part is just for VMPI. VMPI's file system needs the basedir in front
   // of all filenames, so we prepend qdir here.
-  strcpy(source, ExpandPath(source));
+  V_strncpy(source, ExpandPath(source), sizeof(source));
+
+  // The debug files of -dump and -dumptrace go to <map>_dump next to the BSP.
+  // This must come after InitFileSystem because the file system pointer might
+  // change.
+  if (g_bDumpPatches || g_bDumpRtEnv) {
+    V_snprintf(g_szDumpDir, sizeof(g_szDumpDir), "%s_dump", source);
+    g_pFullFileSystem->CreateDirHierarchy(g_szDumpDir, NULL);
+    Msg("Debug files go to %s\n", g_szDumpDir);
+  }
+  if (g_bDumpPatches)
+    InitDumpPatchesFiles();
 
 #ifdef MPI
   if (!g_bUseMPI)
@@ -3045,7 +3071,7 @@ void VRAD_LoadBSP(char const *pFilename) {
       RayTraceOptiX::BuildScene(
           g_RtEnv.OptimizedTriangleList, g_RtEnv.OptimizedKDTree,
           g_RtEnv.TriangleIndexList, g_RtEnv.TriangleVertices,
-          g_RtEnv.m_MinBound, g_RtEnv.m_MaxBound);
+          g_RtEnv.m_MinBound, g_RtEnv.m_MaxBound, g_bTextureShadows);
 
       // Upload texture shadow data to GPU if enabled
       if (g_bTextureShadows) {
@@ -3570,9 +3596,11 @@ void PrintUsage(int argc, char **argv) {
       "\n"
       "Other options:\n"
       "  -novconfig      : Don't bring up graphical UI on vproject errors.\n"
-      "  -dump           : Write debugging .txt files.\n"
+      "  -dump           : Write debugging .txt files to <map>_dump next to "
+      "the BSP.\n"
       "  -dumpnormals    : Write normals to debug files.\n"
-      "  -dumptrace      : Write ray-tracing environment to debug files.\n"
+      "  -dumptrace      : Write ray-tracing environment to debug files in "
+      "<map>_dump.\n"
       "  -threads        : Control the number of threads vbsp uses (defaults "
       "to the #\n"
       "                    or processors on your machine).\n"

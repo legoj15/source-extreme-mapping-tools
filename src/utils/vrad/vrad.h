@@ -501,6 +501,15 @@ void WriteLine(FileHandle_t out, const Vector &vecPos1, const Vector &vecPos2,
 void WriteTrace(const char *pFileName, const FourRays &rays,
                 const RayTracingResult &result);
 
+// A new coverage callback for a RayStream (RayStream does not own it): the
+// patch-to-patch rays of the bounce, with the alpha test of -textureshadows.
+IStreamTransparentCallback *CreatePatchVisibilityCoverage();
+
+// The path of a debug file written by -dump or -dumptrace: in <map>_dump next
+// to the BSP, not in the game folder where two compiles dumping at once would
+// overwrite each other's files (#190).
+void DumpFilePath(const char *pFileName, char *pOut, int outSize);
+
 #ifdef STATIC_FOG
 qboolean IsFog(dface_t *f);
 #endif
