@@ -28,7 +28,7 @@ A faster visibility compiler. It runs on the CPU; no graphics card is needed.
 Hardware-accelerated global illumination and radiosity bounce lighting.
 - **OptiX Raytracing:** Hardware-accelerated VisMatrix generation, radiosity bouncing, and shadow ray batching.
 - **Meta-Batching Architecture:** A highly parallelized data strategy that significantly outperforms legacy Source CPU lighting algorithms.
-- **Bit-Accurate:** Ensures SDK parity while providing blistering-fast build times.
+- **Close to the original, corrected where the original is wrong:** The lighting matches the original VRAD to within a fraction of a percent, except in four places where the original works out the light wrongly and this one does not: the light bounced around corners and beside small objects, the light bounced out of the edge of a shadow, the shadows of see-through prop textures, and sunlight leaking through the seams of the sky. The corrections are small and show up as slightly more accurate bounce light and shadow edges. Run after run the lighting is the same, and on the graphics card it is the same as on the CPU to within a few hundredths of a percent.
 
 ## Key Improvements Across All Tools
 
