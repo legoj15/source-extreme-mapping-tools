@@ -25,8 +25,9 @@ from vmf_parser import VMFParser
 # tier hid a side decides only what the report attributes it to.
 DROPPED = {1, 3}          # a hidden world side and a hidden func_detail side
 CUBEMAP_ONLY = {6}        # seen only from cubemap viewpoints: not hidden
-TEXLIGHT = {5}            # its material is a texlight
-HIDDEN = {1, 3, 4, 5, 7, 8}   # every side the check found never visible
+TEXLIGHT = {5, 9}         # 5: its material is a texlight; 9: listed as a texlight side
+HIDDEN = {1, 3, 4, 5, 6, 7, 8, 9}   # every side the check found never visible
+# (6 is in both on purpose, so only the cubemap rule keeps it.)
 
 DROP_VMF = """world
 {
@@ -110,6 +111,19 @@ side
 "lightmapscale" "16"
 }
 }
+solid
+{
+"id" "14"
+side
+{
+"id" "9"
+"plane" "(1024 0 0) (1152 0 0) (1152 128 0)"
+"material" "METAL/LAMP01"
+"uaxis" "[1 0 0 0] 0.25"
+"vaxis" "[0 -1 0 0] 0.25"
+"lightmapscale" "16"
+}
+}
 }
 entity
 {
@@ -151,31 +165,44 @@ side
 
 _ORIGINALS = {1: 'BRICK/WALL01', 2: 'CONCRETE/FLOOR01', 3: 'PLASTER/WALL02',
               4: 'WOOD/PLANK01', 5: 'lights/white001', 6: 'METAL/GRATE01',
-              7: 'NATURE/GRASS01', 8: 'TOOLS/TOOLSSKYBOX'}
+              7: 'NATURE/GRASS01', 8: 'TOOLS/TOOLSSKYBOX', 9: 'METAL/LAMP01'}
 _ENTITY_OF = {1: '', 2: '', 3: 'func_detail', 4: 'func_brush', 5: '', 6: '',
-              7: '', 8: ''}
-_KEPT_WHYS = {2: 'a visible side', 4: 'on a func_brush', 5: 'a texlight',
-              6: 'cubemap-only', 7: 'a displacement', 8: 'already a tool side'}
+              7: '', 8: '', 9: ''}
+_KEPT_WHYS = {2: 'a visible side', 4: 'on a func_brush', 5: 'a texlight material',
+              6: 'cubemap-only', 7: 'a displacement', 8: 'already a tool side',
+              9: 'a texlight side'}
 
 
 class _FakeArgs:
     bsp = 'lit.bsp'
 
 
+class _FakeBsp:
+    """Only what the drop asks of the BSP: its side-id lump version."""
+    def __init__(self, version):
+        self.version = version
+
+    def face_side_ids_version(self):
+        return self.version
+
+
 def _tree():
     return VMFParser().parse_string(DROP_VMF)
 
 
-def _vis_result():
+def _vis_result(side_ids_version=1):
     """The result dict _run_visibility_check hands the drop step: the hidden
-    sides, the classes it keeps apart, and the per-tier split."""
+    sides, the classes it keeps apart, and the per-tier split. Side 5 is a
+    texlight only by its material and side 9 only by the side list, so each
+    texlight rule is pinned on its own."""
     return {
+        'bsp': _FakeBsp(side_ids_version),
         'raw_nv_sides': set(HIDDEN),
         'never_visible_sides': HIDDEN - TEXLIGHT,
         'cubemap_only_sides': set(CUBEMAP_ONLY),
-        'texlight_sides': set(TEXLIGHT),
+        'texlight_sides': {9},
         'texlight_mats': {'LIGHTS/WHITE001'},
-        'nv_tier_sides': {'A': {1, 8}, 'B': {3, 4, 5, 7}},
+        'nv_tier_sides': {'A': {1, 8}, 'B': {3, 4, 5, 6, 7, 9}},
         'report_data': {},
     }
 
@@ -238,6 +265,17 @@ def test_the_report_lists_the_dropped_sides_and_their_materials():
               f"got {report['sides'][sid]['flags']}")
 
 
+def test_an_old_side_id_bsp_drops_nothing():
+    root = _tree()
+    with contextlib.redirect_stderr(io.StringIO()):
+        counts = lmoptimizer._drop_hidden_sides(root, _vis_result(0))
+    mats = {int(s.get_property('id')): s.get_property('material')
+            for s in root.get_all_recursive('side')}
+    check("side-id lumps older than version 1: nothing is dropped",
+          mats == _ORIGINALS and sum(counts.values()) == 0,
+          f"got {counts}, {mats}")
+
+
 def test_a_side_carries_the_weakest_tier_of_its_faces():
     nv = {10, 11, 12, 13}
     tier_of = {10: 'A', 11: 'B', 12: 'A', 13: 'A', 30: 'visible'}
@@ -277,6 +315,7 @@ if __name__ == '__main__':
     raise SystemExit(_testkit.run_all("test_drop_hidden", [
         test_only_unexcluded_hidden_sides_become_nodraw,
         test_the_report_lists_the_dropped_sides_and_their_materials,
+        test_an_old_side_id_bsp_drops_nothing,
         test_a_side_carries_the_weakest_tier_of_its_faces,
         test_drop_hidden_needs_a_check_and_refuses_vis_debug,
     ]))

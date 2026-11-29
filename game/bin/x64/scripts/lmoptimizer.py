@@ -823,7 +823,7 @@ _REPORT_ARGS = (
     'vertex_budget', 'headroom', 'max_lightmap_dim', 'light_budget',
     'dark_threshold', 'detail_min_scale', 'smooth_tolerance', 'coplanar',
     'visibility_check', 'bspwalk_tiers', 'bspwalk_args', 'promote_order',
-    'skip_ahead_calls', 'texture_shadows', 'rtx', 'allow_unlit',
+    'skip_ahead_calls', 'texture_shadows', 'rtx', 'allow_unlit', 'drop_hidden',
 )
 
 
@@ -1150,6 +1150,20 @@ def _drop_hidden_sides(root, result: dict) -> Dict[str, int]:
     originals = report_data.setdefault('pre_vis_debug_materials', {})
 
     dropped: Dict[str, Set[int]] = {tier: set() for tier in tier_sides}
+    report_data['dropped_hidden'] = dropped
+    # A side counts as hidden only when every BSP face it lies on is hidden,
+    # and that needs the full side lists of merged faces: a BSP whose side-id
+    # lumps are older than version 1 lists only a merged detail face's first
+    # side (#73), so a side could be dropped while a visible merged face still
+    # covers part of it. Refuse rather than guess (the tool's own compiles
+    # pass -emitsideids and give version 1).
+    bsp = result.get('bsp')
+    if bsp is None or not hasattr(bsp, 'face_side_ids_version') \
+            or bsp.face_side_ids_version() < 1:
+        _log_error("  ERROR: --drop-hidden needs a BSP compiled with "
+                   "-emitsideids by a current vbsp_lmo (side-id lumps version 1 "
+                   "or later); nothing was dropped")
+        return {tier: 0 for tier in tier_sides}
     for holder in _vis_holders(root):
         for solid in holder.get_children_by_name('solid'):
             for side in solid.get_children_by_name('side'):
@@ -1165,13 +1179,16 @@ def _drop_hidden_sides(root, result: dict) -> Dict[str, int]:
                         or sid_int in cube_sides
                         or side.get_children_by_name('dispinfo')):
                     continue
-                originals.setdefault(sid_int, side.get_property('material') or '')
-                side.set_property('material', NODRAW_MATERIAL)
+                old_mat = side.get_property('material') or ''
+                # set_property only rewrites an existing key: a side with no
+                # material key is left alone and not counted as dropped.
+                if not side.set_property('material', NODRAW_MATERIAL):
+                    continue
+                originals.setdefault(sid_int, old_mat)
                 for tier, members in tier_sides.items():
                     if sid_int in members:
                         dropped[tier].add(sid_int)
 
-    report_data['dropped_hidden'] = dropped
     if 'B' in tier_sides:
         print("  WARNING: --drop-hidden with tier B: tier B is a ray search "
               "that found no sight line, not a proof like tier A, so a face it "
@@ -2222,8 +2239,15 @@ def _face_tiers(bw: dict) -> Dict[int, str]:
     faces = bw.get('faces') if isinstance(bw, dict) else None
     if not isinstance(faces, list):
         return {}
-    return {int(f['face']): f.get('tier') for f in faces
-            if isinstance(f, dict) and 'face' in f}
+    tiers: Dict[int, str] = {}
+    for f in faces:
+        if not isinstance(f, dict) or 'face' not in f:
+            continue
+        try:
+            tiers[int(f['face'])] = f.get('tier')
+        except (TypeError, ValueError):
+            continue
+    return tiers
 
 
 def _never_visible_tier_sides(face_data: dict, nv_bsp_faces: set,
@@ -4920,13 +4944,17 @@ def _paint_by_visibility(args, root, bsp_path: Path,
         'nv_tier_sides': nv_tier_sides,
         'texlight_sides': texlight_sides,
         'texlight_mats': texlight_mats,
+        'bsp': bsp,
     }
     painted = _apply_vis_debug(root, vis_result)
     # #102: after the paint, so the never-visible sides it is allowed to take
     # end up TOOLSNODRAW instead of the proxy texture (the ones it must keep —
-    # displacements, say — stay painted never-visible).
+    # displacements, say — stay painted never-visible). The never-visible count
+    # then leaves out the dropped ones, which no longer carry the proxy.
     if getattr(args, 'drop_hidden', False):
-        _drop_hidden_sides(root, vis_result)
+        dropped = sum(_drop_hidden_sides(root, vis_result).values())
+        never, cube, visible = painted
+        painted = (never - dropped, cube, visible)
     return painted
 
 
