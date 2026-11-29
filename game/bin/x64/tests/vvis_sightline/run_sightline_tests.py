@@ -42,6 +42,20 @@ file; only the portal file drives the flow), with the visibility lump emptied fi
 file must have at least as many clusters as that BSP: VVIS sizes the cluster table from the
 portal file, and the BSP's leaves index it after the flow (PAS, water distance, fog volumes).
 
+The "occluders" cases (issue #98) compile the maps of occluder_fixtures.py with vbsp_lmo (from
+--bin) and check vvis -occluders on them: a func_detail wall that closes a hall and a displacement
+ridge between two valleys must cut the far pair, and the variants (a slot in the wall, a glass wall,
+a low ridge) must keep it.  Per fixture:
+    plain   without -occluders, the two far areas' clusters see each other (else the fixture
+            proves nothing; a failure here is an ERROR)
+    occl    with -occluders, the pair is gone from both rows (closed wall, ridge) or still in both
+    threads with -occluders, -threads 1 writes a byte-identical visibility lump
+    merge   with -occluders -mergeflow (the other flow, its own hook), the pair is removed or kept
+            the same way
+    sound   .agents/scripts/vvis_occluder_check.py finds no segment between the clusters of any
+            pair -occluders removed that misses every occluder and solid (it does not trust the
+            flow's test)
+
 Exit code: 0 every check passed; 1 at least one check failed and nothing errored; 2 a VVIS run,
 the PVS read or a proof failed, or a usage error.  A temporary folder with a non-passing case is
 kept (its path is printed).
@@ -68,6 +82,8 @@ import binpaths  # noqa: E402
 X64_DIR = binpaths.BIN                                         # game/bin/x64
 
 from bsp_diff_visibility import BSPVisibility                  # noqa: E402
+sys.path.insert(0, str(THIS_DIR))
+import occluder_fixtures                                       # noqa: E402
 
 FIXTURE_DIR = THIS_DIR / "fixtures"
 BSP_SOURCE = THIS_DIR.parent / "vvis_mergeflow" / "fixtures" / "validation.bsp"
@@ -75,6 +91,8 @@ BSP_SOURCE = THIS_DIR.parent / "vvis_mergeflow" / "fixtures" / "validation.bsp"
 STEAM_COMMON = os.environ.get("SEMT_STEAM_COMMON", r"E:\Steam\steamapps\common")
 DEFAULT_GAME = os.path.join(STEAM_COMMON, "Source SDK Base 2013 Multiplayer", "sourcetest")
 VVIS_NAME = "vvis_optix.exe"
+VBSP_NAME = "vbsp_lmo.exe"
+OCCLUDER_CHECK = binpaths.REPO / ".agents" / "scripts" / "vvis_occluder_check.py"
 LUMP_ENTITIES, LUMP_VISIBILITY = 0, 4
 
 
@@ -227,6 +245,78 @@ def read_pvs_rows(bsp: Path) -> List[int]:
         raise RunError(f"cannot read the PVS of {bsp.name}: {type(exc).__name__}: {exc}") from None
 
 
+def point_cluster(bsp: Path, p: Sequence[float]) -> int:
+    """The cluster of the leaf holding point p (world model's tree), or -1."""
+    data = bsp.read_bytes()
+    planes, nodes, leafs, models = (lump(data, i) for i in (1, 5, 10, 14))
+    leaf_size = 32 if struct.unpack_from("<i", data, 8 + 16 * 10 + 8)[0] == 1 else 56
+    node = struct.unpack_from("<i", models, 36)[0]                # dmodel_t.headnode
+    while node >= 0:
+        planenum, c0, c1 = struct.unpack_from("<3i", nodes, node * 32)
+        nx, ny, nz, dist = struct.unpack_from("<4f", planes, planenum * 20)
+        node = c0 if nx * p[0] + ny * p[1] + nz * p[2] - dist >= 0 else c1
+    contents, cluster = struct.unpack_from("<ih", leafs, (-1 - node) * leaf_size)
+    return -1 if contents & 1 else cluster
+
+
+def run_occluder_case(name: str, vmf: Path, far, removed: bool, work: Path, args) -> List[Tuple[str, bool, str]]:
+    """One occluder_fixtures map: compile, vis without and with -occluders, check the far pair."""
+    vbsp = args.bin / VBSP_NAME
+    if not vbsp.is_file():
+        raise RunError(f"{VBSP_NAME} not found in {args.bin}")
+    try:
+        proc = subprocess.run([str(vbsp), "-game", args.game, str(vmf)], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=args.timeout, cwd=str(args.bin))
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RunError(f"cannot run {VBSP_NAME}: {exc}") from None
+    src = vmf.with_suffix(".bsp")
+    if proc.returncode != 0 or not src.is_file() or not src.with_suffix(".prt").is_file():
+        raise RunError(f"{VBSP_NAME} exited {describe_exit(proc.returncode)} without a BSP and portal file")
+    runs = {}
+    for label, extra in (("plain", []), ("occl", ["-occluders", "-occluderdump", str(work / "occl.txt")]),
+                         ("threads", ["-occluders", "-threads", "1"]),
+                         ("merge", ["-occluders", "-mergeflow"])):
+        bsp = work / label / f"{name}.bsp"
+        bsp.parent.mkdir(parents=True)
+        shutil.copyfile(src, bsp)
+        shutil.copyfile(src.with_suffix(".prt"), bsp.with_suffix(".prt"))
+        run_vvis(args.bin, args.game, bsp, args.timeout, extra)
+        runs[label] = bsp
+    a, b = (point_cluster(runs["plain"], p) for p in far)
+    if a < 0 or b < 0 or a == b:
+        raise RunError(f"the far points are in clusters {a} and {b}: the fixture is broken")
+    plain, occl = read_pvs_rows(runs["plain"]), read_pvs_rows(runs["occl"])
+    if not ((plain[a] >> b) & 1 and (plain[b] >> a) & 1):
+        raise RunError(f"without -occluders clusters {a} and {b} do not see each other: the fixture proves nothing")
+    checks = [("plain", True, f"without -occluders clusters {a} (area A) and {b} (area B) see each other")]
+    kept = [bool((occl[x] >> y) & 1) for x, y in ((a, b), (b, a))]
+    ok = (not any(kept)) if removed else all(kept)
+    checks.append(("occl", ok, f"with -occluders {a}->{b} is {'kept' if kept[0] else 'removed'}, {b}->{a} is "
+                               f"{'kept' if kept[1] else 'removed'} (want {'removed' if removed else 'kept'})"))
+    same = lump(runs["occl"].read_bytes(), LUMP_VISIBILITY) == lump(runs["threads"].read_bytes(), LUMP_VISIBILITY)
+    checks.append(("threads", same, f"the -occluders visibility lump is {'byte-identical' if same else 'DIFFERENT'} "
+                                    f"at -threads 1"))
+    merge = read_pvs_rows(runs["merge"])
+    mkept = [bool((merge[x] >> y) & 1) for x, y in ((a, b), (b, a))]
+    ok = (not any(mkept)) if removed else all(mkept)
+    checks.append(("merge", ok, f"with -occluders -mergeflow {a}->{b} is {'kept' if mkept[0] else 'removed'}, "
+                                f"{b}->{a} is {'kept' if mkept[1] else 'removed'}"))
+    if OCCLUDER_CHECK.is_file():
+        try:
+            proc = subprocess.run([sys.executable, "-I", str(OCCLUDER_CHECK), "--base", str(runs["plain"]),
+                                   "--occ", str(runs["occl"]), "--occluders", str(work / "occl.txt")],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=args.timeout)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise RunError(f"cannot run {OCCLUDER_CHECK.name}: {exc}") from None
+        (work / "sound.out").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+        last = (proc.stdout.strip().splitlines() or ["(no output)"])[-1]
+        checks.append(("sound", proc.returncode == 0, f"{OCCLUDER_CHECK.name} exit {proc.returncode}: {last}"))
+    else:
+        checks.append(("sound", False, f"missing {OCCLUDER_CHECK}"))
+    return checks
+
+
 BAD_RADIUS_VALUES = ["0", "-5", "abc", "4096x", "nan", "inf"]
 
 # (check, VVIS arguments before the map, whether the options are accepted).  Every case exits 1:
@@ -331,6 +421,10 @@ def main(argv=None) -> int:
         jobs = [(name, lambda prt=prt, spec=spec, i=i, name=name: run_case(prt, spec, tmp / f"{i:02d}_{name}", args))
                 for i, (name, prt, spec) in enumerate(cases)]
         jobs.append(("options", lambda: run_options(args, tmp / "options")))
+        occ_dir = tmp / "occluder_maps"
+        for name, vmf, far, removed in occluder_fixtures.write_all(occ_dir):
+            jobs.append((name, lambda name=name, vmf=vmf, far=far, removed=removed:
+                         run_occluder_case(name, vmf, far, removed, tmp / f"occ_{name}", args)))
         for name, job in jobs:
             print(f"  running {name}", flush=True)
             try:

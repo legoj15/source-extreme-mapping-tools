@@ -18,6 +18,7 @@
 #include "tier1/strtools.h"
 #include "tools_minidump.h"
 #include "vis.h"
+#include "occluders.h"
 #include <cmath>
 #include <float.h>
 #include <windows.h>
@@ -46,6 +47,11 @@ bool nosort;
 bool g_bMergeFlow = false;
 int g_nMergeStates = 4;
 static bool s_bMergeStatesGiven = false;
+
+// -occluders (issue #98, occluders.cpp) reads materials through the game's
+// file system, so it needs -game (or -vproject) on the command line.
+static bool s_bGameGiven = false;
+static char s_szOccluderDump[1024] = "";
 
 // True when -mergeflow is what computes the portal visibility. -fast skips the
 // flow and -trace runs the default flow on one cluster; each of those leaves
@@ -407,6 +413,8 @@ void CalcPortalVis(void) {
     RunMergeFlowPath();
   else
     RunPortalFlowMTPath();
+  if (g_bOccluders)
+    Occluders_Report();
 }
 
 void CalcVisTrace(void) {
@@ -1008,6 +1016,12 @@ int ParseCommandLine(int argc, char **argv) {
       if (g_nMergeStates < 1)
         Error("VVIS: -mergestates must be at least 1 (got \"%s\")\n",
               argv[i]);
+    } else if (!Q_stricmp(argv[i], "-occluders")) {
+      Msg("occluders = true\n");
+      g_bOccluders = true;
+    } else if (!Q_stricmp(argv[i], "-occluderdump")) {
+      V_strncpy(s_szOccluderDump, OptionValue(argc, argv, i),
+                sizeof(s_szOccluderDump));
     } else if (!Q_stricmp(argv[i], "-v") || !Q_stricmp(argv[i], "-verbose")) {
       Msg("verbose = true\n");
       verbose = true;
@@ -1049,6 +1063,8 @@ int ParseCommandLine(int argc, char **argv) {
     } else if (!Q_stricmp(argv[i], "-vproject") ||
                !Q_stricmp(argv[i], "-game") ||
                !Q_stricmp(argv[i], "-binroot")) {
+      if (Q_stricmp(argv[i], "-binroot"))
+        s_bGameGiven = true;
       ++i;
     } else if (!Q_stricmp(argv[i], "-allowdebug") ||
                !Q_stricmp(argv[i], "-steam")) {
@@ -1110,6 +1126,10 @@ void PrintUsage(int argc, char **argv) {
       "  -mergestates <N>: With -mergeflow, keep at most N window pairs per "
       "portal\n"
       "                    (default 4; more is tighter and slower).\n"
+      "  -occluders      : Let drawn opaque detail faces and displacements hide "
+      "clusters\n"
+      "                    (needs -game for the materials). Experimental.\n"
+      "  -occluderdump <file>: With -occluders, write the faces it used.\n"
       "  -low            : Run as an idle-priority process.\n"
       "\n"
       "  -vproject <directory> : Override the VPROJECT environment variable.\n"
@@ -1192,6 +1212,15 @@ int RunVVis(int argc, char **argv) {
             "flow.\n");
   if (s_bMergeStatesGiven && !g_bMergeFlow)
     Warning("VVIS: -mergestates is ignored without -mergeflow.\n");
+  if (g_bOccluders && fastvis) {
+    Warning("VVIS: -occluders is ignored: -fast skips the portal flow.\n");
+    g_bOccluders = false;
+  }
+  if (g_bOccluders && !s_bGameGiven)
+    Error("VVIS: -occluders needs -game <dir>: it reads the materials to "
+          "tell opaque faces from see-through ones.\n");
+  if (s_szOccluderDump[0] && !g_bOccluders)
+    Warning("VVIS: -occluderdump is ignored without -occluders.\n");
 
   // Run in the background?
   if (g_bLowPriority) {
@@ -1229,6 +1258,9 @@ int RunVVis(int argc, char **argv) {
 
   Msg("reading %s\n", portalfile);
   LoadPortals(portalfile);
+
+  if (g_bOccluders)
+    Occluders_Init(s_szOccluderDump);
 
   // don't write out results when simply doing a trace
   if (g_TraceClusterStart < 0) {
