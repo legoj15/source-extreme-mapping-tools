@@ -73,21 +73,33 @@
 // anything, and a face that far off is not flat), and every triangle of its
 // fan faces the plane's way (no fold: the projection is one-to-one).
 //
-// Displacements (heightfields). A displacement whose vertices move only along
-// its base face's normal ("up") is a surface over its base quad; a group of
-// coplanar displacements sewn edge to edge (the shared edge's vertices at
-// exactly the same positions) is one continuous surface over the union of
-// their quads, drawn on its
-// upper side. If the projection of conv(S u T) onto the base plane lies inside
-// that union, S and T lie strictly above the surface, and a plane Q containing
-// "up" and separating S from T meets conv(S u T) only strictly under the
-// surface, then each segment from S to T starts above the surface, reaches Q
-// below it, and stays over the union in between, so (height minus surface
-// height being continuous along it) it meets the surface coming down from
-// above: from its front. The same holds from T. So it is blocked both ways. The
-// "above" and "under" tests bound the surface per grid cell by the cell's
-// highest and lowest corner, which holds for either triangulation of the cell.
-// The test is also tried with W in place of S (W is on the line after S).
+// Displacements (heightfields). A displacement whose grid cells, projected
+// along its base face's normal ("up") onto the base plane, are all strictly
+// convex and turn the way the flat cells do (no cell folds over: the
+// projection is an immersion, so every triangle of it faces "up" and the
+// surface is drawn on its upper side) is a surface over its projected cells; the
+// vertices may move sideways as far as they like (a sculpted terrain). A group
+// of coplanar displacements sewn edge to edge (the shared edge's vertices at
+// exactly the same positions) is one continuous surface over the union of the
+// projected cells. Where cells of the surface overlap in projection (a
+// member bending over its neighbour) several layers lie over a point; the
+// tests below treat a point as above (under) the surface only when it is above
+// (under) every layer over it, and count layers: with every triangle facing up,
+// the number of layers above a point changes by one exactly where a segment
+// crosses a layer or where its projection crosses the surface's outline (the
+// cell edges no other cell shares), and by nothing at a fold, as there is
+// none. If the projection of conv(S u T) onto the base plane crosses no
+// outline and lies over at least one cell, S and T lie strictly above every
+// layer over them (no layer above them), and a plane Q containing "up" and
+// separating S from T meets conv(S u T) only strictly under every layer over
+// it (and over at least one), then each segment from S to T starts with no
+// layer above, reaches Q with at least one layer above (it crossed a layer,
+// coming down through its front), and comes back to none (it crossed a layer
+// going up, from the layer's back to its front, which the other direction
+// meets as a front). So it is blocked both ways. The "above" and "under" tests
+// bound the surface per grid cell by the cell's highest and lowest corner,
+// which holds for either triangulation of a convex cell. The test is also
+// tried with W in place of S (W is on the line after S).
 //
 // Indexing: each cluster lists the components with a face in one of its
 // leaves (the BSP's leaf face lists, which are what the engine draws for that
@@ -124,6 +136,10 @@
 
 bool g_bOccluders = false;
 
+#ifdef OCC_VERIFY
+#include <cstdlib>
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -152,7 +168,13 @@ const double EPS_ROUNDING = 0.004;
 // skipped one, outside the leaf, where no sight line runs.
 const double EPS_BOUNDS = 2e-3;
 const double EPS_H = 0.1;      // displacement height margin
-const double EPS_LATERAL = 0.01; // largest sideways move of a displacement vertex
+// How far the engine's float32 positions of a displacement vertex may sit
+// from the double ones computed here, sideways (the cells are grown by this
+// before they are tested): float32 spacing is at most 2^-9 within +-16384.
+const double EPS_LATERAL = 0.01;
+// A displacement cell must turn by at least this (twice its area, units
+// squared) at every corner: strictly convex with room for that rounding.
+const double EPS_CELL = 0.02;
 // (no sewing tolerance: two displacements count as one surface only where the
 // vertices of their shared edge are at exactly the same positions)
 
@@ -621,7 +643,8 @@ struct DispMember {
   V3 corner[4];          // base quad, in grid order (corner 0 = start)
   std::vector<double> h; // heights above the base plane, [i * n + j]
   std::vector<V3> pos;   // the vertices, [i * n + j]
-  std::vector<V2> flat;  // grid points on the base plane in the group's 2D
+  std::vector<V2> proj;  // the vertices projected onto the group's plane, in its 2D
+  std::vector<V2> hull;  // convex hull of proj, counter-clockwise: covers every cell
   V2 quad[4];            // the base quad in 2D, counter-clockwise
   double hmin, hmax;
   double bb2[4];
@@ -846,12 +869,17 @@ void LeafPlanes(std::vector<std::vector<LeafPlane>> &out) {
 // ---------------------------------------------------------------------------
 // building the displacement groups
 
-bool BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base) {
+// Why BuildDispMember left a displacement out.
+enum DispSkip { DISP_OK, DISP_NOT_OPAQUE, DISP_PROBLEM, DISP_FOLDED };
+
+DispSkip BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base,
+                         bool &sideways) {
+  sideways = false;
   if (cls == OCC_NONE)
-    return false;
+    return DISP_NOT_OPAQUE;
   const dface_t &f = dfaces[face];
   if (DispFaceProblem(&f))
-    return false;
+    return DISP_PROBLEM;
   const ddispinfo_t &di = g_dispinfo[f.dispinfo];
   const dplane_t &pl = dplanes[f.planenum];
   // dface_t.planenum is the face's own plane, facing the way the face is
@@ -887,6 +915,7 @@ bool BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base) {
     m.bb3[a] = 1e300;
     m.bb3[a + 3] = -1e300;
   }
+  std::vector<V3> flatPts((size_t)n * n);
   // CCoreDispInfo::GenerateDispSurf: flat point + vector * distance
   for (int i = 0; i < n; i++) {
     double fi = (double)i / (n - 1);
@@ -900,7 +929,8 @@ bool BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base) {
       double up = Dot(off, base.n);
       V3 lat = off - base.n * up;
       if (std::sqrt(Dot(lat, lat)) > EPS_LATERAL)
-        return false; // moves sideways: not a surface over its base quad
+        sideways = true;
+      flatPts[i * n + j] = flat;
       V3 pos = flat + off;
       double h = base.Dist(pos);
       m.h[i * n + j] = h;
@@ -914,7 +944,26 @@ bool BuildDispMember(int face, OccClass cls, DispMember &m, Frame &base) {
       }
     }
   }
-  return true;
+  // Every cell, projected along the base normal, must be strictly convex and
+  // turn the way the flat cell does (seen along the normal): then it is one
+  // piece of a surface over the plane, whichever way its diagonal runs. The
+  // turn at a corner is n . (e1 x e2) of the two edges there, which is the 2D
+  // cross product of their projections.
+  auto turn = [&](const V3 *c, int k) {
+    return Dot(Cross(c[(k + 1) % 4] - c[k], c[(k + 2) % 4] - c[(k + 1) % 4]),
+               base.n);
+  };
+  V3 fc[4] = {flatPts[0], flatPts[n], flatPts[n + 1], flatPts[1]};
+  double flip = turn(fc, 0) >= 0 ? 1.0 : -1.0;
+  for (int i = 0; i + 1 < n; i++)
+    for (int j = 0; j + 1 < n; j++) {
+      V3 c[4] = {m.pos[i * n + j], m.pos[(i + 1) * n + j],
+                 m.pos[(i + 1) * n + j + 1], m.pos[i * n + j + 1]};
+      for (int k = 0; k < 4; k++)
+        if (turn(c, k) * flip < EPS_CELL)
+          return DISP_FOLDED;
+    }
+  return DISP_OK;
 }
 
 // Vertex indices along quad edge k (corner k to corner k+1) of an n x n grid
@@ -951,7 +1000,9 @@ bool QuadsOverlap(const V2 *a, const V2 *b) {
 }
 
 void FinishGroup(DispGroup &g, const std::vector<std::pair<int, int>> &sewn) {
-  // outline: every quad edge that is not sewn to another member's edge
+  // outline: the edges of the member's boundary cells along every grid edge
+  // that is not sewn to another member's edge (a polyline of vertices as moved
+  // by the displacement, not the straight base quad edge)
   for (int mi : g.members) {
     DispMember &m = s_Disps[mi];
     for (int e = 0; e < 4; e++) {
@@ -960,8 +1011,10 @@ void FinishGroup(DispGroup &g, const std::vector<std::pair<int, int>> &sewn) {
         inner = inner || (s.first == mi && s.second == e);
       if (inner)
         continue;
-      g.seg.push_back(m.quad[e]);
-      g.seg.push_back(m.quad[(e + 1) % 4]);
+      for (int k = 0; k + 1 < m.n; k++) {
+        g.seg.push_back(m.proj[EdgeVertex(m.n, e, k)]);
+        g.seg.push_back(m.proj[EdgeVertex(m.n, e, k + 1)]);
+      }
     }
   }
   g.bb2[0] = g.bb2[1] = 1e300;
@@ -1175,8 +1228,8 @@ bool Boxes2Meet(const double a[4], const double b[4]) {
 // The cell quad (i, j) of member m, counter-clockwise.
 void CellQuad(const DispMember &m, int i, int j, V2 q[4]) {
   int n = m.n;
-  V2 c[4] = {m.flat[i * n + j], m.flat[(i + 1) * n + j],
-             m.flat[(i + 1) * n + j + 1], m.flat[i * n + j + 1]};
+  V2 c[4] = {m.proj[i * n + j], m.proj[(i + 1) * n + j],
+             m.proj[(i + 1) * n + j + 1], m.proj[i * n + j + 1]};
   double s = 0;
   for (int k = 0; k < 4; k++)
     s += Cross2(c[k], c[(k + 1) % 4]);
@@ -1196,7 +1249,7 @@ bool SideOfSurface(const DispGroup &g, const std::vector<V3> &p, bool above) {
     if (!Boxes2Meet(pb, m.bb2))
       continue;
     sc.p3a = p;
-    ClipOverQuad(g.f, m.quad, 4, sc.p3a, sc.p3c);
+    ClipOverQuad(g.f, m.hull.data(), (int)m.hull.size(), sc.p3a, sc.p3c);
     if (sc.p3a.empty())
       continue;
     double lo = 1e300, hi = -1e300;
@@ -1276,9 +1329,24 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
   }
   cen.x /= P.size();
   cen.y /= P.size();
+  // the centre is over at least one cell (the outline test above has shown
+  // that no outline edge comes near the projection, so all of it is then over
+  // a cell: the number of layers over a point only changes at the outline)
   bool inside = false;
-  for (int mi : g.members)
-    inside = inside || PointInConvex(cen, s_Disps[mi].quad, 4, 1e-7);
+  for (int mi : g.members) {
+    const DispMember &m = s_Disps[mi];
+    if (cen.x < m.bb2[0] || cen.y < m.bb2[1] || cen.x > m.bb2[2] ||
+        cen.y > m.bb2[3])
+      continue;
+    for (int i = 0; i + 1 < m.n && !inside; i++)
+      for (int j = 0; j + 1 < m.n && !inside; j++) {
+        V2 q[4];
+        CellQuad(m, i, j, q);
+        inside = PointInConvex(cen, q, 4, 1e-7);
+      }
+    if (inside)
+      break;
+  }
   if (!inside)
     return false;
 
@@ -1336,7 +1404,7 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
     for (int mi : g.members) {
       const DispMember &m = s_Disps[mi];
       for (int k = 0; k < m.n * m.n; k++) {
-        const V2 &q = m.flat[k];
+        const V2 &q = m.proj[k];
         double o = dir.x * q.x + dir.y * q.y;
         if (o <= sMax + EPS_SIDE || o >= tMin - EPS_SIDE)
           continue;
@@ -1391,6 +1459,134 @@ bool HeightfieldBlocks(const DispGroup &g, const visvec_t *S, int ns,
 }
 
 // ---------------------------------------------------------------------------
+// Window-level check of the heightfield test (build with /DOCC_VERIFY; not in
+// the normal build). When a displacement group drops a window pair, draws
+// random segments between the two windows' points and requires each to cross
+// a triangle of the group from its front going each way, with the engine's own
+// triangulation of the grid (CCoreDispInfo's diagonals, front = the side the
+// base face's normal points to). It trusts nothing of the cell bounds the
+// test proved with. Counters go into the Occluders_Report line.
+#ifdef OCC_VERIFY
+struct VTri {
+  V3 v0, e1, e2, n;
+};
+std::mutex s_VLock;
+std::map<int, std::vector<VTri>> s_VTris;
+long long s_VEvents = 0, s_VChecked = 0, s_VSegs = 0, s_VBad = 0;
+int s_VStride = 1;
+
+void VBuildGroup(int gi, std::vector<VTri> &out) {
+  const DispGroup &g = s_Groups[gi];
+  for (int mi : g.members) {
+    const DispMember &m = s_Disps[mi];
+    int n = m.n;
+    std::vector<V3> flat((size_t)n * n);
+    for (int i = 0; i < n; i++) {
+      double fi = (double)i / (n - 1);
+      V3 e0 = m.corner[0] + (m.corner[1] - m.corner[0]) * fi;
+      V3 e1 = m.corner[3] + (m.corner[2] - m.corner[3]) * fi;
+      for (int j = 0; j < n; j++)
+        flat[i * n + j] = e0 + (e1 - e0) * ((double)j / (n - 1));
+    }
+    auto add = [&](int a, int b, int c) {
+      VTri t;
+      t.v0 = m.pos[a];
+      t.e1 = m.pos[b] - m.pos[a];
+      t.e2 = m.pos[c] - m.pos[a];
+      t.n = Cross(t.e1, t.e2);
+      V3 fn = Cross(flat[b] - flat[a], flat[c] - flat[a]);
+      if (Dot(fn, g.f.n) < 0)
+        t.n = t.n * -1.0;
+      out.push_back(t);
+    };
+    for (int iv = 0; iv < n - 1; iv++)
+      for (int iu = 0; iu < n - 1; iu++) {
+        int ndx = iv * n + iu;
+        if (ndx % 2 == 1) { // BuildTriTLtoBR
+          add(ndx, ndx + n, ndx + 1);
+          add(ndx + 1, ndx + n, ndx + n + 1);
+        } else { // BuildTriBLtoTR
+          add(ndx, ndx + n, ndx + n + 1);
+          add(ndx, ndx + n + 1, ndx + 1);
+        }
+      }
+  }
+}
+
+V3 VRandIn(const visvec_t *w, int n, unsigned long long &rng) {
+  auto next = [&]() {
+    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (double)((rng >> 11) & ((1ULL << 53) - 1)) / (double)(1ULL << 53);
+  };
+  double sum = 0;
+  V3 p = {0, 0, 0};
+  for (int i = 0; i < n; i++) {
+    double wt = -std::log(next() + 1e-300);
+    sum += wt;
+    p = p + ToV3(w[i]) * wt;
+  }
+  return p * (1.0 / sum);
+}
+
+void VerifyDispBlock(int gi, const visvec_t *A, int na, const visvec_t *B,
+                     int nb) {
+  const std::vector<VTri> *tris;
+  long long ev;
+  {
+    std::lock_guard<std::mutex> lock(s_VLock);
+    ev = s_VEvents++;
+    if (ev % s_VStride)
+      return;
+    auto it = s_VTris.find(gi);
+    if (it == s_VTris.end()) {
+      it = s_VTris.insert({gi, std::vector<VTri>()}).first;
+      VBuildGroup(gi, it->second);
+    }
+    tris = &it->second;
+  }
+  unsigned long long rng = 88172645463325252ULL + (unsigned long long)ev * 977;
+  long long segs = 0, bad = 0;
+  for (int k = 0; k < 1000; k++) {
+    V3 a = VRandIn(A, na, rng), b = VRandIn(B, nb, rng);
+    V3 d = b - a;
+    bool fwd = false, back = false;
+    for (const VTri &t : *tris) {
+      V3 pv = Cross(d, t.e2);
+      double det = Dot(pv, t.e1);
+      if (std::fabs(det) < 1e-12)
+        continue;
+      double inv = 1.0 / det;
+      V3 tv = a - t.v0;
+      double u = Dot(tv, pv) * inv;
+      if (u < 0 || u > 1)
+        continue;
+      V3 qv = Cross(tv, t.e1);
+      double v = Dot(d, qv) * inv;
+      if (v < 0 || u + v > 1)
+        continue;
+      double tt = Dot(t.e2, qv) * inv;
+      if (tt <= 1e-9 || tt >= 1 - 1e-9)
+        continue;
+      double dn = Dot(d, t.n);
+      fwd = fwd || dn < 0;
+      back = back || dn > 0;
+    }
+    segs++;
+    if (!(fwd && back))
+      bad++;
+  }
+  std::lock_guard<std::mutex> lock(s_VLock);
+  s_VChecked++;
+  s_VSegs += segs;
+  s_VBad += bad;
+  if (bad)
+    Warning("OCC_VERIFY: group %d dropped a window pair but %lld of %lld "
+            "sampled segments between them are not blocked both ways\n",
+            gi, bad, segs);
+}
+#endif
+
+// ---------------------------------------------------------------------------
 
 int s_nPlanarFaces = 0, s_nTwoSided = 0, s_nDispUsed = 0, s_nUnusable = 0, s_nOffPlane = 0;
 double s_maxOffPlane = 0;
@@ -1399,6 +1595,10 @@ double s_maxOffPlane = 0;
 
 void Occluders_Init(const char *dumpPath) {
   double t0 = Plat_FloatTime();
+#ifdef OCC_VERIFY
+  if (const char *st = getenv("OCC_VERIFY_STRIDE"))
+    s_VStride = std::max(1, atoi(st));
+#endif
   s_Comps.clear();
   s_Fwd.assign(portalclusters, std::vector<CompUse>());
   s_Rev.assign(portalclusters, std::vector<CompUse>());
@@ -1685,7 +1885,8 @@ void Occluders_Init(const char *dumpPath) {
   }
 
   // displacements
-  int nDispFaces = 0;
+  int nDispFaces = 0, nDispSideways = 0, nDispFolded = 0, nDispProblem = 0,
+      nDispNotOpaque = 0;
   std::map<int, std::vector<int>> byKey;
   std::vector<Frame> dispFrames;
   for (int fi = wf0; fi < wf1 && fi < numfaces; fi++) {
@@ -1695,8 +1896,15 @@ void Occluders_Init(const char *dumpPath) {
     nDispFaces++;
     DispMember m;
     Frame base;
-    if (!BuildDispMember(fi, faceClass(fi, NULL), m, base))
+    bool sideways = false;
+    DispSkip why = BuildDispMember(fi, faceClass(fi, NULL), m, base, sideways);
+    if (why != DISP_OK) {
+      nDispFolded += why == DISP_FOLDED;
+      nDispProblem += why == DISP_PROBLEM;
+      nDispNotOpaque += why == DISP_NOT_OPAQUE;
       continue;
+    }
+    nDispSideways += sideways;
     byKey[f.planenum].push_back((int)s_Disps.size());
     s_Disps.push_back(m);
     dispFrames.push_back(base);
@@ -1708,15 +1916,15 @@ void Occluders_Init(const char *dumpPath) {
     fr.o = s_Disps[ms[0]].corner[0] - fr.n * fr.Dist(s_Disps[ms[0]].corner[0]);
     for (int mi : ms) {
       DispMember &m = s_Disps[mi];
-      // heights relative to this group's plane (members share it)
+      // the vertices as moved by the displacement, in this group's 2D (the
+      // members share the base plane), and the hull of them
       int n = m.n;
-      m.flat.resize((size_t)n * n);
-      for (int i = 0; i < n; i++) {
-        double fi = (double)i / (n - 1);
-        V3 e0 = m.corner[0] + (m.corner[1] - m.corner[0]) * fi;
-        V3 e1 = m.corner[3] + (m.corner[2] - m.corner[3]) * fi;
-        for (int j = 0; j < n; j++)
-          m.flat[i * n + j] = fr.To2(e0 + (e1 - e0) * ((double)j / (n - 1)));
+      m.proj.resize((size_t)n * n);
+      for (int k = 0; k < n * n; k++)
+        m.proj[k] = fr.To2(m.pos[k]);
+      {
+        std::vector<V2> tmp = m.proj;
+        Hull2(tmp, m.hull);
       }
       V2 q[4];
       for (int k = 0; k < 4; k++)
@@ -1726,14 +1934,7 @@ void Occluders_Init(const char *dumpPath) {
         s += Cross2(q[k], q[(k + 1) % 4]);
       for (int k = 0; k < 4; k++)
         m.quad[k] = s >= 0 ? q[k] : q[3 - k];
-      m.bb2[0] = m.bb2[1] = 1e300;
-      m.bb2[2] = m.bb2[3] = -1e300;
-      for (int k = 0; k < 4; k++) {
-        m.bb2[0] = std::min(m.bb2[0], q[k].x);
-        m.bb2[1] = std::min(m.bb2[1], q[k].y);
-        m.bb2[2] = std::max(m.bb2[2], q[k].x);
-        m.bb2[3] = std::max(m.bb2[3], q[k].y);
-      }
+      Bounds2(m.proj, m.bb2);
     }
     // sewn edges: same endpoints (reversed), same vertex count, equal heights
     int nm = (int)ms.size();
@@ -1772,24 +1973,10 @@ void Occluders_Init(const char *dumpPath) {
             if (!match)
               continue;
             parent[FindRoot(parent, a)] = FindRoot(parent, b);
-            // record by the quad's (counter-clockwise) edge index: find the
-            // quad edge with the same endpoints. A quad with two edges that
-            // both match within the tolerance records neither: an edge left
-            // unsewn stays an outline edge, the safe side.
-            for (int side = 0; side < 2; side++) {
-              const DispMember &M = side ? B : A;
-              V2 p0 = side ? b0 : a0, p1 = side ? b1 : a1;
-              int found = -1, count = 0;
-              for (int k = 0; k < 4; k++) {
-                V2 c0 = M.quad[k], c1 = M.quad[(k + 1) % 4];
-                if ((near(c0, p0) && near(c1, p1)) || (near(c0, p1) && near(c1, p0))) {
-                  found = k;
-                  count++;
-                }
-              }
-              if (count == 1)
-                sewn.push_back({ms[side ? b : a], found});
-            }
+            // record the grid edges (EdgeVertex's numbering) the vertices of
+            // which coincide exactly
+            sewn.push_back({ms[a], ea});
+            sewn.push_back({ms[b], eb});
           }
       }
     std::map<int, std::vector<int>> groups;
@@ -1839,11 +2026,13 @@ void Occluders_Init(const char *dumpPath) {
   Msg("Occluders: %d drawn opaque faces (%d two-sided, %d more than %.3f off "
       "their plane, up to %.3f) in %d coplanar groups "
       "(%lld forward and %lld reverse cluster uses), %d more not flat enough; "
-      "%d of %d displacements in "
-      "%d sewn groups (%.1fs)\n",
+      "%d of %d displacements in %d sewn groups (%.1fs); %d of them move "
+      "sideways of their base normal; left out: %d not opaque, %d folded over "
+      "themselves in projection, %d malformed\n",
       s_nPlanarFaces, s_nTwoSided, s_nOffPlane, EPS_ROUNDING, s_maxOffPlane,
       (int)s_Comps.size(), nFwd, nRev, s_nUnusable, s_nDispUsed, nDispFaces,
-      (int)s_Groups.size(), Plat_FloatTime() - t0);
+      (int)s_Groups.size(), Plat_FloatTime() - t0, nDispSideways,
+      nDispNotOpaque, nDispFolded, nDispProblem);
 
   if (dumpPath && dumpPath[0]) {
     FILE *fp = fopen(dumpPath, "w");
@@ -1908,9 +2097,20 @@ bool Occluders_Block(int cluster, const visvec_t *S, int ns, const visvec_t *W,
   }
   for (int gi : groups) {
     const DispGroup &g = s_Groups[gi];
-    if (HeightfieldBlocks(g, S, ns, T, nt) ||
-        (W != S && HeightfieldBlocks(g, W, nw, T, nt))) {
+    const visvec_t *from = NULL;
+    int nfrom = 0;
+    if (HeightfieldBlocks(g, S, ns, T, nt)) {
+      from = S;
+      nfrom = ns;
+    } else if (W != S && HeightfieldBlocks(g, W, nw, T, nt)) {
+      from = W;
+      nfrom = nw;
+    }
+    if (from) {
       cnt.disp++;
+#ifdef OCC_VERIFY
+      VerifyDispBlock(gi, from, nfrom, T, nt);
+#endif
       return true;
     }
   }
@@ -1929,6 +2129,11 @@ void Occluders_Report(void) {
   Msg("Occluders: %lld target windows tested, %lld dropped by faces, %lld by "
       "displacements\n",
       tests, planar, disp);
+#ifdef OCC_VERIFY
+  Msg("Occluders verify: %lld displacement drops, %lld checked (every %d-th), "
+      "%lld segments between the windows, %lld not blocked both ways\n",
+      s_VEvents, s_VChecked, s_VStride, s_VSegs, s_VBad);
+#endif
 }
 
 #pragma float_control(pop)

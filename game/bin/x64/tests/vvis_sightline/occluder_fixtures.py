@@ -75,6 +75,11 @@ chain.  Each fixture is built so that the answer is known by construction:
   valley_disp_low     the same with the ridge at z 128: lines pass over it: KEPT.
   valley_disp_glass   the high ridge in occtest/blend_glass (WorldVertexTransition, $translucent,
                       pak): KEPT.
+  valley_disp_sheared the high ridge with every vertex pushed along a vector tilted 5 degrees from the
+                      base normal, so the vertices move sideways (the crest 108 units east of where
+                      it stands unsheared, the far slope compressed to a fifth of its width): a
+                      sculpted terrain.  Its cells, projected along the base normal, are still
+                      convex and all turn one way.  REMOVED.
   valley_disp_sewn    the high ridge built from two displacements side by side (split at y 256,
                       along the valleys), sewn edge to edge: every line from A to B passes over
                       the seam's line in projection, so only the two together close it: REMOVED.
@@ -100,6 +105,7 @@ map with another material in its pakfile, to pin the checker's own see-through r
 """
 from __future__ import annotations
 
+import math
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -180,7 +186,7 @@ def _hall_map(name: str, wall: str, mat: str = MAT_OPAQUE, offset=(0, 0, 0)) -> 
 
 
 def _valley_map(name: str, ridge_z: float, mat: str = MAT_OPAQUE, sewn: bool = False,
-                step: float = 0.0) -> vmfgen.Map:
+                step: float = 0.0, shear: float = 0.0) -> vmfgen.Map:
     m = vmfgen.Map(name=name, description=f"vvis -occluders fixture: two valleys, displacement ridge at z {ridge_z:g}")
     m.room((0, 0, -128), (2048, 512, 1024), wall=128)
     m.box((0, 0, -128), (512, 512, 0))                      # valley A floor
@@ -197,8 +203,14 @@ def _valley_map(name: str, ridge_z: float, mat: str = MAT_OPAQUE, sewn: bool = F
         # heights depend on u (along x) only, so both halves agree along the shared edge y 256
         # (unless step lifts the second, north half)
         lift = step if i == 1 else 0.0
-        m.displace(hill, "top", power=4, heights=lambda u, v, lift=lift: ramp[round(u * 16)] - base_z + lift,
-                   material=mat)
+        # shear: the vertices move along a vector tilted `shear` degrees toward +x, by the distance that
+        # keeps the height the same (height / cos), so they also move sideways by height * tan
+        tilt = math.radians(shear)
+        sd = m.displace(hill, "top", power=4, heights=lambda u, v, lift=lift: (ramp[round(u * 16)] - base_z + lift)
+                        / math.cos(tilt), material=mat)
+        if shear:
+            vec = " ".join(f"{c:.6f}" for c in (math.sin(tilt), 0.0, math.cos(tilt)))
+            sd.disp["normals"] = [" ".join([vec] * 17) for _ in range(17)]
     m.entity("info_player_start", origin=(256, 256, 8))
     m.marker((1792, 256, 8))
     return m
@@ -323,6 +335,7 @@ FIXTURES = [
     Fixture("valley_disp_low", lambda: _valley_map("valley_disp_low", 128), VALLEY_FAR, False),
     Fixture("valley_disp_glass", lambda: _valley_map("valley_disp_glass", 1112, "OCCTEST/BLEND_GLASS"), VALLEY_FAR,
             False, _pak("occtest/blend_glass"), "OCCTEST/BLEND_GLASS", "$translucent"),
+    Fixture("valley_disp_sheared", lambda: _valley_map("valley_disp_sheared", 1112, shear=5.0), VALLEY_FAR, True),
     Fixture("valley_disp_sewn", lambda: _valley_map("valley_disp_sewn", 1112, sewn=True), VALLEY_FAR, True),
     Fixture("valley_disp_step", lambda: _valley_map("valley_disp_step", 1112, sewn=True, step=0.02), VALLEY_FAR,
             False, visible=False),
