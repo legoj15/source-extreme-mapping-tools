@@ -193,8 +193,8 @@ public:
 	// The tile's EYE_BOX_SUPER and EYE_BOX_CHUNK boxes (EyeTileData::superBox, chunkBox), kept from its
 	// first generation whether the tile is resident or not, so a pass can decide stretches of a tile it
 	// does not hold without making it again (bw_vis.cpp, the window sweep, #140). False for a tile not
-	// made yet. Their bytes count against the cache's budget: 6 floats per EYE_BOX_CHUNK samples, about
-	// 3 % of the tile's.
+	// made yet. Their bytes count against the cache's budget (TileBudgetLocked): 6 floats per EYE_BOX_CHUNK
+	// samples, about 3 % of the tile's, held twice (here and in the tile's data) while it is resident.
 	bool TileBoxes( int tile, const float *&super, const float *&chunk ) const
 	{
 		if ( !m_slots[tile].generated.load() )
@@ -206,6 +206,13 @@ public:
 
 	EyeStoreStats Stats() const;
 	double BudgetBytes() const { return m_budget; }
+	// What the tiles may hold: the budget less the kept boxes, which are never freed, but never under a
+	// quarter of it, so a small -eyecache does not end with every unpinned tile evicted at each make.
+	double TileBudgetLocked() const
+	{
+		const double left = m_budget - m_stats.boxBytes;
+		return left > m_budget * 0.25 ? left : m_budget * 0.25;
+	}
 	unsigned long long Id() const { return m_id; }
 
 	// #39 stage C: the tables a store at another eye spacing is made from (the tile table, the

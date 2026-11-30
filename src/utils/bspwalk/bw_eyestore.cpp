@@ -209,7 +209,7 @@ const EyeTileData &EyeStore::Pin( int tile )
 				m_stats.peakBytes = MAX( m_stats.peakBytes, m_bytes );
 				s.lastUse.store( m_clock.fetch_add( 1, std::memory_order_relaxed ) + 1, std::memory_order_relaxed );
 				s.word.store( ( (unsigned int)ST_RESIDENT << ST_SHIFT ) | 1 );
-				if ( m_bytes > m_budget )
+				if ( m_bytes - m_stats.boxBytes > TileBudgetLocked() )
 					EvictLocked( freed );
 			}
 			m_cv.notify_all();
@@ -241,7 +241,7 @@ void EyeStore::EvictLocked( std::vector<EyeTileData *> &freed )
 			lru.push_back( std::make_pair( m_slots[i].lastUse.load( std::memory_order_relaxed ), i ) );
 	}
 	std::sort( lru.begin(), lru.end() );
-	const double low = m_budget * EYE_CACHE_LOW_WATER;
+	const double low = m_stats.boxBytes + TileBudgetLocked() * EYE_CACHE_LOW_WATER;
 	for ( size_t k = 0; k < lru.size() && m_bytes > low; k++ )
 	{
 		Slot &s = m_slots[lru[k].second];
