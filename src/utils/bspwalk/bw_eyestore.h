@@ -206,13 +206,6 @@ public:
 
 	EyeStoreStats Stats() const;
 	double BudgetBytes() const { return m_budget; }
-	// What the tiles may hold: the budget less the kept boxes, which are never freed, but never under a
-	// quarter of it, so a small -eyecache does not end with every unpinned tile evicted at each make.
-	double TileBudgetLocked() const
-	{
-		const double left = m_budget - m_stats.boxBytes;
-		return left > m_budget * 0.25 ? left : m_budget * 0.25;
-	}
 	unsigned long long Id() const { return m_id; }
 
 	// #39 stage C: the tables a store at another eye spacing is made from (the tile table, the
@@ -225,6 +218,14 @@ public:
 	void DropResident();
 
 private:
+	// What the tiles may hold: the budget less the kept boxes, which are never freed, but never under a
+	// quarter of it, so a small -eyecache does not end with every unpinned tile evicted at each make.
+	// Under m_mutex.
+	double TileBudgetLocked() const
+	{
+		const double left = m_budget - m_stats.boxBytes;
+		return left > m_budget * 0.25 ? left : m_budget * 0.25;
+	}
 	enum
 	{
 		ST_ABSENT = 0,

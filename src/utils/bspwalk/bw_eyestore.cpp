@@ -12,9 +12,9 @@
 #include <algorithm>
 #include <float.h>
 
-// Eviction stops once the resident bytes are down to this share of the budget, so while
-// unpinned tiles can make the room, a cache over its budget runs EvictLocked about once per
-// quarter of the budget made rather than for every tile it makes. Each run still scans and
+// Eviction stops once the tiles' bytes are down to this share of the tile budget (TileBudgetLocked:
+// the budget less the kept boxes), so while unpinned tiles can make the room, a cache over it runs
+// EvictLocked about once per quarter of the tile budget made rather than for every tile it makes. Each run still scans and
 // sorts every tile; only how often it runs is bounded (and not even that while pinned tiles
 // hold the bytes above this mark).
 static const double EYE_CACHE_LOW_WATER = 0.75;
