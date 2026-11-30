@@ -38,7 +38,8 @@ struct EyeTileData
 	std::vector<unsigned char> source;	// EyeSource per sample
 	// per EYE_BOX_CHUNK and per EYE_BOX_SUPER samples: the exact box of their float positions (min x y z,
 	// max x y z), filled by EyeStore::Pin when it makes the tile, so a pass can decide a stretch of
-	// samples by a box without reading them (bw_vis.cpp, the window sweep's MirrorRunChunks)
+	// samples by a box without reading them (bw_vis.cpp, the window sweep's RunChunks). The store keeps
+	// a copy of both after the tile is evicted (EyeStore::TileBoxes).
 	std::vector<float> chunkBox, superBox;
 	std::vector<int> groupCl;			// per group: its cluster, ascending (-1 first)
 	std::vector<int> groupOfs;			// per group: its first sample; groupCl.size() + 1 entries
@@ -129,7 +130,8 @@ struct EyeStoreStats
 	long long occKept[EYE_STATS_LAYERS];
 	int tilesGenerated;			// tiles generated at least once
 	long long regenerations;	// generations past a tile's first (it was evicted and needed again)
-	double peakBytes;			// most bytes resident at once
+	double peakBytes;			// most bytes resident at once (the kept chunk boxes included)
+	double boxBytes;			// the chunk boxes kept of every tile made (EyeStore::TileBoxes)
 	double genSeconds;			// time inside the generator, summed over threads
 };
 
@@ -188,6 +190,19 @@ public:
 	// Recorded at a tile's first generation (0 and no box for a tile not made yet).
 	int TileCount( int tile ) const { return m_tileCount[tile]; }
 	const float *TileBox( int tile ) const { return &m_tileBox[(size_t)tile * 6]; }
+	// The tile's EYE_BOX_SUPER and EYE_BOX_CHUNK boxes (EyeTileData::superBox, chunkBox), kept from its
+	// first generation whether the tile is resident or not, so a pass can decide stretches of a tile it
+	// does not hold without making it again (bw_vis.cpp, the window sweep, #140). False for a tile not
+	// made yet. Their bytes count against the cache's budget (TileBudgetLocked): 6 floats per EYE_BOX_CHUNK
+	// samples, about 3 % of the tile's, held twice (here and in the tile's data) while it is resident.
+	bool TileBoxes( int tile, const float *&super, const float *&chunk ) const
+	{
+		if ( !m_slots[tile].generated.load() )
+			return false;
+		super = m_slots[tile].superBox.data();
+		chunk = m_slots[tile].chunkBox.data();
+		return true;
+	}
 
 	EyeStoreStats Stats() const;
 	double BudgetBytes() const { return m_budget; }
@@ -203,6 +218,14 @@ public:
 	void DropResident();
 
 private:
+	// What the tiles may hold: the budget less the kept boxes, which are never freed, but never under a
+	// quarter of it, so a small -eyecache does not end with every unpinned tile evicted at each make.
+	// Under m_mutex.
+	double TileBudgetLocked() const
+	{
+		const double left = m_budget - m_stats.boxBytes;
+		return left > m_budget * 0.25 ? left : m_budget * 0.25;
+	}
 	enum
 	{
 		ST_ABSENT = 0,
@@ -228,6 +251,7 @@ private:
 		std::atomic<long long> lastUse;
 		std::atomic<bool> generated;		// generated at least once (set under m_mutex, after 'groups')
 		std::vector<GroupFacts> groups;		// recorded at the first generation
+		std::vector<float> superBox, chunkBox;	// ... and the tile's EyeTileData::superBox, chunkBox (TileBoxes)
 	};
 	static void TileGroupFacts( const EyeTileData &d, std::vector<GroupFacts> &out, float box[6] );
 	static void WarmOne( int iThread, int item );

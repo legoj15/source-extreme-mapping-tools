@@ -12,9 +12,9 @@
 #include <algorithm>
 #include <float.h>
 
-// Eviction stops once the resident bytes are down to this share of the budget, so while
-// unpinned tiles can make the room, a cache over its budget runs EvictLocked about once per
-// quarter of the budget made rather than for every tile it makes. Each run still scans and
+// Eviction stops once the tiles' bytes are down to this share of the tile budget (TileBudgetLocked:
+// the budget less the kept boxes), so while unpinned tiles can make the room, a cache over it runs
+// EvictLocked about once per quarter of the tile budget made rather than for every tile it makes. Each run still scans and
 // sorts every tile; only how often it runs is bounded (and not even that while pinned tiles
 // hold the bytes above this mark).
 static const double EYE_CACHE_LOW_WATER = 0.75;
@@ -177,7 +177,11 @@ const EyeTileData &EyeStore::Pin( int tile )
 			const bool first = !s.generated.load();
 			float box[6];
 			if ( first )
+			{
 				TileGroupFacts( *d, s.groups, box );
+				s.superBox = d->superBox;
+				s.chunkBox = d->chunkBox;
+			}
 			m_genMicros.fetch_add( (long long)( ( Plat_FloatTime() - t0 ) * 1e6 ), std::memory_order_relaxed );
 			std::vector<EyeTileData *> freed;
 			{
@@ -194,6 +198,10 @@ const EyeTileData &EyeStore::Pin( int tile )
 					m_stats.occKept[MIN( m_tileSky[tile] + 1, EYE_STATS_LAYERS - 1 )] += d->occKept;
 					m_tileCount[tile] = d->Count();
 					memcpy( &m_tileBox[(size_t)tile * 6], box, sizeof( box ) );
+					// the kept boxes stay for the store's life: counted as resident bytes
+					const double boxBytes = (double)( s.superBox.capacity() + s.chunkBox.capacity() ) * sizeof( float );
+					m_bytes += boxBytes;
+					m_stats.boxBytes += boxBytes;
 					s.generated.store( true );
 				}
 				else
@@ -201,7 +209,7 @@ const EyeTileData &EyeStore::Pin( int tile )
 				m_stats.peakBytes = MAX( m_stats.peakBytes, m_bytes );
 				s.lastUse.store( m_clock.fetch_add( 1, std::memory_order_relaxed ) + 1, std::memory_order_relaxed );
 				s.word.store( ( (unsigned int)ST_RESIDENT << ST_SHIFT ) | 1 );
-				if ( m_bytes > m_budget )
+				if ( m_bytes - m_stats.boxBytes > TileBudgetLocked() )
 					EvictLocked( freed );
 			}
 			m_cv.notify_all();
@@ -233,7 +241,7 @@ void EyeStore::EvictLocked( std::vector<EyeTileData *> &freed )
 			lru.push_back( std::make_pair( m_slots[i].lastUse.load( std::memory_order_relaxed ), i ) );
 	}
 	std::sort( lru.begin(), lru.end() );
-	const double low = m_budget * EYE_CACHE_LOW_WATER;
+	const double low = m_stats.boxBytes + TileBudgetLocked() * EYE_CACHE_LOW_WATER;
 	for ( size_t k = 0; k < lru.size() && m_bytes > low; k++ )
 	{
 		Slot &s = m_slots[lru[k].second];

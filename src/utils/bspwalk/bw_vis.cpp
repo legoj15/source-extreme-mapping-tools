@@ -451,6 +451,8 @@ struct alignas( 64 ) PhaseLive
 	std::atomic<long long> mirrorEachNs;	// ... and the time
 	std::atomic<long long> mirrorReadEyes;	// ... eyes read in paired runs
 	std::atomic<long long> mirrorReadNs;	// ... and the time (the pairs they make not included)
+	std::atomic<long long> mirrorKnown;		// ... skipped runs that took the face's known count (the mirror count pass)
+	std::atomic<long long> mirrorBoxPassed;	// ... paired runs passed unpinned by their kept chunk boxes
 	std::atomic<int> face;					// the face the thread works on now, or -1
 	std::atomic<long long> faceWork;		// ... its candidate eyes
 	std::atomic<double> faceSince;			// ... since when
@@ -458,7 +460,8 @@ struct alignas( 64 ) PhaseLive
 		: gpuSegs( 0 ), gpuClear( 0 ), recheckGroups( 0 ), recheckSegs( 0 ), recheckNs( 0 ), sweepPairs( 0 ), sweepListed( 0 ),
 		  sweepDropped( 0 ), gpuNs( 0 ), gpuWaitNs( 0 ), cpuSegs( 0 ), mirrorPaths( 0 ), mirrorPairs( 0 ), mirrorNs( 0 ),
 		  mirrorSweeps( 0 ), mirrorSweepNs( 0 ), mirrorSweepFed( 0 ), mirrorSweepOut( 0 ), mirrorDecideNs( 0 ), mirrorFrontNs( 0 ),
-		  mirrorEachEyes( 0 ), mirrorEachNs( 0 ), mirrorReadEyes( 0 ), mirrorReadNs( 0 ), face( -1 ), faceWork( 0 ), faceSince( 0.0 )
+		  mirrorEachEyes( 0 ), mirrorEachNs( 0 ), mirrorReadEyes( 0 ), mirrorReadNs( 0 ), mirrorKnown( 0 ), mirrorBoxPassed( 0 ), face( -1 ),
+		  faceWork( 0 ), faceSince( 0.0 )
 	{
 	}
 };
@@ -488,6 +491,8 @@ enum
 	LIVE_MIRROR_EACH_NS,
 	LIVE_MIRROR_READ_EYES,
 	LIVE_MIRROR_READ_NS,
+	LIVE_MIRROR_KNOWN,
+	LIVE_MIRROR_BOX_PASSED,
 	LIVE_STORE_REGEN,		// the eye store's tile regenerations (not per thread: EyeStore::Stats)
 	LIVE_STORE_GEN_US,		// ... and its generator time, us
 	LIVE_COUNT
@@ -535,6 +540,8 @@ static void LiveSum( long long out[LIVE_COUNT] )
 		out[LIVE_MIRROR_EACH_NS] += l.mirrorEachNs.load( std::memory_order_relaxed );
 		out[LIVE_MIRROR_READ_EYES] += l.mirrorReadEyes.load( std::memory_order_relaxed );
 		out[LIVE_MIRROR_READ_NS] += l.mirrorReadNs.load( std::memory_order_relaxed );
+		out[LIVE_MIRROR_KNOWN] += l.mirrorKnown.load( std::memory_order_relaxed );
+		out[LIVE_MIRROR_BOX_PASSED] += l.mirrorBoxPassed.load( std::memory_order_relaxed );
 	}
 	if ( s_pStore )
 	{
@@ -623,6 +630,9 @@ static void PhaseCounts( char *buf, size_t size, const long long c[LIVE_COUNT] )
 			 "counted one by one %.1f thread-s, %lld eyes read in paired runs %.1f thread-s]",
 			 c[LIVE_MIRROR_DECIDE_NS] * 1e-9, c[LIVE_MIRROR_FRONT_NS] * 1e-9, c[LIVE_MIRROR_EACH_EYES], c[LIVE_MIRROR_EACH_NS] * 1e-9,
 			 c[LIVE_MIRROR_READ_EYES], c[LIVE_MIRROR_READ_NS] * 1e-9 );
+	if ( c[LIVE_MIRROR_SWEEPS] )
+		add( " [%lld skipped runs took the face's known count, %lld paired runs passed unpinned by their kept boxes]",
+			 c[LIVE_MIRROR_KNOWN], c[LIVE_MIRROR_BOX_PASSED] );
 	if ( c[LIVE_STORE_REGEN] > 0 )
 		add( "; %lld eye tiles made again after eviction", c[LIVE_STORE_REGEN] );
 	if ( c[LIVE_STORE_GEN_US] > 0 )
@@ -635,7 +645,7 @@ static void PhaseCounts( char *buf, size_t size, const long long c[LIVE_COUNT] )
 // PhaseLive row, never from s_Batch or s_Pending, which the main thread may be changing.
 static void WatchdogLine()
 {
-	char line[1024];
+	char line[2048];
 	const double now = Plat_FloatTime();
 	Q_snprintf( line, sizeof( line ), "%s: still running at %.0f s", s_PhaseName, now - s_PhaseT0 );
 	BatchedProgress bp;
@@ -763,7 +773,7 @@ public:
 		const double busy = BatchedBusyTake();
 		long long c[LIVE_COUNT];
 		LiveSum( c );
-		char name[192], line[1024];
+		char name[192], line[2048];
 		double t0;
 		{
 			std::lock_guard<std::mutex> lock( s_PhaseMutex );
@@ -5024,6 +5034,7 @@ struct FaceThread
 	bool playerPass = false;
 	std::vector<long long> cubeIds;
 	std::vector<unsigned char> chunkCube;	// SweepThroughMirror's chunk: per candidate, an env_cubemap eye
+	int mirrorItem = -1;					// FaceMirrorOne: the batch item, for its known counts (MirrorKnownFor)
 };
 
 // -traceface: names eye 'id' (the eye a clear pair reached) and keeps it as the face's
@@ -6158,26 +6169,39 @@ enum MirrorRunWay
 	MIRROR_RUN_PAIRED
 };
 
-// A run of a bucket whose BucketSide is 'side', in the tile box b (NULL: no box, paired): its way
-// (the #140 comment above MirrorWindow).
-static int MirrorRunDecide( int side, const VisFace &fm, const VisFace &R, const VisFace &f, bool cull, const float *b,
-							const MirrorWindow &mw )
+// How the box b of a run of a bucket whose BucketSide is 'side' keeps its eyes, the window aside:
+// MIRROR_RUN_NONE, ALL, FRONT (the mirror's count of those in front of it) or EACH (their images
+// straddle the face's plane: counted per face). fb: b cut to its part in front of the mirror, set
+// unless NONE. The value depends on the run's eyes and the planes of fm, R and f only, so every mirror
+// whose planes are bitwise the same takes a run the same way (the mirror count pass, #140).
+static int MirrorRunKind( int side, const VisFace &fm, const VisFace &R, const VisFace &f, bool cull, const float *b, double *fb )
 {
-	if ( !b )
-		return MIRROR_RUN_PAIRED;
 	const int cand = side == 1 ? 1 : MirrorBoxSide( fm.n, fm.d, b );
 	const int front = MirrorBoxSide( R.n, R.d, b );
-	double fb[6];
 	if ( !cand || !front || !MirrorFrontBox( R, b, fb ) )
 		return MIRROR_RUN_NONE;
 	const int img = cull ? MirrorImageBoxSide( f, R, fb ) : 1;
 	if ( !img )
 		return MIRROR_RUN_NONE;
-	if ( MirrorWindowMayPass( mw, R, fb ) )
-		return MIRROR_RUN_PAIRED;
 	if ( img == 2 )
 		return MIRROR_RUN_EACH;
 	return cand == 1 && front == 1 ? MIRROR_RUN_ALL : MIRROR_RUN_FRONT;
+}
+
+// A run of a bucket whose BucketSide is 'side', in the tile box b (NULL: no box, paired): its way
+// (the #140 comment above MirrorWindow): MirrorRunKind's, or paired where the window may pass.
+static int MirrorRunDecide( int side, const VisFace &fm, const VisFace &R, const VisFace &f, bool cull, const float *b,
+							const MirrorWindow &mw )
+{
+	if ( !b )
+		return MIRROR_RUN_PAIRED;
+	double fb[6];
+	const int kind = MirrorRunKind( side, fm, R, f, cull, b, fb );
+	if ( kind == MIRROR_RUN_NONE )
+		return MIRROR_RUN_NONE;
+	if ( MirrorWindowMayPass( mw, R, fb ) )
+		return MIRROR_RUN_PAIRED;
+	return kind;
 }
 
 // The eye runs a window sweep walks (#140): a face mirror's candidate buckets in the candidate order,
@@ -6203,6 +6227,8 @@ public:
 	// while the run is pinned: the chunk boxes of the eye list that holds it (EYE_BOX_SUPER and
 	// EYE_BOX_CHUNK eyes each, EyeChunkBoxes) and the place of its first eye in that list
 	virtual void Boxes( int ri, const float *&super, const float *&chunk, int &first ) const = 0;
+	// pinned or not: the same boxes as Boxes (the store's, EyeStore::TileBoxes); false when there are none
+	virtual bool ResidentBoxes( int ri, const float *&super, const float *&chunk, int &first ) const = 0;
 };
 
 class StoreMirrorRuns : public MirrorRuns
@@ -6237,6 +6263,12 @@ public:
 		super = d.superBox.data();
 		chunk = d.chunkBox.data();
 		first = run.start;
+	}
+	bool ResidentBoxes( int ri, const float *&super, const float *&chunk, int &first ) const
+	{
+		const EyeRun &run = s_BucketRuns[ri];
+		first = run.start;
+		return s_pStore->TileBoxes( run.tile, super, chunk );
 	}
 
 private:
@@ -6315,15 +6347,13 @@ static size_t MirrorStretchKept( int side, const float *e, const float *chunk, i
 	return kept;
 }
 
-// How many of the eyes of run ri (pinned) MirrorEyeKept keeps.
-static size_t MirrorEyesKept( MirrorRuns &runs, int side, int ri, const float *e, const VisFace &fm, const VisFace &R,
-							  const VisFace &f, bool cull )
+// How many of a run's n eyes (e: its eyes, pinned; super, chunk, first: the boxes of the list that
+// holds it, MirrorRuns::Boxes) MirrorEyeKept keeps.
+static size_t MirrorEyesKeptIn( int side, const float *e, const float *super, const float *chunk, int first, int n,
+								const VisFace &fm, const VisFace &R, const VisFace &f, bool cull )
 {
-	const float *super, *chunk;
-	int first;
-	runs.Boxes( ri, super, chunk, first );
 	size_t kept = 0;
-	RunChunks( super, EYE_BOX_SUPER, first, 0, runs.Count( ri ), [&]( int i0, int i1, const float *box ) {
+	RunChunks( super, EYE_BOX_SUPER, first, 0, n, [&]( int i0, int i1, const float *box ) {
 		const int way = MirrorKeptWay( side, fm, R, f, cull, box );
 		if ( way == MIRROR_RUN_ALL )
 			kept += (size_t)( i1 - i0 );
@@ -6333,14 +6363,22 @@ static size_t MirrorEyesKept( MirrorRuns &runs, int side, int ri, const float *e
 	return kept;
 }
 
-// How many of the eyes of run ri (pinned) pass MirrorEyeFront.
-static int MirrorEyesFront( MirrorRuns &runs, int side, int ri, const float *e, const VisFace &fm, const VisFace &R )
+// How many of the eyes of run ri (pinned) MirrorEyeKept keeps.
+static size_t MirrorEyesKept( MirrorRuns &runs, int side, int ri, const float *e, const VisFace &fm, const VisFace &R,
+							  const VisFace &f, bool cull )
 {
 	const float *super, *chunk;
 	int first;
 	runs.Boxes( ri, super, chunk, first );
+	return MirrorEyesKeptIn( side, e, super, chunk, first, runs.Count( ri ), fm, R, f, cull );
+}
+
+// How many of a run's n eyes (as MirrorEyesKeptIn) pass MirrorEyeFront.
+static int MirrorEyesFrontIn( int side, const float *e, const float *super, const float *chunk, int first, int n, const VisFace &fm,
+							  const VisFace &R )
+{
 	int kept = 0;
-	RunChunks( super, EYE_BOX_SUPER, first, 0, runs.Count( ri ), [&]( int s0, int s1, const float *sbox ) {
+	RunChunks( super, EYE_BOX_SUPER, first, 0, n, [&]( int s0, int s1, const float *sbox ) {
 		const int sway = MirrorFrontWay( side, fm, R, sbox );
 		if ( sway == MIRROR_RUN_ALL )
 			kept += s1 - s0;
@@ -6361,6 +6399,15 @@ static int MirrorEyesFront( MirrorRuns &runs, int side, int ri, const float *e, 
 	return kept;
 }
 
+// How many of the eyes of run ri (pinned) pass MirrorEyeFront.
+static int MirrorEyesFront( MirrorRuns &runs, int side, int ri, const float *e, const VisFace &fm, const VisFace &R )
+{
+	const float *super, *chunk;
+	int first;
+	runs.Boxes( ri, super, chunk, first );
+	return MirrorEyesFrontIn( side, e, super, chunk, first, runs.Count( ri ), fm, R );
+}
+
 static size_t MirrorRunKept( MirrorRuns &runs, int side, int ri, const VisFace &fm, const VisFace &R, const VisFace &f, bool cull )
 {
 	const float *e = runs.Pin( ri );
@@ -6379,7 +6426,9 @@ static size_t MirrorRunKept( MirrorRuns &runs, int side, int ri, const VisFace &
 // the lock of the mirror they had all reached). A mirror's runs are counted at its first use, under
 // the entry's lock, where another mirror of the plane has not counted them already; a new store or
 // run list (a refinement level) starts the entry again. A run left uncounted reads -1, and
-// MirrorWindowSweep then counts its eyes itself.
+// MirrorWindowSweep then counts its eyes itself. In the face pass the mirror count pass fills the
+// entries of every capped mirror a face may sweep before the mirror loop, tile by tile (#140), so
+// the fill here finds them counted.
 struct MirrorFrontCounts
 {
 	std::mutex lock;
@@ -6387,6 +6436,7 @@ struct MirrorFrontCounts
 	const void *runs = NULL;
 	std::vector<int> n;				// per run of the run list: the count, -1 where it was not counted
 	std::vector<int> mirrors;		// the mirrors whose runs are counted in n
+	int index = -1;					// its place in s_FrontCounts
 };
 static std::mutex s_FrontCountsLock;
 static std::vector< std::unique_ptr<MirrorFrontCounts> > s_FrontCounts;	// one per plane pair (s_FrontKeys)
@@ -6405,7 +6455,29 @@ static MirrorFrontCounts &MirrorFrontCountsFor( const VisFace &fm, const VisFace
 	}
 	s_FrontKeys.push_back( key );
 	s_FrontCounts.emplace_back( new MirrorFrontCounts );
+	s_FrontCounts.back()->index = (int)s_FrontCounts.size() - 1;
 	return *s_FrontCounts.back();
+}
+
+// mc.lock held: mc emptied when the store or the run list it counted is not this one.
+static void MirrorFrontCountsFresh( MirrorFrontCounts &mc, unsigned long long store, const void *runs, size_t runList )
+{
+	if ( mc.store != store || mc.runs != runs || mc.n.size() != runList )
+	{
+		mc.store = store;
+		mc.runs = runs;
+		mc.n.assign( runList, -1 );
+		mc.mirrors.clear();
+	}
+}
+
+// Does mirror plane pair (fm, R) take its count of the run in box b (side: its bucket's BucketSide)?
+// MirrorRunKind's FRONT and EACH boxes, for a face whose images all lie in front.
+static inline bool MirrorFrontCounted( int side, const VisFace &fm, const VisFace &R, const float *b )
+{
+	const int cand = side == 1 ? 1 : MirrorBoxSide( fm.n, fm.d, b );
+	const int front = MirrorBoxSide( R.n, R.d, b );
+	return cand && front && !( cand == 1 && front == 1 );
 }
 
 // mc's counts for these runs (those of mirror 'mirror'), made if they are not. The reference is read
@@ -6418,13 +6490,7 @@ static const std::vector<int> &MirrorFrontCountsOf( MirrorFrontCounts &mc, int m
 													const VisFace &R )
 {
 	std::lock_guard<std::mutex> lock( mc.lock );
-	if ( mc.store != runs.Store() || mc.runs != runs.List() || mc.n.size() != runs.RunList() )
-	{
-		mc.store = runs.Store();
-		mc.runs = runs.List();
-		mc.n.assign( runs.RunList(), -1 );
-		mc.mirrors.clear();
-	}
+	MirrorFrontCountsFresh( mc, runs.Store(), runs.List(), runs.RunList() );
 	if ( std::find( mc.mirrors.begin(), mc.mirrors.end(), mirror ) != mc.mirrors.end() )
 		return mc.n;
 	mc.mirrors.push_back( mirror );
@@ -6437,11 +6503,7 @@ static const std::vector<int> &MirrorFrontCountsOf( MirrorFrontCounts &mc, int m
 			if ( mc.n[ri] >= 0 )
 				continue;
 			const float *b = runs.Box( ri );
-			if ( !b )
-				continue;
-			const int cand = side == 1 ? 1 : MirrorBoxSide( fm.n, fm.d, b );
-			const int front = MirrorBoxSide( R.n, R.d, b );
-			if ( !cand || !front || ( cand == 1 && front == 1 ) )
+			if ( !b || !MirrorFrontCounted( side, fm, R, b ) )
 				continue;
 			const float *e = runs.Pin( ri );
 			const int n = MirrorEyesFront( runs, side, ri, e, fm, R );
@@ -6465,11 +6527,28 @@ public:
 					   const std::vector<unsigned long long> &ranks ) = 0;
 };
 
+// The kept counts the mirror count pass made for one face and mirror plane pair before the mirror loop
+// (#140): per run whose box leaves its images straddling the face's plane (MirrorRunKind EACH), the
+// eyes MirrorEyeKept keeps, a value of the run's eyes and the three planes only, so the same for every
+// mirror of the pair. Runs ascending; a run not listed reads -1 (MirrorWindowSweep then counts it).
+struct MirrorKnownKept
+{
+	const int *run = NULL, *count = NULL;
+	size_t n = 0;
+	int Kept( int ri ) const
+	{
+		const int *at = std::lower_bound( run, run + n, ri );
+		return at != run + n && *at == ri ? count[at - run] : -1;
+	}
+};
+
 // What MirrorWindowSweep did with the runs before the last paired one: skipped (all = by the box
-// keeping every eye, counted = eye by eye, fronted = by the mirror's count), and the eyes it paired.
+// keeping every eye, counted = eye by eye, fronted = by the mirror's count, known = by the face's
+// known count), and the eyes it paired.
 struct MirrorWindowStats
 {
-	long long skipped = 0, all = 0, counted = 0, fronted = 0, fed = 0;
+	long long skipped = 0, all = 0, counted = 0, fronted = 0, known = 0, fed = 0;
+	long long boxPassed = 0;	// paired runs none of whose kept chunk boxes pairs, passed unpinned with their kept count
 	long long eyesOut = 0;	// of 'fed', the eyes left unpaired (by their chunk's box, RunChunks, or MirrorEyeMayPass)
 	long long eachEyes = 0, readEyes = 0;	// eyes counted one by one in skipped runs, and read in paired ones
 	long long chunkWays[MIRROR_RUN_PAIRED + 1] = {};	// the paired runs' stretches (both chunk sizes), by the way their box takes them
@@ -6481,13 +6560,17 @@ struct MirrorWindowStats
 // the runs no pair of which can be in the window or whose box keeps no eye (MirrorRunDecide): every
 // pair of theirs would have been -1, or there are none. A first pass decides each run by its box; the
 // second hands the paired runs' kept eyes to 'sink', counting the kept eyes of the runs between them
-// for the ranks (mc: the mirror's count cache), and stops after the last run that pairs: the ranks
-// after it are never read. A paired run's eyes are copied out and its tile unpinned before the sink
-// sees them, as CandidateChunk copies a chunk out: the sink may flush pairs to the GPU, and a thread
-// holds a pin only while it reads one run.
+// for the ranks (mc: the mirror's count cache; known, may be NULL: the face's known counts), and stops
+// after the last run that pairs: the ranks after it are never read. A paired run's eyes are copied out
+// and its tile unpinned before the sink sees them, as CandidateChunk copies a chunk out: the sink may
+// flush pairs to the GPU, and a thread holds a pin only while it reads one run. A paired run none of
+// whose chunk boxes the store keeps (EyeStore::TileBoxes) pairs is not pinned at all when its kept
+// count is known without reading it (its box, mc or known): the pinned walk would decide every
+// stretch by the same boxes and pair nothing, only count (#140: on fightspace3, where the tiles do
+// not fit the cache at level 1, each such pin made a tile again).
 static bool MirrorWindowSweep( MirrorRuns &runs, const VisFace &fm, const VisFace &R, const VisFace &f, bool cull,
-							   const MirrorWindow &mw, MirrorFrontCounts &mc, int mirror, MirrorSweepScratch &s, MirrorPairSink &sink,
-							   MirrorWindowStats &st )
+							   const MirrorWindow &mw, MirrorFrontCounts &mc, const MirrorKnownKept *known, int mirror,
+							   MirrorSweepScratch &s, MirrorPairSink &sink, MirrorWindowStats &st )
 {
 	// per run in the candidate order: its MirrorRunWay
 	s.ways.clear();
@@ -6503,18 +6586,20 @@ static bool MirrorWindowSweep( MirrorRuns &runs, const VisFace &fm, const VisFac
 				last = s.ways.size();
 		}
 	}
-	bool front = false;	// a run before it takes the mirror's count
-	for ( size_t k = 0; k < last && !front; k++ )
-		front = s.ways[k] == MIRROR_RUN_FRONT;
-	double tNow = Plat_FloatTime();
-	st.decideS += tNow - tPart;
-	tPart = tNow;
+	st.decideS += Plat_FloatTime() - tPart;
 	// read without mc.lock: entries are written once, under the lock, before the call that returns them,
 	// and mc.n is only reassigned when the store or run list changes, which is between refinement levels
-	// (never while a level's faces run)
-	const std::vector<int> *counts = front ? &MirrorFrontCountsOf( mc, mirror, runs, fm, R ) : NULL;
-	tNow = Plat_FloatTime();
-	st.frontS += tNow - tPart;
+	// (never while a level's faces run). Fetched at the first run that takes the mirror's count.
+	const std::vector<int> *counts = NULL;
+	auto frontCounts = [&]() -> const std::vector<int> & {
+		if ( !counts )
+		{
+			const double t0 = Plat_FloatTime();
+			counts = &MirrorFrontCountsOf( mc, mirror, runs, fm, R );
+			st.frontS += Plat_FloatTime() - t0;
+		}
+		return *counts;
+	};
 	unsigned long long kept = 0;	// the eyes kept so far in the candidate order: the next one's rank
 	size_t at = 0;
 	for ( size_t q = 0; q < runs.Buckets() && at < last; q++ )
@@ -6532,10 +6617,15 @@ static bool MirrorWindowSweep( MirrorRuns &runs, const VisFace &fm, const VisFac
 					st.all++;
 					kept += (unsigned long long)runs.Count( ri );
 				}
-				else if ( way == MIRROR_RUN_FRONT && ( *counts )[ri] >= 0 )
+				else if ( way == MIRROR_RUN_FRONT && frontCounts()[ri] >= 0 )
 				{
 					st.fronted++;
-					kept += (unsigned long long)( *counts )[ri];
+					kept += (unsigned long long)frontCounts()[ri];
+				}
+				else if ( way == MIRROR_RUN_EACH && known && known->Kept( ri ) >= 0 )
+				{
+					st.known++;
+					kept += (unsigned long long)known->Kept( ri );
 				}
 				else if ( way == MIRROR_RUN_EACH || way == MIRROR_RUN_FRONT )
 				{
@@ -6547,13 +6637,66 @@ static bool MirrorWindowSweep( MirrorRuns &runs, const VisFace &fm, const VisFac
 				}
 				continue;
 			}
+			const int n = runs.Count( ri );
+			int rfirst;
+			const float *rsuper, *rchunk;
+			const float *rbox = runs.Box( ri );
+			if ( rbox && runs.ResidentBoxes( ri, rsuper, rchunk, rfirst ) )
+			{
+				// the pinned walk below pairs eyes only in a 64-eye stretch whose box MirrorRunDecide pairs,
+				// inside a 1024-eye stretch whose box it pairs: the same decisions on the same boxes
+				bool pairs = false;
+				for ( int s0 = 0; s0 < n && !pairs; )
+				{
+					const int ks = ( rfirst + s0 ) / EYE_BOX_SUPER;
+					const int s1 = MIN( n, ( ks + 1 ) * EYE_BOX_SUPER - rfirst );
+					if ( MirrorRunDecide( side, fm, R, f, cull, &rsuper[(size_t)ks * 6], mw ) == MIRROR_RUN_PAIRED )
+					{
+						for ( int c0 = s0; c0 < s1 && !pairs; )
+						{
+							const int kc = ( rfirst + c0 ) / EYE_BOX_CHUNK;
+							pairs = MirrorRunDecide( side, fm, R, f, cull, &rchunk[(size_t)kc * 6], mw ) == MIRROR_RUN_PAIRED;
+							c0 = MIN( s1, ( kc + 1 ) * EYE_BOX_CHUNK - rfirst );
+						}
+					}
+					s0 = s1;
+				}
+				long long k = -1;
+				if ( !pairs )
+				{
+					double fb[6];
+					switch ( MirrorRunKind( side, fm, R, f, cull, rbox, fb ) )
+					{
+					case MIRROR_RUN_NONE:
+						k = 0;
+						break;
+					case MIRROR_RUN_ALL:
+						k = n;
+						break;
+					case MIRROR_RUN_FRONT:
+						k = frontCounts()[ri];
+						break;
+					default:
+						k = known ? known->Kept( ri ) : -1;
+						break;
+					}
+				}
+				if ( k >= 0 )
+				{
+					// every kept eye of the run takes its rank and none pairs, as in the walk below
+					kept += (unsigned long long)k;
+					st.eyesOut += k;
+					st.fed += k;
+					st.boxPassed++;
+					continue;
+				}
+			}
 			const double tRead = Plat_FloatTime();
 			s.img.clear();
 			s.via.clear();
 			s.ids.clear();
 			s.ranks.clear();
 			const float *e0 = runs.Pin( ri );
-			const int n = runs.Count( ri );
 			const unsigned long long kept0 = kept;
 			const float *super, *chunk;
 			int first;
@@ -6719,8 +6862,10 @@ static double StoreWorld()
 	return w;
 }
 
+static bool MirrorKnownFor( int item, int key, MirrorKnownKept &out );
+
 // SweepThroughMirror for a face mirror (#140): MirrorWindowSweep over the mirror's candidates in the
-// eye store.
+// eye store, with the face's known counts of the mirror count pass.
 static bool SweepThroughWindow( int iThread, FaceThread &t, int mirror, int fi )
 {
 	const VisFace &f = s_Faces[fi];
@@ -6735,7 +6880,10 @@ static bool SweepThroughWindow( int iThread, FaceThread &t, int mirror, int fi )
 	t.ids.clear();
 	t.mirrorRank.clear();
 	const VisFace &fm = s_Faces[t.sweep.fi];
-	bool seen = MirrorWindowSweep( runs, fm, R, f, !f.twoSided && !f.disp, mw, MirrorFrontCountsFor( fm, R ), mirror, t.window, sink,
+	MirrorFrontCounts &mc = MirrorFrontCountsFor( fm, R );
+	MirrorKnownKept known;
+	const bool haveKnown = MirrorKnownFor( t.mirrorItem, mc.index, known );
+	bool seen = MirrorWindowSweep( runs, fm, R, f, !f.twoSided && !f.disp, mw, mc, haveKnown ? &known : NULL, mirror, t.window, sink,
 								   st );
 	if ( !seen && !t.pts.empty() )
 		seen = ConfirmPairs( iThread, t, mirror, fi, 0, t.mirrorRank.data() );
@@ -6747,6 +6895,8 @@ static bool SweepThroughWindow( int iThread, FaceThread &t, int mirror, int fi )
 	LiveAddSeconds( live.mirrorEachNs, st.eachS );
 	LiveAdd( live.mirrorReadEyes, st.readEyes );
 	LiveAddSeconds( live.mirrorReadNs, st.readS );
+	LiveAdd( live.mirrorKnown, st.known );
+	LiveAdd( live.mirrorBoxPassed, st.boxPassed );
 	// the eyes kept, paired or left out by MirrorEyeMayPass (the old sweep paired every one); #149: not the search for a player eye's
 	if ( !t.playerPass )
 		s_Counters[iThread].sweepEyes += st.fed;
@@ -6814,6 +6964,11 @@ public:
 		chunk = chunkB.data();
 		first = ofs[ri];
 	}
+	bool ResidentBoxes( int ri, const float *&super, const float *&chunk, int &first ) const
+	{
+		Boxes( ri, super, chunk, first );
+		return true;
+	}
 };
 
 // -selftest's sink: the pairs ConfirmPairs would make whose crossing is in the window, as (rank,
@@ -6857,8 +7012,8 @@ private:
 	bool m_twoSided;
 };
 
-int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &counted, long long &fronted, long long &paired,
-								long long &eyesOut, long long &chunksOut, int &linScenesOut )
+int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &counted, long long &fronted, long long &known,
+								long long &boxPassed, long long &paired, long long &eyesOut, long long &chunksOut, int &linScenesOut )
 {
 	unsigned long long rng = 140;
 	auto rnd = [&rng]( double lo, double hi ) {
@@ -6976,12 +7131,25 @@ int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &c
 			}
 			rng = Mix64( rng );
 			const int n = edge ? 1 : 1 + (int)( rng % 200 );
+			// scenes 2 and 3: each run starts and ends with a chunk's worth of eyes just above the mirror
+			// plane, far past its side, which no window pair reaches: the chunk that holds a run's first
+			// eye then holds no eye that pairs, while the run's own eyes may (#140: a paired run is passed
+			// unpinned only when no chunk box of it pairs, its first chunk's or a later one's)
+			const int pad = !edge && ( scene == 2 || scene == 3 ) ? EYE_BOX_CHUNK : 0;
 			float b[6] = { FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
-			for ( int i = 0; i < n; i++ )
+			for ( int i = 0; i < n + 2 * pad; i++ )
 			{
+				dvec3 at = rc, spread = half;
+				if ( i < pad || i >= n + pad )
+				{
+					const double fu = rnd( 0, 32 );
+					const double fv = rnd( -hv, hv );
+					at = c + u * ( 12 * hu + fu ) + v * fv + R.n * 2.0;
+					spread = dvec3( 1, 1, 1 );
+				}
 				for ( int a = 0; a < 3; a++ )
 				{
-					float x = (float)( rc[a] + rnd( -half[a], half[a] ) );
+					float x = (float)( at[a] + rnd( -spread[a], spread[a] ) );
 					runs.e.push_back( x );
 					b[a] = MIN( b[a], x );
 					b[3 + a] = MAX( b[3 + a], x );
@@ -7069,8 +7237,31 @@ int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &c
 		MirrorFrontCounts mc;
 		MirrorSweepScratch scratch;
 		SelftestPairSink newPairs( runs, key, rays, samples, confirm, R, f.twoSided );
-		MirrorWindowSweep( runs, R, R, f, cull, mw, mc, 0, scratch, newPairs, st );
-		if ( oldPairs.pairs != newPairs.pairs || newPairs.pinned || runs.pinned )
+		MirrorWindowSweep( runs, R, R, f, cull, mw, mc, NULL, 0, scratch, newPairs, st );
+		// again with the face's known counts as the mirror count pass makes them (#140: MirrorItemOne's
+		// runs, MirrorCountTileOne's count) and the count cache the first sweep filled
+		std::vector<int> knownRun, knownCount;
+		for ( size_t q = 0; q < runs.Buckets(); q++ )
+		{
+			for ( int r = 0; r < runs.Runs( q ); r++ )
+			{
+				const int ri = runs.Run( q, r );
+				double fb[6];
+				if ( MirrorRunKind( runs.Side( q ), R, R, f, cull, runs.Box( ri ), fb ) != MIRROR_RUN_EACH )
+					continue;
+				knownRun.push_back( ri );
+				knownCount.push_back( (int)MirrorEyesKeptIn( runs.Side( q ), &runs.e[(size_t)runs.ofs[ri] * 3], runs.superB.data(),
+															 runs.chunkB.data(), runs.ofs[ri], runs.Count( ri ), R, R, f, cull ) );
+			}
+		}
+		MirrorKnownKept kk;
+		kk.run = knownRun.data();
+		kk.count = knownCount.data();
+		kk.n = knownRun.size();
+		SelftestPairSink knownPairs( runs, key, rays, samples, confirm, R, f.twoSided );
+		MirrorWindowSweep( runs, R, R, f, cull, mw, mc, &kk, 0, scratch, knownPairs, st );
+		if ( oldPairs.pairs != newPairs.pairs || oldPairs.pairs != knownPairs.pairs || newPairs.pinned || knownPairs.pinned ||
+			 runs.pinned )
 			bad++;
 		paired += (long long)oldPairs.pairs.size();
 	}
@@ -7078,6 +7269,8 @@ int BwVis_MirrorWindowSelftest( long long &skipped, long long &all, long long &c
 	all = st.all;
 	counted = st.counted;
 	fronted = st.fronted;
+	known = st.known;
+	boxPassed = st.boxPassed;
 	eyesOut = st.eyesOut;
 	chunksOut = st.chunkWays[MIRROR_RUN_NONE] + st.chunkWays[MIRROR_RUN_ALL] + st.chunkWays[MIRROR_RUN_EACH] +
 				st.chunkWays[MIRROR_RUN_FRONT];
@@ -8598,6 +8791,7 @@ static void FaceMirrorOne( int iThread, int item )
 	FaceThread &t = s_FaceThreads[iThread];
 	FaceSamples hold( t, p );
 	LiveFace live( iThread, fi, p.job.n );
+	t.mirrorItem = item;
 	t.trace = Traced( fi ) ? fi : -1;
 	t.phase = "";
 	t.twoSided = s_Faces[fi].twoSided || s_Faces[fi].disp;
@@ -8839,6 +9033,412 @@ static void FaceMirrorOne( int iThread, int item )
 				: "no viewpoint in solid sees it" );
 }
 
+//-----------------------------------------------------------------------------
+// The mirror count pass (#140). A sweep through a capped mirror (SweepThroughWindow) needs, for the
+// ranks of the eyes it pairs, the kept count of every run it passes over that its box leaves undecided:
+// the mirror's count of eyes in front of it (MirrorFrontCounts, one per mirror plane pair) or, where
+// the images straddle the face's plane, a count per face (MirrorRunKind EACH). Both are values of the
+// run's eyes and the planes alone, so one count serves every sweep of that face (or that plane pair)
+// through any mirror of the pair: fightspace3's 900 water faces lie in a few planes. The face-major
+// mirror loop counted them sweep by sweep, reading each run's tile when it came to it; past the cache
+// budget (fightspace3 at level 1) every face and mirror made the evicted tiles again, and the mirror's
+// count filled under its lock on one thread. This pass counts them before the loop, tile by tile: each
+// tile pinned once, every (plane pair, run) and (face, plane pair, run) in it counted, in parallel. The
+// sweeps then read the counts (MirrorKnownKept, MirrorFrontCountsOf finds its runs counted) and pin a
+// tile only to pair its eyes. The counts are the ones the sweep would make itself, so every rank, pair
+// and verdict is the same, and a run the pass did not count is counted by the sweep as before.
+// The face counts are held for a group of the batch's faces at a time, MIRROR_COUNT_BYTES at most
+// (one face's may pass it): the pass and the mirror loop run group by group.
+//-----------------------------------------------------------------------------
+static const double MIRROR_COUNT_BYTES = 256.0 * 1024 * 1024;
+
+struct MirrorKeySet		// one mirror plane pair of the batch's capped mirrors
+{
+	MirrorFrontCounts *mc;
+	int mirror;					// a mirror of the pair: its planes are the pair's
+	std::vector<int> mirrors;	// the capped mirrors of the pair a sweep can go through
+	std::vector<int> runs;		// the union of their candidate runs, ascending
+	std::vector<signed char> side;	// ... each one's bucket's BucketSide (1 or 2)
+};
+struct MirrorCountEntry	// one count the pass makes
+{
+	int ri;			// the run
+	int item;		// the batch item whose face count it is, -1 for the plane pair's count
+	int at;			// ... its place in that item's lists
+	short key;		// the plane pair (s_MirrorKeys)
+	signed char side;
+};
+struct MirrorKnownSlot	// one face's known counts for one plane pair
+{
+	int key;		// MirrorFrontCounts::index
+	size_t first, n;
+};
+static std::vector<MirrorKeySet> s_MirrorKeys;
+static std::vector< std::vector<int> > s_ItemKeys;				// per batch item: its plane pairs (s_MirrorKeys), ascending
+static std::vector< std::vector<MirrorKnownSlot> > s_KnownSlots;	// per batch item: its slots (one per plane pair with counts)
+static std::vector< std::vector<int> > s_KnownRun, s_KnownCount;	// per batch item: its slots' runs and counts
+static std::vector<long long> s_ItemCounts;						// per batch item: its face counts (the grouping)
+static std::vector<int> s_MirrorGroup;							// the batch items of the group being run
+static std::vector<int> s_McOfs, s_McTiles;						// the pass's entries by tile (CSR), the tiles with one
+static std::vector<MirrorCountEntry> s_McEntries;
+
+static bool MirrorKnownFor( int item, int key, MirrorKnownKept &out )
+{
+	if ( item < 0 || item >= (int)s_KnownSlots.size() )
+		return false;
+	const std::vector<MirrorKnownSlot> &slots = s_KnownSlots[item];
+	for ( size_t k = 0; k < slots.size(); k++ )
+	{
+		if ( slots[k].key != key )
+			continue;
+		out.run = s_KnownRun[item].data() + slots[k].first;
+		out.count = s_KnownCount[item].data() + slots[k].first;
+		out.n = slots[k].n;
+		return true;
+	}
+	return false;
+}
+
+// May face p's mirror loop sweep through capped mirror r (SweepThroughMirror's face-mirror branch)?
+static inline bool MirrorSweepable( int r )
+{
+	return s_MirrorCapped[r] && s_MirrorBare[r] != MIRROR_BARE && !s_MirrorFace[r].disp;
+}
+
+// Per open batch item, by s_McStep: MC_KEYS, the plane pairs of the capped mirrors it lies in front of
+// (s_ItemKeys); MC_COUNT (after MirrorKeyRuns), how many face counts it needs (s_ItemCounts: its keys'
+// runs whose box is MirrorRunKind EACH for it; none for a face that does not cull); MC_LIST, its slots
+// and runs, with their counts -1 until the pass reads the tiles.
+enum { MC_KEYS, MC_COUNT, MC_LIST };
+static int s_McStep;
+static void MirrorItemOne( int, int item )
+{
+	const PassFace &p = s_Batch[item];
+	std::vector<int> &keys = s_ItemKeys[item];
+	if ( p.done )
+		return;
+	const bool list = s_McStep == MC_LIST;
+	if ( s_McStep == MC_KEYS )
+	{
+		keys.clear();
+		const VisFace &f = s_Faces[p.fi];
+		for ( size_t k = 0; k < s_MirrorKeys.size(); k++ )
+		{
+			const MirrorKeySet &ks = s_MirrorKeys[k];
+			for ( size_t i = 0; i < ks.mirrors.size(); i++ )
+			{
+				const int r = ks.mirrors[i];
+				if ( s_Reflective[r] != p.fi && InFrontOfMirror( f, s_MirrorFace[r] ) )
+				{
+					keys.push_back( (int)k );
+					break;
+				}
+			}
+		}
+		return;
+	}
+	const VisFace &f = s_Faces[p.fi];
+	const bool cull = !f.twoSided && !f.disp;
+	long long n = 0;
+	for ( size_t q = 0; q < keys.size() && cull; q++ )
+	{
+		const MirrorKeySet &ks = s_MirrorKeys[keys[q]];
+		const VisFace &fm = s_Faces[s_Reflective[ks.mirror]];
+		const VisFace &R = s_MirrorFace[ks.mirror];
+		MirrorKnownSlot slot = { ks.mc->index, list ? s_KnownRun[item].size() : 0, 0 };
+		for ( size_t i = 0; i < ks.runs.size(); i++ )
+		{
+			const EyeRun &run = s_BucketRuns[ks.runs[i]];
+			if ( s_pStore->TileCount( run.tile ) <= 0 )
+				continue;
+			double fb[6];
+			if ( MirrorRunKind( ks.side[i], fm, R, f, cull, s_pStore->TileBox( run.tile ), fb ) != MIRROR_RUN_EACH )
+				continue;
+			n++;
+			if ( list )
+			{
+				s_KnownRun[item].push_back( ks.runs[i] );
+				slot.n++;
+			}
+		}
+		if ( list && slot.n )
+			s_KnownSlots[item].push_back( slot );
+	}
+	if ( list )
+		s_KnownCount[item].assign( s_KnownRun[item].size(), -1 );
+	else
+		s_ItemCounts[item] = n;
+}
+
+// One tile of the pass: every count of an entry in it, the tile pinned once.
+static void MirrorCountTileOne( int, int k )
+{
+	const int tile = s_McTiles[k];
+	const EyeTileData &d = s_pStore->Pin( tile );
+	for ( int e = s_McOfs[tile]; e < s_McOfs[(size_t)tile + 1]; e++ )
+	{
+		const MirrorCountEntry &en = s_McEntries[e];
+		const MirrorKeySet &ks = s_MirrorKeys[en.key];
+		const VisFace &fm = s_Faces[s_Reflective[ks.mirror]];
+		const VisFace &R = s_MirrorFace[ks.mirror];
+		const EyeRun &run = s_BucketRuns[en.ri];
+		const float *eyes = &d.xyz[(size_t)run.start * 3];
+		if ( en.item < 0 )
+			ks.mc->n[en.ri] = MirrorEyesFrontIn( en.side, eyes, d.superBox.data(), d.chunkBox.data(), run.start, run.count, fm, R );
+		else
+		{
+			const VisFace &f = s_Faces[s_Batch[en.item].fi];
+			s_KnownCount[en.item][en.at] = (int)MirrorEyesKeptIn( en.side, eyes, d.superBox.data(), d.chunkBox.data(), run.start,
+																 run.count, fm, R, f, !f.twoSided && !f.disp );
+		}
+	}
+	s_pStore->Unpin( tile );
+}
+
+static void FaceMirrorOne( int iThread, int item );
+static void FaceMirrorGroupOne( int iThread, int k )
+{
+	FaceMirrorOne( iThread, s_MirrorGroup[k] );
+}
+
+// The plane pairs of the capped mirrors a batch face may sweep through, each with the union of its
+// mirrors' candidate runs (CountCandidates' list, the PVS test of the mirror's own face).
+static void MirrorKeysBuild()
+{
+	s_MirrorKeys.clear();
+	if ( s_pVisOpts->confirmRays <= 0 )
+		return;	// no sweep (-eyeconfirm 0): the mirror loop keeps such a face visible untested
+	std::vector<int> local;		// per MirrorFrontCounts::index: its place in s_MirrorKeys, or -1
+	for ( size_t r = 0; r < s_Reflective.size(); r++ )
+	{
+		if ( !MirrorSweepable( (int)r ) )
+			continue;
+		MirrorFrontCounts &mc = MirrorFrontCountsFor( s_Faces[s_Reflective[r]], s_MirrorFace[r] );
+		if ( mc.index >= (int)local.size() )
+			local.resize( (size_t)mc.index + 1, -1 );
+		if ( local[mc.index] < 0 )
+		{
+			local[mc.index] = (int)s_MirrorKeys.size();
+			s_MirrorKeys.push_back( MirrorKeySet() );
+			s_MirrorKeys.back().mc = &mc;
+			s_MirrorKeys.back().mirror = (int)r;
+		}
+		s_MirrorKeys[local[mc.index]].mirrors.push_back( (int)r );
+	}
+	if ( s_MirrorKeys.size() > 32767 )
+		s_MirrorKeys.clear();	// MirrorCountEntry::key holds no more: the sweeps count for themselves
+}
+
+// The runs of each plane pair's mirrors, for the pairs some item uses.
+static void MirrorKeyRuns()
+{
+	std::vector<unsigned char> used( s_MirrorKeys.size(), 0 );
+	for ( size_t i = 0; i < s_ItemKeys.size(); i++ )
+	{
+		for ( size_t q = 0; q < s_ItemKeys[i].size(); q++ )
+			used[s_ItemKeys[i][q]] = 1;
+	}
+	std::vector<signed char> mark;
+	CandSet cs;
+	for ( size_t k = 0; k < s_MirrorKeys.size(); k++ )
+	{
+		MirrorKeySet &ks = s_MirrorKeys[k];
+		if ( !used[k] )
+			continue;
+		mark.assign( s_BucketRuns.size(), 0 );
+		for ( size_t i = 0; i < ks.mirrors.size(); i++ )
+		{
+			CountCandidates( s_Reflective[ks.mirrors[i]], true, cs, false );
+			for ( size_t q = 0; q < cs.buckets.size(); q++ )
+			{
+				for ( int r = 0; r < BucketRunCount( cs.buckets[q].c ); r++ )
+					mark[(size_t)s_BucketOfs[cs.buckets[q].c] + r] = (signed char)cs.buckets[q].side;
+			}
+		}
+		for ( size_t ri = 0; ri < mark.size(); ri++ )
+		{
+			if ( mark[ri] )
+			{
+				ks.runs.push_back( (int)ri );
+				ks.side.push_back( mark[ri] );
+			}
+		}
+	}
+}
+
+static void MirrorCountFree()
+{
+	std::vector<int>().swap( s_McOfs );
+	std::vector<int>().swap( s_McTiles );
+	std::vector<MirrorCountEntry>().swap( s_McEntries );
+	for ( size_t i = 0; i < s_KnownSlots.size(); i++ )
+	{
+		std::vector<MirrorKnownSlot>().swap( s_KnownSlots[i] );
+		std::vector<int>().swap( s_KnownRun[i] );
+		std::vector<int>().swap( s_KnownCount[i] );
+	}
+}
+
+// The pass for the items of s_MirrorGroup: their face counts and the plane pairs' counts not made yet.
+static void MirrorCountPass( const char *pass, int group, int groups )
+{
+	long long faceCounts = 0;
+	std::vector<unsigned char> used( s_MirrorKeys.size(), 0 );
+	for ( size_t i = 0; i < s_MirrorGroup.size(); i++ )
+	{
+		faceCounts += s_ItemCounts[s_MirrorGroup[i]];
+		for ( size_t q = 0; q < s_ItemKeys[s_MirrorGroup[i]].size(); q++ )
+			used[s_ItemKeys[s_MirrorGroup[i]][q]] = 1;
+	}
+	int nKeys = 0;
+	for ( size_t k = 0; k < used.size(); k++ )
+		nKeys += used[k];
+	if ( !nKeys )
+		return;
+	VisPhase ph( NULL, "%s batch %d: mirror counts (group %d of %d: %d faces, %d mirror plane pairs, %lld face counts)", pass, s_Batches,
+				 group + 1, groups, (int)s_MirrorGroup.size(), nKeys, faceCounts );
+	// the items' slots and runs (their counts -1 until the tiles are read)
+	s_McStep = MC_LIST;
+	RunThreadsBatched( (int)s_MirrorGroup.size(), []( int iThread, int k ) { MirrorItemOne( iThread, s_MirrorGroup[k] ); } );
+	s_McEntries.clear();
+	long long planeCounts = 0;
+	for ( size_t k = 0; k < s_MirrorKeys.size(); k++ )
+	{
+		if ( !used[k] )
+			continue;
+		MirrorKeySet &ks = s_MirrorKeys[k];
+		MirrorFrontCounts &mc = *ks.mc;
+		const VisFace &fm = s_Faces[s_Reflective[ks.mirror]];
+		const VisFace &R = s_MirrorFace[ks.mirror];
+		std::lock_guard<std::mutex> lock( mc.lock );
+		MirrorFrontCountsFresh( mc, s_pStore->Id(), s_BucketRuns.data(), s_BucketRuns.size() );
+		for ( size_t i = 0; i < ks.runs.size(); i++ )
+		{
+			const int ri = ks.runs[i];
+			const EyeRun &run = s_BucketRuns[ri];
+			if ( mc.n[ri] >= 0 || s_pStore->TileCount( run.tile ) <= 0 ||
+				 !MirrorFrontCounted( ks.side[i], fm, R, s_pStore->TileBox( run.tile ) ) )
+				continue;
+			MirrorCountEntry en = { ri, -1, 0, (short)k, ks.side[i] };
+			s_McEntries.push_back( en );
+			planeCounts++;
+		}
+	}
+	for ( size_t i = 0; i < s_MirrorGroup.size(); i++ )
+	{
+		const int item = s_MirrorGroup[i];
+		const std::vector<MirrorKnownSlot> &slots = s_KnownSlots[item];
+		for ( size_t q = 0; q < slots.size(); q++ )
+		{
+			// the slot's pair in s_MirrorKeys and each run's side there
+			int k = -1;
+			for ( size_t j = 0; j < s_ItemKeys[item].size() && k < 0; j++ )
+			{
+				if ( s_MirrorKeys[s_ItemKeys[item][j]].mc->index == slots[q].key )
+					k = s_ItemKeys[item][j];
+			}
+			const MirrorKeySet &ks = s_MirrorKeys[k];
+			size_t at = 0;
+			for ( size_t e = slots[q].first; e < slots[q].first + slots[q].n; e++ )
+			{
+				const int ri = s_KnownRun[item][e];
+				while ( ks.runs[at] != ri )
+					at++;
+				MirrorCountEntry en = { ri, item, (int)e, (short)k, ks.side[at] };
+				s_McEntries.push_back( en );
+			}
+		}
+	}
+	// by tile
+	const int nT = s_pStore->NumTiles();
+	s_McOfs.assign( (size_t)nT + 1, 0 );
+	for ( size_t e = 0; e < s_McEntries.size(); e++ )
+		s_McOfs[(size_t)s_BucketRuns[s_McEntries[e].ri].tile + 1]++;
+	for ( int t = 0; t < nT; t++ )
+		s_McOfs[(size_t)t + 1] += s_McOfs[t];
+	{
+		std::vector<MirrorCountEntry> sorted( s_McEntries.size() );
+		std::vector<int> cur( s_McOfs.begin(), s_McOfs.end() - 1 );
+		for ( size_t e = 0; e < s_McEntries.size(); e++ )
+			sorted[cur[s_BucketRuns[s_McEntries[e].ri].tile]++] = s_McEntries[e];
+		s_McEntries.swap( sorted );
+	}
+	s_McTiles.clear();
+	for ( int t = 0; t < nT; t++ )
+	{
+		if ( s_McOfs[(size_t)t + 1] > s_McOfs[t] )
+			s_McTiles.push_back( t );
+	}
+	RunThreadsBatched( (int)s_McTiles.size(), MirrorCountTileOne );
+	TrimEyeScratch();
+	ph.End( "%lld plane pair counts and %lld face counts made from %d eye tiles", planeCounts, faceCounts, (int)s_McTiles.size() );
+	std::vector<int>().swap( s_McOfs );
+	std::vector<int>().swap( s_McTiles );
+	std::vector<MirrorCountEntry>().swap( s_McEntries );
+}
+
+// F: the mirror loop over the batch's open faces, in groups whose face counts fit MIRROR_COUNT_BYTES,
+// each after its mirror count pass. Every face's mirror loop is its own (the counts are the sweeps'
+// own values), so the grouping changes no verdict.
+static void RunMirrorLoop( const char *pass )
+{
+	const int nItems = (int)s_Batch.size();
+	MirrorKeysBuild();
+	s_ItemKeys.assign( nItems, std::vector<int>() );
+	s_ItemCounts.assign( nItems, 0 );
+	s_KnownSlots.assign( nItems, std::vector<MirrorKnownSlot>() );
+	s_KnownRun.assign( nItems, std::vector<int>() );
+	s_KnownCount.assign( nItems, std::vector<int>() );
+	if ( !s_MirrorKeys.empty() )
+	{
+		s_McStep = MC_KEYS;
+		RunThreadsBatched( nItems, MirrorItemOne );
+		MirrorKeyRuns();
+		s_McStep = MC_COUNT;
+		RunThreadsBatched( nItems, MirrorItemOne );
+	}
+	// the groups: consecutive open items
+	std::vector<int> open, groupEnd;
+	double bytes = 0;
+	const double entryBytes = 2.0 * sizeof( int ) + sizeof( MirrorCountEntry );
+	for ( int i = 0; i < nItems; i++ )
+	{
+		if ( s_Batch[i].done )
+			continue;
+		const double b = (double)s_ItemCounts[i] * entryBytes;
+		if ( !open.empty() && bytes + b > MIRROR_COUNT_BYTES )
+		{
+			groupEnd.push_back( (int)open.size() );
+			bytes = 0;
+		}
+		open.push_back( i );
+		bytes += b;
+	}
+	groupEnd.push_back( (int)open.size() );
+	const int groups = (int)groupEnd.size();
+	for ( int g = 0, from = 0; g < groups; from = groupEnd[g], g++ )
+	{
+		s_MirrorGroup.assign( open.begin() + from, open.begin() + groupEnd[g] );
+		MirrorCountPass( pass, g, groups );
+		const int n = (int)s_MirrorGroup.size();
+		VisPhase ph( NULL, "%s batch %d: mirrors and viewpoints in solid (%d faces%s)", pass, s_Batches, n,
+					 groups > 1 ? ", a group" : "" );
+		RunThreadsBatched( n, FaceMirrorGroupOne );
+		int seen = 0;
+		for ( int k = 0; k < n; k++ )
+			seen += s_Batch[s_MirrorGroup[k]].done;
+		ph.End( "%d faces seen", seen );
+		MirrorCountFree();
+	}
+	s_MirrorKeys.clear();
+	std::vector< std::vector<int> >().swap( s_ItemKeys );
+	std::vector< std::vector<MirrorKnownSlot> >().swap( s_KnownSlots );
+	std::vector< std::vector<int> >().swap( s_KnownRun );
+	std::vector< std::vector<int> >().swap( s_KnownCount );
+	std::vector<long long>().swap( s_ItemCounts );
+	std::vector<int>().swap( s_MirrorGroup );
+}
+
 // The face pass's time by step, summed over the batches (the log line after it).
 static double s_StepTime[6];
 static int BatchOpen()
@@ -8915,12 +9515,7 @@ static void RunBatch()
 		VisPhase ph( NULL, "%s batch %d: mirror eyes", pass, s_Batches );
 		GatherMirrorEyes();
 	}
-	{
-		const int open = BatchOpen();
-		VisPhase ph( NULL, "%s batch %d: mirrors and viewpoints in solid (%d faces)", pass, s_Batches, open );
-		RunThreadsBatched( (int)s_Batch.size(), FaceMirrorOne );
-		ph.End( "%d faces seen", open - BatchOpen() );
-	}
+	RunMirrorLoop( pass );
 	// the untestable-region verdict, after every ray: a face still undecided whose
 	// region rule fired keeps the face visible, at the last level that will run; a
 	// level after it leaves the face hidden for that level's finer eyes to test again
