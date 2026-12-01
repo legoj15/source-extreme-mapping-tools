@@ -1,152 +1,133 @@
 #!/usr/bin/env python3
-"""List the places in a compiled map where an areaportal could go (issue #97).
+"""List the places in a compiled map where an always-open areaportal could go (issue #97).
 
-VBSP places no areaportals of its own. This script reads the portal file VBSP
-hands to VVIS and looks for small openings (doorways, corridor mouths, window
-openings) whose removal splits the map into two large regions. Nothing is
-compiled or changed; the output is a ranked list for a person to judge by eye,
+VBSP places no areaportals of its own. This script reads the portal file VBSP hands to
+VVIS and looks for cuts: sets of doorway-sized openings that together separate two large
+regions of the map with a small total opening area (a minimum cut of the cluster graph).
+Nothing is compiled or changed; the output is a ranked list for a person to judge by eye,
 and optionally a VMF of thin tool brushes to open in Hammer beside the map.
 
 Usage:
-  python -I experiments/prtvis/areaportal_candidates.py <map.prt> [--vmf <map.vmf>]
-        [--min-side 8] [--max-area 16384] [--top 40] [--no-pairs]
-        [--bsp <map.bsp>] [--min-volume 0] [--no-collapse]
-        [--json out.json] [--vmf-out candidates.vmf]
+  python -I experiments/prtvis/areaportal_candidates.py <map.prt> [--bsp <map.bsp>]
+        [--vmf <map.vmf>] [--compare-vmf <original.vmf>]
+        [--min-side 8] [--max-opening-span 512] [--max-opening-area 65536]
+        [--max-openings 8] [--min-volume 0] [--top 40] [--no-collapse]
+        [--json out.json] [--vmf-out cuts.vmf]
+  python -I experiments/prtvis/areaportal_candidates.py --selftest
 
 Options:
-  --vmf       the map source. Used only to count the mapper's own func_areaportal
-              and func_areaportalwindow entities. When there is at least one, the
-              script says a generator would stand down on this map (the mapper's
-              own areaportals win); the candidates are still listed.
-  --min-side  each of the two regions an opening separates must hold at least this
-              many clusters (default 8)
-  --max-area  a pair of openings is only considered when each opening is under this
-              many square units (default 16384, a 128 x 128 double door)
-  --top       how many chokepoints (or, with --no-collapse, candidates) to print,
-              write to the JSON and draw in the VMF (default 40)
-  --no-pairs  skip the second list (the pair search)
-  --bsp       the compiled map, for volume weights. Every cluster is weighted with
-              the summed bounding-box volume of its open leaves in the BSP's world
-              tree (sliver_stats' BSP reader is reused by import, the way the
-              scripts in this folder import each other). With it the sides are
-              reported in clusters and as shares of the map's total open volume,
-              the score uses the smaller side's volume share instead of its cluster
-              count, and --min-volume applies. The BSP's cluster count must match
-              the portal file's.
-  --min-volume  drop candidates (and pairs) whose smaller side holds less than this
-              share of the map's volume (default 0: off; needs --bsp)
-  --no-collapse  list every candidate separately, as before. By default the nested
-              cuts of one chokepoint are folded together first (step 5 below).
-  --json      the same data as the tables, machine readable: clusters, portals,
-              openings, the budget figures, "candidates" (the printed top N, with
-              the portal indices of each opening and, folded away, the "nested"
-              members with their portal indices and sides) and "pairs"
-  --vmf-out   a VMF with one thin brush (1 unit thick, centred on the portal's
-              plane, every side tools/toolsareaportal) per portal of each listed
-              candidate and pair, one Hammer group and one visgroup per listed
-              chokepoint (its best-ranked member's portals). Look at it, do not
-              compile it: these are world brushes, not func_areaportal entities.
-Exit code 0 on success (also when there are no candidates), 2 on a bad or unreadable
-input or an unwritable output, with a one-line message.
+  --bsp       the compiled map, for volume weights. Every cluster is weighted with the
+              summed bounding-box volume of its open leaves in the BSP's world tree
+              (sliver_stats' BSP reader is reused by import, the way the scripts in this
+              folder import each other). With it the sides are reported in clusters and as
+              shares of the map's total open volume, the score uses the smaller side's
+              volume share instead of its cluster count, and --min-volume applies. The BSP's
+              cluster count must match the portal file's.
+  --vmf       the map source, only to count the mapper's own func_areaportal and
+              func_areaportalwindow entities. When there is at least one, the script says a
+              generator would stand down on this map (the mapper's own areaportals win);
+              the cuts are still listed.
+  --compare-vmf  the map source with its mapper areaportals (step 8 below).
+  --min-side  each of the two regions a cut separates must hold at least this many
+              clusters (default 8)
+  --max-opening-span, --max-opening-area  an opening whose box is longer than this in its
+              plane (default 512 units) or whose area is larger (default 65536 square
+              units) is uncuttable: no cut may cross it.
+  --max-openings  a cut crosses at most this many openings (default 8)
+  --min-volume  drop cuts whose smaller side holds less than this share of the map's volume
+              (default 0: off; needs --bsp)
+  --top       how many chokepoints (or, with --no-collapse, cuts) to print, write to the
+              JSON and draw in the VMF (default 40)
+  --no-collapse  list every cut separately; by default the cuts of one chokepoint are
+              folded into one row (step 6)
+  --json      the same data as the tables, machine readable: counts, the budget figures,
+              "candidates" (the printed rows, each with its openings, portal indices and
+              the folded-away "nested" members) and, with --compare-vmf, the matches
+  --vmf-out   a VMF with one thin brush (1 unit thick, centred on the portal's plane, every
+              side tools/toolsareaportal) per portal of every opening of each listed cut,
+              one Hammer group and one visgroup per listed row. Look at it, do not compile
+              it: these are world brushes, not func_areaportal entities.
+  --selftest  check the max-flow and the Gomory-Hu tree against brute force on random
+              small graphs (integer and float capacities, ties, disconnected graphs), then
+              exit 1 if anything differs.
+Exit code 0 on success (also when there are no cuts), 2 on a bad or unreadable input or an
+unwritable output, with a one-line message.
 
 What it does
   1. Reads the PRT1 file: clusters are the nodes of a graph, every portal is an edge
      (parallel portals stay separate edges). Portals joining a cluster to itself are
      ignored.
-  2. Merges portals into openings. The BSP splits one doorway into several portals,
-     so portals that lie in one plane (same normal and distance within the tolerances
-     below, either facing) and share a stretch of edge are one opening. An opening's
-     area is the sum of its portals' areas; its centre, normal and box come from all
-     of its portals.
-  3. Single openings. For each opening all of its portals are removed from the graph.
-     It is a candidate when the clusters it joined then fall into pieces of which the
-     smallest holds at least --min-side clusters and all the others together hold at
-     least --min-side. side_a is the smallest piece, side_b is the rest. The exact
-     definition is used: all of the opening's portals leave the graph together, so an
-     opening that is a doorway plus a touching extra portal is judged as the whole.
-     An opening that joins clusters of several disconnected parts of the map is
-     judged on the largest part it touches.
-     Method, two stages. First a cheap exact test for "separates nothing": every
-     portal gets a 128-bit label (a cycle-space hash: a spanning forest is grown, the
-     portals outside it get random labels, a forest portal gets the XOR of the labels
-     of the portals whose loop runs through it). Some subset of an opening's portals
-     is a whole cut exactly when some subset of its labels XORs to zero, which is a
-     linear-dependence test over GF(2) done by Gaussian elimination, O(portals x 128)
-     in all (a wrong verdict needs a 2^-128 coincidence per subset). An opening whose
-     labels are independent cannot separate anything and is dropped without a search.
-     Second, every other opening gets one bidirectional breadth-first search on the
-     graph without its portals: one search per cluster it touches, advanced one node
-     at a time in turn, two searches that meet merged into one. The search ends as
-     soon as every search has met (nothing is separated), or as soon as a search runs
-     dry with fewer than --min-side clusters (a side too small to count), and
-     otherwise when all but one search have run dry, the last piece's size being the
-     component size minus the pieces found. The work of one search follows the smaller
-     side of the cut. Each finished piece also records which clusters it holds (the
-     nodes its search visited; the last piece's set is the complement, worked out
-     only when that piece is the smallest) — the collapse of step 5 needs the cluster
-     set of the smaller side, not only its size, and getting it adds no work worth
-     counting to the search. Worst case O(openings x (clusters + portals)); a
-     4,000-cluster chain, where every opening is a cut, takes about 20 s, and graphs
-     with loops or many small side rooms are much cheaper.
-  4. Pairs ("a room with two doors"). The labels of step 3 also find these: an opening
-     that does not separate alone, whose own labels do not XOR to zero (zero means the
-     opening is a whole boundary by itself) and that is under --max-area is eligible, and two
-     eligible openings whose labels XOR to the same value are together the whole
-     boundary of a region (the XOR of the two is zero), so they are the pair
-     candidates. Each is then judged by the same search as a single opening, with both
-     openings removed. Bounded so the run time stays within a couple of minutes: at
-     most 64 openings per label class (a ring of doors makes every pair a cut), at
-     most 20,000 pairs searched, and a budget of 10,000,000 search steps for the
-     whole pair phase (the pairs with the smallest total area are searched first; when
-     the budget runs out the list says so). Only exact two-opening boundaries are
-     found: two openings that are a cut only together with a third are not looked for.
-  5. Chokepoints. One doorway often comes out several times: the compiler cuts it by
-     parallel planes a few units apart, and a long tunnel crossed by the block grid
-     every 1,024 units gives a candidate per plane — a chain of nested cuts whose
-     smaller sides differ by a cluster or two. Candidates are therefore folded, in
-     rank order: a candidate whose smaller side is nested in (or contains) the
-     smaller side of a chokepoint already kept, and differs from it by at most
-     max(NEST_MIN_CLUSTERS, NEST_FRACTION x the smaller of the two sides) clusters —
-     and, when --bsp gives volume weights, by at most NEST_FRACTION of the smaller
-     side's volume as well — is the same chokepoint and is folded into it; everything
-     else starts a chokepoint of its own. Sides that are not nested never fold, so
-     two doorways that cut off different rooms stay two rows. The table, the JSON and
-     the VMF show one row per chokepoint, its best-ranked member, with the number of
-     candidates folded into it; --no-collapse lists every candidate as before. Pairs
-     are folded by the same rule on the pair's smaller side, which gathers the
-     combinations of the parallel cuts of the same two doors into one row. Two cuts
-     either side of a passage's middle have disjoint smaller sides; they fold too when
-     little lies between them. Folding compares each candidate with the members of
-     the groups before it, counts first and sets only when the counts allow it: small
-     on a real map, quadratic in the candidates on a map that is one long chain.
-  6. Ranking: score = smaller side x 8192 / max(area, 256), where the smaller side
-     is its cluster count, or with --bsp its share of the map's total open volume.
-     A 64 x 128 doorway scores its smaller side's cluster count (with --bsp: a
-     doorway that cuts off the whole map, share 1, scores 1); every doubling of the
-     opening's area halves the score. Pairs use the sum of the two areas.
-  7. Budget facts: the BSP format allows 255 areas; the game allows 191 areaportals
-     in a map, the mapper's own included (it keeps each client's open areaportals in
-     192 bits indexed by portal number, numbers start at 1, and its server stops on
-     an open one numbered 192 or higher). An always-open areaportal still needs its
-     func_areaportal entity: without one the game never opens it. The script
-     prints how many candidates there are in all, how many chokepoints they fold
-     into, and how many areas the top N would create (components of the cluster
-     graph with those N openings removed; area numbering and the solid area 0 are
-     not modelled).
+  2. Merges portals into openings. The BSP splits one doorway into several portals, so
+     portals that lie in one plane (same normal and distance within the tolerances below,
+     either facing) and share a stretch of edge are one opening. An opening's area is the
+     sum of its portals' areas; its centre, normal and box come from all of its portals.
+  3. Caps. An opening is uncuttable when its span (the longer side of the rectangle it
+     fills in its plane) or its area is over the caps above. Open air, a hall's cross
+     section and the planes of VBSP's 1,024-unit block grid are far over them, so a cut
+     never runs through open space; only doorway-sized openings can be part of a cut.
+  4. Flow graph. Two clusters are joined by capacity: the summed area of the portals
+     between them that belong to cuttable openings (each portal counts at least 1 square
+     unit, so no cut is free), or infinite when any portal between them belongs to an
+     uncuttable opening. Clusters joined by infinite capacity can never be separated and
+     are merged into one node before anything else.
+  5. Cuts. Over each connected component the Gomory-Hu tree is built (Gusfield's algorithm:
+     one max-flow per node but the first, no contraction; the max-flow is Dinic's, written
+     here in plain Python). Every edge of that tree is a minimum cut between its two
+     ends and splits the component into two sides; those splits are the cuts. A cut is
+     kept when both sides hold at least --min-side clusters (and, with --bsp, at least
+     --min-volume of the map's volume) and it crosses at most --max-openings openings. A
+     cut crosses an opening when some portal of the opening joins the two sides; the
+     areaportal has to fill the whole opening, so a cut's area is the area of all its
+     openings. Cuts that cross the same set of openings are one cut. About
+     (nodes - 1) max-flows: fightspace3 (3,981 clusters) with the caps switched off, so
+     that nothing merges, takes about two minutes; with the default caps it merges to a
+     few hundred nodes and takes seconds, as do the other maps tried.
+  6. Chokepoints. One doorway often comes out several times: the compiler cuts it by
+     parallel planes a few units apart, and a long passage gives a cut per cross section.
+     Cuts are therefore folded, in rank order: a cut whose smaller side is nested in (or
+     contains) the smaller side of a chokepoint already kept, and differs from it by at
+     most max(NEST_MIN_CLUSTERS, NEST_FRACTION x the smaller of the two sides) clusters
+     (and, with --bsp, by at most NEST_FRACTION of the smaller side's volume as well), is
+     the same chokepoint and is folded into it. Two cuts either side of a passage's middle
+     have disjoint smaller sides; they fold too when little lies between them. A cut folds
+     only into a group whose best-ranked member it matches, so a group cannot chain along
+     a hall. The table, the JSON and the VMF show one row per chokepoint, its best-ranked
+     member, with the number of cuts folded into it.
+  7. Ranking: score = smaller side x 8192 / max(area, 256), where area is the cut's total
+     opening area and the smaller side is its cluster count, or with --bsp its share of the
+     map's total open volume. A cut of area 8192 (a 64 x 128 doorway) scores its smaller
+     side's cluster count (with --bsp: a cut that separates half the map scores 0.5); every
+     doubling of the area halves the score.
+  8. --compare-vmf. Every func_areaportal and func_areaportalwindow brush of the given
+     VMF (the map source with its mapper areaportals; its brushes are rebuilt from their
+     side planes) is matched to the cuts: the brush matches an opening when their boxes
+     are within 16 units of each other on every axis and the opening's normal is parallel
+     to the brush's thin direction. It prints, per brush, the best-ranked cut with such an
+     opening (a folded-away member counts, and says so) or why none has, then
+     "mapper areaportals matched: X of N" for the listed rows, the count for every cut
+     found, and the listed cuts that match none. A mapper's areaportal in a door that is
+     closed in game is expected to be missed: the portal graph sees every door as open.
+  9. Budget facts: the BSP format allows 255 areas; the game allows 191 areaportals in a
+     map, the mapper's own included (it keeps each client's open areaportals in 192 bits
+     indexed by portal number, numbers start at 1, and its server stops on an open one
+     numbered 192 or higher). An always-open areaportal still needs its func_areaportal
+     entity: without one the game never opens it. The script prints how many cuts there
+     are in all, how many chokepoints they fold into, and how many areaportals (distinct
+     openings) and areas the listed rows would create (components of the cluster graph
+     with those openings removed; area numbering and the solid area 0 are not modelled).
 
-What it does not decide: whether the engine accepts an areaportal placed at a
-candidate (it needs a brush that fills the opening and touches the world on all
-sides, and the opening must really split two areas in the engine's own flood), what
-an areaportal there would cost or save in game (draw calls, PVS, the extra area
-overhead), or whether the place suits the mapper's design (an opening found here
-may be open air or a window, where a func_areaportal tied to a door would not apply).
-A candidate is a place to look at in Hammer, not a decision. Distances and areas are
-in map units; coordinates are the map's own (Hammer's).
+What it does not decide: whether the engine accepts an areaportal placed at a cut (it
+needs a brush that fills the opening and touches the world on all sides, and the opening
+must really split two areas in the engine's own flood), what an areaportal there would
+cost or save in game (draw calls, PVS, the extra area overhead), or whether the place
+suits the mapper's design (an opening found here may be open air or a window, where a
+func_areaportal tied to a door would not apply). A cut is a place to look at in Hammer,
+not a decision. Distances and areas are in map units; coordinates are the map's own
+(Hammer's).
 
-The brushes in --vmf-out are the portal polygons themselves, extruded half a unit
-each way along their plane, so they follow the BSP's splits: one doorway shows as
-several brushes in one group.
-"""
+The brushes in --vmf-out are the portal polygons themselves, extruded half a unit each way
+along their plane, so they follow the BSP's splits: one doorway shows as several brushes
+in one group."""
 import argparse
 import colorsys
 import json
@@ -158,7 +139,7 @@ import struct
 import sys
 import time
 from bisect import bisect_right
-from collections import deque
+from itertools import combinations
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -168,6 +149,8 @@ from sliver_stats import (CONTENTS_SOLID, LUMP_LEAFS, LUMP_MODELS, LUMP_NODES,  
 
 POINT = re.compile(r"\(([^)]*)\)")
 VMF_CLASSNAME = re.compile(r'"classname"\s+"([^"]*)"')
+VMF_ENTITY_ID = re.compile(r'"id"\s+"([^"]*)"')
+AREAPORTAL_CLASSES = ("func_areaportal", "func_areaportalwindow")
 
 # ---------------------------------------------------------------------------
 # tolerances and limits
@@ -188,21 +171,17 @@ MAX_AREAPORTALS = 1024      # BSP format: dareaportals_t count limit (two entrie
 # array indexed by portal number (MAX_AREA_PORTAL_STATE_BYTES 24, Source SDK 2013), the numbers
 # start at 1, and the server stops on an open areaportal numbered 192 or higher.
 MAX_AREAPORTAL_ENTITIES = 191
-HASH_SEED = 97              # the portal labels come from a seeded generator, so a run is repeatable
-LABEL_BITS = 128            # label width: a wrong "dependent" verdict needs about 2^(portals in an opening - 128) luck
-PAIR_CLASS_MAX = 64         # openings per hash class that are paired up (a ring of doors makes every pair a cut)
-PAIR_MAX_CHECKS = 20000     # pairs searched at most
-PAIR_STEP_BUDGET = 10000000 # search steps (node expansions) for the whole pair phase: under a minute in Python
+PORTAL_CAP_FLOOR = 1.0      # square units: a portal smaller than this still costs this much to cut (no cut is free)
+FLOW_EPS = 1e-9             # residual capacity at or under this is saturated
 NEST_MIN_CLUSTERS = 4       # clusters: nested smaller sides this far apart in count are still one chokepoint
 NEST_FRACTION = 0.25        # of the smaller side: sides may differ by this fraction (clusters, and volume with --bsp) and still fold
+MATCH_GAP = 16.0            # units: --compare-vmf: an opening matches a mapper brush when their boxes are this close
+MATCH_PARALLEL_DOT = 0.98   # --compare-vmf: and the opening's normal and the brush's thin direction agree this well
+OPENINGS_SHOWN = 6          # openings printed under each cut row
 
 
 class InputError(Exception):
     """A bad or unreadable input or output; the message is the one line printed."""
-
-
-class StepBudget(Exception):
-    """The pair phase used its search-step budget."""
 
 
 # ---------------------------------------------------------------------------
@@ -269,8 +248,12 @@ def load_prt(path):
     return nclusters, portals
 
 
-def count_vmf_areaportals(path):
-    """(func_areaportal count, func_areaportalwindow count) in a VMF.
+
+
+def scan_vmf_areaportals(path, want_brushes=False):
+    """The func_areaportal and func_areaportalwindow entities of a VMF, as a list of
+    (classname, entity id, brushes); brushes is one list per solid of the plane point
+    triples of its sides (empty unless want_brushes).
 
     Entities Hammer keeps inside a `hidden { }` block are left out: VBSP skips them, so
     they are not areaportals of the compiled map.
@@ -280,25 +263,95 @@ def count_vmf_areaportals(path):
             text = f.read()
     except OSError as e:
         raise InputError(f"{path}: cannot read ({e.strerror or e})")
-    counts = {"func_areaportal": 0, "func_areaportalwindow": 0}
+    found = []
     stack, pending = [], None      # open block names; the name waiting for its "{"
+    cur = solid = None             # the entity [classname, id, brushes] and solid (plane list) being read
     for raw in text.splitlines():
         s = raw.strip()
         if s == "{":
             stack.append(pending)
+            if pending == "entity" and "hidden" not in stack:
+                cur = ["", "", []]
+            elif pending == "solid" and cur is not None and want_brushes and stack[-2] == "entity":
+                solid = []
             pending = None
         elif s == "}":
             if stack:
-                stack.pop()
+                name = stack.pop()
+                if name == "entity" and cur is not None:
+                    if cur[0].lower() in AREAPORTAL_CLASSES:
+                        found.append((cur[0].lower(), cur[1], cur[2]))
+                    cur = None
+                elif name == "solid" and solid is not None:
+                    cur[2].append(solid)
+                    solid = None
         elif s.startswith('"'):
-            m = VMF_CLASSNAME.match(s)
-            if m and stack and stack[-1] == "entity" and "hidden" not in stack:
-                c = m.group(1).lower()
-                if c in counts:
-                    counts[c] += 1
+            if cur is None or not stack:
+                continue
+            if stack[-1] == "entity":
+                m = VMF_CLASSNAME.match(s)
+                if m:
+                    cur[0] = m.group(1)
+                else:
+                    m = VMF_ENTITY_ID.match(s)
+                    if m:
+                        cur[1] = m.group(1)
+            elif solid is not None and s.startswith('"plane"') and stack[-1] == "side":
+                tri = [tuple(float(v) for v in m.split()) for m in POINT.findall(s)]
+                if len(tri) == 3 and all(len(p) == 3 for p in tri):
+                    solid.append(tri)
         elif s:
             pending = s
-    return counts["func_areaportal"], counts["func_areaportalwindow"]
+    return found
+
+
+def count_vmf_areaportals(path):
+    """(func_areaportal count, func_areaportalwindow count) in a VMF."""
+    found = scan_vmf_areaportals(path)
+    return (sum(1 for c, _, _ in found if c == "func_areaportal"),
+            sum(1 for c, _, _ in found if c == "func_areaportalwindow"))
+
+
+def brush_geometry(planes):
+    """(mins, maxs, thin) of a convex brush given as its side planes (three points each), or None.
+
+    The corners are the intersections of three planes that no other plane cuts off. thin is
+    the unit normal, among the sides', along which the brush is narrowest: an areaportal's
+    plane. The side normals' sign does not matter: they are turned to face away from the
+    mean of the plane points, which lies inside a convex brush."""
+    pl = []
+    allpts = []
+    for a, b, c in planes:
+        n = vcross(vsub(b, a), vsub(c, a))
+        ln = vlen(n)
+        if ln < 1e-9:
+            continue
+        n = (n[0] / ln, n[1] / ln, n[2] / ln)
+        pl.append([n, vdot(n, a)])
+        allpts += [a, b, c]
+    if len(pl) < 4:
+        return None
+    inner = tuple(sum(p[k] for p in allpts) / len(allpts) for k in range(3))
+    for p in pl:
+        if vdot(p[0], inner) - p[1] > 0.0:
+            p[0] = (-p[0][0], -p[0][1], -p[0][2])
+            p[1] = -p[1]
+    verts = []
+    for (ni, di), (nj, dj), (nk, dk) in combinations(pl, 3):
+        cjk, cki, cij = vcross(nj, nk), vcross(nk, ni), vcross(ni, nj)
+        det = vdot(ni, cjk)
+        if abs(det) < 1e-6:
+            continue
+        x = tuple((di * cjk[a] + dj * cki[a] + dk * cij[a]) / det for a in range(3))
+        if all(vdot(n, x) - d <= 0.01 for n, d in pl):
+            verts.append(x)
+    if not verts:
+        return None
+    mins = tuple(min(v[k] for v in verts) for k in range(3))
+    maxs = tuple(max(v[k] for v in verts) for k in range(3))
+    thin = min((n for n, _ in pl),
+               key=lambda n: max(vdot(n, v) for v in verts) - min(vdot(n, v) for v in verts))
+    return mins, maxs, thin
 
 
 def bsp_cluster_volumes(path, nclusters):
@@ -512,8 +565,26 @@ def build_openings(portals, usable):
     return openings, area, nrm, ctr, lo, hi
 
 
+def in_plane_span(normal, pts):
+    """The longer side of the rectangle the points fill in their plane, in units.
+
+    The rectangle's sides run along the plane's horizontal direction and the one square to it
+    (for a floor, along x and y); with no plane normal it is the longest side of the points'
+    own box."""
+    if not any(normal):
+        return max(max(p[k] for p in pts) - min(p[k] for p in pts) for k in range(3))
+    up = (0.0, 0.0, 1.0) if abs(normal[2]) < 0.99 else (1.0, 0.0, 0.0)
+    u = vcross(up, normal)
+    ln = vlen(u)
+    u = (u[0] / ln, u[1] / ln, u[2] / ln)
+    v = vcross(normal, u)
+    us = [vdot(u, p) for p in pts]
+    vs = [vdot(v, p) for p in pts]
+    return max(max(us) - min(us), max(vs) - min(vs))
+
+
 def describe_opening(plist, portals, area, nrm, ctr, lo, hi):
-    """Area, plane normal, centre and box of one opening."""
+    """Area, plane normal, centre, box and in-plane span of one opening."""
     total = sum(area[i] for i in plist)
     ref = max(plist, key=lambda i: area[i])
     nr = nrm[ref]
@@ -541,12 +612,13 @@ def describe_opening(plist, portals, area, nrm, ctr, lo, hi):
         normal = (-normal[0], -normal[1], -normal[2])
     mins = tuple(min(lo[i][k] for i in plist) for k in range(3))
     maxs = tuple(max(hi[i][k] for i in plist) for k in range(3))
+    span = in_plane_span(normal, [p for i in plist for p in portals[i][2]])
     return {"area": total, "normal": normal, "centre": centre, "mins": mins, "maxs": maxs,
-            "portals": sorted(plist)}
+            "span": span, "portals": sorted(plist)}
 
 
 # ---------------------------------------------------------------------------
-# the cluster graph and the search
+# the cluster graph
 
 
 def components(nclusters, portals, usable):
@@ -571,170 +643,304 @@ def components(nclusters, portals, usable):
     return comp, size
 
 
-def endpoints_of(plist, portals, comp, size):
-    """Clusters an opening joins, restricted to the largest component it touches; and that component's size."""
-    by_comp = {}
-    for i in plist:
-        for c in portals[i][:2]:
-            by_comp.setdefault(comp[c], set()).add(c)
-    best = max(by_comp, key=lambda k: (size[k], -k))
-    return sorted(by_comp[best]), size[best]
 
 
-def separate(adj, op_of, ex0, ex1, endpoints, total, min_side, comp_clusters, used=None, limit=None):
-    """The pieces the opening(s) ex0 and ex1 cut the endpoints' component into, as a list of
-    (size, cluster set) pairs, smallest first (the caller's side_a is the first piece).
+# ---------------------------------------------------------------------------
+# minimum cuts: max-flow and the Gomory-Hu tree
 
-    Returns None when the endpoints stay in one piece, or when the smallest piece or
-    all the others together are under min_side. One search per endpoint, advanced a
-    node each in turn, merged when they meet (see the module docstring). A finished
-    piece's set is the clusters its search visited; the last piece's set is the
-    complement in comp_clusters (the component's clusters), worked out only when that
-    piece is the smallest, so the search's cost bound stands. `used` is a one-element
-    list the steps are added to; with `limit` the call raises StepBudget once used[0]
-    passes it."""
-    n = len(endpoints)
-    parent = list(range(n))
-    queue = [deque((e,)) for e in endpoints]
-    count = [1] * n
-    seen = [[e] for e in endpoints]    # the clusters each piece holds so far
-    owner = {e: i for i, e in enumerate(endpoints)}
-    ring = deque(range(n))
-    alive = n
-    finished = []
-    steps = 0
-    try:
-        while alive > 1:
-            cur = ring.popleft()
-            if parent[cur] != cur:
+
+class FlowGraph:
+    """An undirected graph with capacities, as arc arrays: arcs 2k and 2k + 1 are the two
+    directions of edge k, each the other's reverse."""
+
+    def __init__(self, n, edges):
+        self.n = n
+        self.to = []
+        self.cap = []
+        self.adj = [[] for _ in range(n)]
+        for u, v, c in edges:
+            a = len(self.to)
+            self.to += (v, u)
+            self.cap += (c, c)
+            self.adj[u].append(a)
+            self.adj[v].append(a + 1)
+
+
+def min_cut(g, s, t):
+    """(value, side): the maximum flow from s to t by Dinic's algorithm, and the nodes
+    reachable from s once it is done, which are the source side of a minimum s-t cut (the
+    smallest one)."""
+    to, adj, n = g.to, g.adj, g.n
+    cap = g.cap[:]
+    flow = 0.0
+    while True:
+        level = [-1] * n
+        level[s] = 0
+        order = [s]
+        for u in order:
+            lu = level[u] + 1
+            for a in adj[u]:
+                if cap[a] > FLOW_EPS:
+                    v = to[a]
+                    if level[v] < 0:
+                        level[v] = lu
+                        order.append(v)
+        if level[t] < 0:
+            return flow, order
+        # the blocking flow of this level graph: walk from s along arcs that go one level
+        # deeper and still have room, augment on reaching t, retreat from dead ends
+        ptr = [0] * n
+        path = []
+        u = s
+        while True:
+            if u == t:
+                f = min(cap[a] for a in path)
+                for a in path:
+                    cap[a] -= f
+                    cap[a ^ 1] += f
+                flow += f
+                path = []
+                u = s
                 continue
-            r = cur
-            u = queue[r].popleft()
-            steps += 1
-            if limit is not None and used[0] + steps > limit:
-                raise StepBudget()
-            for v, pi in adj[u]:
-                k = op_of[pi]
-                if k == ex0 or k == ex1:
-                    continue
-                o = owner.get(v)
-                if o is None:
-                    owner[v] = r
-                    queue[r].append(v)
-                    count[r] += 1
-                    seen[r].append(v)
-                    continue
-                while parent[o] != o:
-                    parent[o] = parent[parent[o]]
-                    o = parent[o]
-                if o == r:
-                    continue
-                # two searches met: the one with the longer queue absorbs the other
-                big, small = (r, o) if len(queue[r]) >= len(queue[o]) else (o, r)
-                parent[small] = big
-                queue[big].extend(queue[small])
-                queue[small] = None
-                count[big] += count[small]
-                seen[big].extend(seen[small])
-                alive -= 1
-                r = big
-            if parent[cur] == cur:
-                if queue[cur]:
-                    ring.append(cur)
-                else:
-                    if count[cur] < min_side:
-                        return None
-                    finished.append(cur)
-                    alive -= 1
-    finally:
-        if used is not None:
-            used[0] += steps
-    if not finished:
-        return None
-    rest = total - sum(count[r] for r in finished)
-    pieces = [(count[r], frozenset(seen[r])) for r in finished]
-    if rest > 0:
-        if rest < min(p[0] for p in pieces):
-            left = set(comp_clusters)
-            for _, s in pieces:
-                left -= s
-            pieces.append((rest, frozenset(left)))
-        else:
-            pieces.append((rest, None))   # never the smallest, and its set is not looked at
-    pieces.sort(key=lambda p: p[0])
-    sizes = [p[0] for p in pieces]
-    if len(sizes) < 2 or sizes[0] < min_side or sum(sizes[1:]) < min_side:
-        return None
-    return pieces
-
-
-def cycle_labels(nclusters, portals, usable, seed):
-    """A 128-bit label per portal such that a set of portals is a whole cut (the boundary of a
-    set of clusters) exactly when its labels XOR to zero, apart from a 2^-128 chance per set.
-
-    A spanning forest is grown by breadth-first search; every other portal gets a random
-    label; a tree portal's label is the XOR of the labels of the other portals whose
-    cycle through the tree uses it, which a bottom-up sweep sums."""
-    rng = random.Random(seed)
-    adj = [[] for _ in range(nclusters)]
-    for i, (c0, c1, _) in enumerate(portals):
-        if usable[i]:
-            adj[c0].append((c1, i))
-            adj[c1].append((c0, i))
-    seen = [False] * nclusters
-    parent_edge = [-1] * nclusters
-    parent_node = [-1] * nclusters
-    tree = [False] * len(portals)
-    order = []
-    for root in range(nclusters):
-        if seen[root]:
-            continue
-        seen[root] = True
-        dq = deque((root,))
-        while dq:
-            u = dq.popleft()
-            order.append(u)
-            for v, pi in adj[u]:
-                if not seen[v]:
-                    seen[v] = True
-                    parent_edge[v] = pi
-                    parent_node[v] = u
-                    tree[pi] = True
-                    dq.append(v)
-    labels = [0] * len(portals)
-    acc = [0] * nclusters
-    for i, (c0, c1, _) in enumerate(portals):
-        if usable[i] and not tree[i]:
-            r = rng.getrandbits(LABEL_BITS)
-            labels[i] = r
-            acc[c0] ^= r
-            acc[c1] ^= r
-    for u in reversed(order):
-        pe = parent_edge[u]
-        if pe >= 0:
-            labels[pe] = acc[u]
-            acc[parent_node[u]] ^= acc[u]
-    return labels
-
-
-def has_dependency(vectors):
-    """True when some non-empty subset of the integers XORs to zero (linearly dependent over GF(2))."""
-    basis = {}
-    for v in vectors:
-        while v:
-            top = v.bit_length()
-            b = basis.get(top)
-            if b is None:
-                basis[top] = v
+            au = adj[u]
+            i = ptr[u]
+            m = len(au)
+            lv = level[u] + 1
+            while i < m:
+                a = au[i]
+                if cap[a] > FLOW_EPS and level[to[a]] == lv:
+                    break
+                i += 1
+            ptr[u] = i
+            if i < m:
+                path.append(au[i])
+                u = to[au[i]]
+            elif u == s:
                 break
-            v ^= b
+            else:
+                level[u] = -1
+                u = to[path.pop() ^ 1]
+                ptr[u] += 1
+
+
+def gomory_hu(n, edges):
+    """The Gomory-Hu tree of an undirected graph by Gusfield's algorithm, one max-flow per
+    node but the first of each connected component and no contraction.
+
+    edges: (u, v, capacity) over nodes 0..n-1. Returns (parent, weight): parent[v] is the
+    next node towards the root of v's component (-1 for the root, the component's lowest
+    node) and weight[v] the capacity of the minimum cut between v and parent[v]. Removing
+    the tree edge (v, parent[v]) splits the component into the subtree of v and the rest,
+    and that split is a minimum cut for the pair (the cut-tree form of the algorithm: the
+    cut found for a pair also moves the nodes it cuts off from the pair's old tree
+    neighbour). The minimum cut between any two nodes of one component is the smallest
+    weight on the tree path between them."""
+    uf = list(range(n))
+
+    def find(x):
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    for u, v, _ in edges:
+        a, b = find(u), find(v)
+        if a != b:
+            uf[max(a, b)] = min(a, b)
+    nodes_of = {}
+    for v in range(n):
+        nodes_of.setdefault(find(v), []).append(v)
+    edges_of = {}
+    for u, v, c in edges:
+        edges_of.setdefault(find(u), []).append((u, v, c))
+    parent = [-1] * n
+    weight = [0.0] * n
+    for comp, nodes in nodes_of.items():
+        m = len(nodes)
+        if m < 2:
+            continue
+        local = {v: i for i, v in enumerate(nodes)}
+        g = FlowGraph(m, [(local[u], local[v], c) for u, v, c in edges_of[comp]])
+        p = [0] * m
+        fl = [0.0] * m
+        for s in range(1, m):
+            t = p[s]
+            f, reach = min_cut(g, s, t)
+            reach_set = set(reach)
+            fl[s] = f
+            for i in reach:
+                if i != s and p[i] == t:
+                    p[i] = s
+            if p[t] in reach_set:
+                p[s] = p[t]
+                p[t] = s
+                fl[s] = fl[t]
+                fl[t] = f
+        for i in range(1, m):
+            parent[nodes[i]] = nodes[p[i]]
+            weight[nodes[i]] = fl[i]
+    return parent, weight
+
+
+def tree_layout(parent):
+    """(order, pos, end) of a forest given by parent pointers (-1 at the roots): a preorder
+    in which every subtree is one run, so the subtree of v is order[pos[v]:end[v]]."""
+    n = len(parent)
+    kids = [[] for _ in range(n)]
+    roots = []
+    for v, p in enumerate(parent):
+        (roots if p < 0 else kids[p]).append(v)
+    order = []
+    pos = [0] * n
+    stack = roots[::-1]
+    while stack:
+        v = stack.pop()
+        pos[v] = len(order)
+        order.append(v)
+        stack.extend(kids[v][::-1])
+    size = [1] * n
+    for v in reversed(order):
+        if parent[v] >= 0:
+            size[parent[v]] += size[v]
+    return order, pos, [pos[v] + size[v] for v in range(n)]
+
+
+# ---------------------------------------------------------------------------
+# the graph of cuttable openings, and the cuts it holds
+
+
+def contract_graph(nclusters, portals, usable, op_of, cuttable, area):
+    """The flow graph: capacities between clusters, and the clusters no cut can separate.
+
+    A portal of an uncuttable opening has infinite capacity, so the clusters it joins are
+    merged into one node (a cut could never separate them). Between two nodes the capacity
+    is the summed area of the portals of cuttable openings, each at least
+    PORTAL_CAP_FLOOR. Returns (node_of, members, edges): node_of[cluster] its node,
+    members[node] the clusters in it, edges the (u, v, capacity) list."""
+    uf = list(range(nclusters))
+
+    def find(x):
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    pair_cap = {}
+    for i, (c0, c1, _) in enumerate(portals):
+        if not usable[i]:
+            continue
+        if not cuttable[op_of[i]]:
+            a, b = find(c0), find(c1)
+            if a != b:
+                uf[max(a, b)] = min(a, b)
         else:
-            return True
-    return False
+            key = (c0, c1) if c0 < c1 else (c1, c0)
+            pair_cap[key] = pair_cap.get(key, 0.0) + max(area[i], PORTAL_CAP_FLOOR)
+    node_id = {}
+    node_of = [0] * nclusters
+    members = []
+    for c in range(nclusters):
+        r = find(c)
+        if r not in node_id:
+            node_id[r] = len(members)
+            members.append([])
+        node_of[c] = node_id[r]
+        members[node_id[r]].append(c)
+    merged = {}
+    for (a, b), cap in pair_cap.items():
+        u, v = node_of[a], node_of[b]
+        if u != v:
+            key = (u, v) if u < v else (v, u)
+            merged[key] = merged.get(key, 0.0) + cap
+    return node_of, members, sorted((u, v, c) for (u, v), c in merged.items())
+
+
+class CutTree:
+    """A Gomory-Hu tree of the flow graph with what its cuts need: for every tree edge (v, parent[v])
+    the cluster count and volume of the subtree of v and of the rest of the component."""
+
+    def __init__(self, parent, weight, members, cluster_vol):
+        n = len(parent)
+        self.parent, self.weight, self.members = parent, weight, members
+        self.order, self.pos, self.end = tree_layout(parent)
+        self.top = [0] * n                  # the root of each node's component
+        for v in self.order:
+            self.top[v] = v if parent[v] < 0 else self.top[parent[v]]
+        self.scnt = [len(members[v]) for v in range(n)]
+        self.svol = [sum(cluster_vol[c] for c in members[v]) for v in range(n)] if cluster_vol else None
+        for v in reversed(self.order):
+            p = parent[v]
+            if p >= 0:
+                self.scnt[p] += self.scnt[v]
+                if self.svol:
+                    self.svol[p] += self.svol[v]
+
+    def edges(self):
+        return [v for v in self.order if self.parent[v] >= 0]
+
+    def small_side(self, v):
+        """Clusters in the smaller side of the split at tree edge v."""
+        return min(self.scnt[v], self.scnt[self.top[v]] - self.scnt[v])
+
+    def separates(self, v, a, b):
+        """The split at tree edge v puts nodes a and b (of one component) on different sides."""
+        lo, hi = self.pos[v], self.end[v]
+        return (lo <= self.pos[a] < hi) != (lo <= self.pos[b] < hi)
+
+    def cuts(self, total_vol, adj, op_of, op_area, portal_cap, min_side, min_volume, max_openings):
+        """Every tree edge as a cut: the smaller side of its split against the rest of its
+        component. Returns (cuts, stats): the cuts that pass the filters (a dict each: ops, the
+        sorted indices of the openings the cut crosses; side_a and side_b, the cluster counts of
+        the smaller and larger side; set, the smaller side's clusters; cid, its component; vol
+        and volb, the volumes of the two sides or None; cap, the cut's capacity; area, the total
+        area of its openings) and stats, how many tree edges each filter dropped (side, volume,
+        openings) and how many cuts' capacity differed from their tree weight
+        (capacity_mismatch, always 0 unless something is wrong).
+
+        A cut crosses an opening when some portal of the opening joins the two sides; the
+        areaportal that closes the cut has to fill the whole opening, so the cut's area is the
+        openings' whole area, which is at least its capacity when a cut splits an opening."""
+        order, pos, end, top = self.order, self.pos, self.end, self.top
+        scnt, svol, members = self.scnt, self.svol, self.members
+        stats = {"side": 0, "volume": 0, "openings": 0, "capacity_mismatch": 0}
+        cuts = []
+        for v in self.edges():
+            r = top[v]
+            total = scnt[r]
+            sub = scnt[v]
+            if min(sub, total - sub) < min_side:
+                stats["side"] += 1
+                continue
+            if svol and min_volume and min(svol[v], svol[r] - svol[v]) / total_vol < min_volume:
+                stats["volume"] += 1
+                continue
+            if sub <= total - sub:
+                nodes = order[pos[v]:end[v]]
+                side_a, side_vol = sub, (svol[v] if svol else None)
+            else:
+                nodes = order[pos[r]:pos[v]] + order[end[v]:end[r]]
+                side_a, side_vol = total - sub, (svol[r] - svol[v] if svol else None)
+            side = frozenset(c for u in nodes for c in members[u])
+            crossing = [pi for c in side for d, pi in adj[c] if d not in side]
+            ops = sorted({op_of[pi] for pi in crossing})
+            if len(ops) > max_openings:
+                stats["openings"] += 1
+                continue
+            cap = sum(portal_cap[pi] for pi in crossing)
+            if abs(cap - self.weight[v]) > 1e-6 * max(1.0, self.weight[v]):
+                stats["capacity_mismatch"] += 1
+            cuts.append({"ops": tuple(ops), "side_a": side_a, "side_b": total - side_a, "set": side,
+                         "cid": r, "vol": side_vol, "volb": svol[r] - side_vol if svol else None,
+                         "cap": cap, "area": sum(op_area[k] for k in ops)})
+        return cuts, stats
 
 
 def score_of(side, area):
     return side * SCORE_AREA_REF / max(area, SCORE_AREA_FLOOR)
+
+
+# ---------------------------------------------------------------------------
+# folding the cuts of one chokepoint
 
 
 def same_chokepoint(a, b, weight):
@@ -799,10 +1005,6 @@ def fmt3(v, nd=1):
     return "(" + ", ".join(f"{unneg(x, nd):.{nd}f}" for x in v) + ")"
 
 
-def fmtn(v):
-    return "(" + " ".join(f"{unneg(x, 2):+.2f}" for x in v) + ")"
-
-
 def box_size(o):
     return tuple(o["maxs"][k] - o["mins"][k] for k in range(3))
 
@@ -813,74 +1015,129 @@ def fmt_score(v, total_vol):
     return f"{v:>8.3g}" if total_vol is not None else f"{v:>8.2f}"
 
 
-def print_candidates(cands, total, chokepoints, collapsed, total_vol):
+
+
+def print_cuts(rows, total, chokepoints, collapsed, total_vol):
     both = f"{total} in all, {chokepoints} chokepoints" if collapsed else f"{total} in all"
-    print(f"\nSingle openings that separate two regions: {both}, top {len(cands)} listed")
-    if not cands:
+    print(f"\nCuts that separate two regions: {both}, top {len(rows)} listed")
+    if not rows:
         return
-    head = (f"{'rank':>4} {'score':>8} {'area':>10} {'prts':>4}  {'normal':<20} {'centre':<24} "
-            f"{'size (x, y, z)':<26} ")
-    if total_vol is None and not collapsed:
-        head += "clusters a / b"       # the last column: unpadded, as before
-    else:
-        head += f"{'clusters a / b':<15}"
-        if total_vol is not None:
-            head += f" {'vol a / b':<15}"
-            if not collapsed:
-                head = head.rstrip()
-        if collapsed:
-            head += f" {'folded':>6}"
-    print(head)
-    for c in cands:
-        o = c["opening"]
-        sides = f"{c['side_a']} / {c['side_b']}"
-        line = (f"{c['rank']:>4} {fmt_score(c['score'], total_vol)} {o['area']:>10.1f} {len(o['portals']):>4}  "
-                f"{fmtn(o['normal']):<20} {fmt3(o['centre']):<24} {fmt3(box_size(o)):<26} ")
-        if total_vol is None and not collapsed:
-            print(line + sides)          # the last column: no padding, as before
-            continue
-        line += f"{sides:<15}"
-        if total_vol is not None:
-            line += f" {100.0 * c['vol'] / total_vol:.1f}% / {100.0 * c['volb'] / total_vol:.1f}%".ljust(15)
-            if not collapsed:
-                print(line.rstrip())
-                continue
-        line += f" {len(c['group']) - 1:>6}"
-        print(line)
-
-
-def print_pairs(pairs, total, chokepoints, max_area, note, collapsed, total_vol=None):
-    # A bounded search found some of them, not all: never print its count as the total.
-    count = f"at least {total} (search bounded, see below)" if note else f"{total} in all"
-    if collapsed:
-        count += f", {'at least ' if note else ''}{chokepoints} chokepoints"
-    print(f"\nPairs of openings that separate two regions only together (each under "
-          f"{max_area:g} sq units): {count}, top {len(pairs)} listed")
-    if note:
-        print(f"  not a complete list: {note}")
-    if not pairs:
-        return
-    head = f"{'rank':>4} {'score':>8} {'area':>10}  {'clusters a / b':<16}"
+    head = f"{'rank':>4} {'score':>8} {'area':>10} {'opn':>3}  {'centre':<24} {'clusters a / b':<15}"
     if total_vol is not None:
         head += f" {'vol a / b':<15}"
     if collapsed:
-        head += f" {'folded':>6}  "
-    head += "opening 1 (area, portals, centre); opening 2"
+        head += f" {'folded':>6}"
     print(head)
-    for p in pairs:
-        parts = [f"{o['area']:.1f}, {len(o['portals'])}, {fmt3(o['centre'])}" for o in p["openings"]]
-        gap = f" {len(p['group']) - 1:>6}  " if collapsed else " "
-        vol = (f" {100.0 * p['vol'] / total_vol:.1f}% / {100.0 * p['volb'] / total_vol:.1f}%".ljust(15)
-               if total_vol is not None else "")
-        print(f"{p['rank']:>4} {fmt_score(p['score'], total_vol)} {p['area']:>10.1f}  "
-              f"{str(p['side_a']) + ' / ' + str(p['side_b']):<16}{vol}{gap}{parts[0]};  {parts[1]}")
+    for r in rows:
+        c = r["cut"]
+        line = (f"{r['rank']:>4} {fmt_score(r['score'], total_vol)} {c['area']:>10.1f} {len(r['openings']):>3}  "
+                f"{fmt3(r['centre']):<24} {str(c['side_a']) + ' / ' + str(c['side_b']):<15}")
+        if total_vol is not None:
+            line += f" {100.0 * c['vol'] / total_vol:.1f}% / {100.0 * c['volb'] / total_vol:.1f}%".ljust(16)
+        if collapsed:
+            line += f" {len(r['group']) - 1:>6}"
+        print(line.rstrip())
+        for o in r["openings"][:OPENINGS_SHOWN]:
+            print(f"{'':>15}area {o['area']:>9.1f}  prts {len(o['portals']):>3}  size {fmt3(box_size(o)):<24} "
+                  f"at {fmt3(o['centre'])}")
+        if len(r["openings"]) > OPENINGS_SHOWN:
+            print(f"{'':>15}... and {len(r['openings']) - OPENINGS_SHOWN} more openings")
 
 
 def opening_json(o):
-    return {"area": round(o["area"], 3), "portals": o["portals"],
+    return {"area": round(o["area"], 3), "portals": o["portals"], "span": round(o["span"], 3),
+            "cuttable": o["cuttable"],
             "normal": [round(x, 4) for x in o["normal"]],
             "centre": [round(x, 3) for x in o["centre"]],
             "mins": [round(x, 3) for x in o["mins"]], "maxs": [round(x, 3) for x in o["maxs"]]}
+
+
+# ---------------------------------------------------------------------------
+# --compare-vmf: where the mapper put areaportals, against the cuts
+
+
+def box_gap_ok(amins, amaxs, bmins, bmaxs, gap):
+    return all(amins[k] - gap <= bmaxs[k] and bmins[k] - gap <= amaxs[k] for k in range(3))
+
+
+def compare_mapper(found, descs, rows_of_op, best_side, min_side):
+    """Match every mapper areaportal brush (found: scan_vmf_areaportals' result for the VMF)
+    against the openings of the cuts.
+
+    A brush matches an opening when their boxes are within MATCH_GAP units of each other
+    on every axis and the opening's normal is parallel (|dot| at least MATCH_PARALLEL_DOT)
+    to the brush's thin direction. rows_of_op maps an opening to the chokepoint rows (rank,
+    folded away or not) whose cuts hold it. Returns a list with one dict per brush: entity
+    class and id, box, the best rank that matched (None when none), whether that row holds
+    the opening only as a folded member, and, when unmatched, the reason. best_side(k) is
+    the most clusters the smaller side of any tree cut through opening k holds."""
+    out = []
+    for cls, eid, solids in found:
+        for planes in solids:
+            geo = brush_geometry(planes)
+            entry = {"class": cls, "id": eid, "rank": None, "nested": False, "rows": [], "why": ""}
+            if geo is None:
+                entry["why"] = "the brush's geometry could not be rebuilt"
+                out.append(entry)
+                continue
+            mins, maxs, thin = geo
+            entry.update(mins=mins, maxs=maxs, thin=thin)
+            near = [k for k, d in enumerate(descs)
+                    if any(d["normal"]) and abs(vdot(d["normal"], thin)) >= MATCH_PARALLEL_DOT
+                    and box_gap_ok(d["mins"], d["maxs"], mins, maxs, MATCH_GAP)]
+            hits = {}
+            for k in near:
+                for rank, nested in rows_of_op.get(k, ()):
+                    hits[rank] = hits.get(rank, True) and nested
+            entry["rows"] = sorted(hits)
+            if hits:
+                entry["rank"] = min(hits)
+                entry["nested"] = hits[entry["rank"]]
+            elif not near:
+                entry["why"] = "no portal within 16 units, plane parallel"
+            elif not any(descs[k]["cuttable"] for k in near):
+                entry["why"] = "only uncuttable openings near (" + ", ".join(
+                    f"span {descs[k]['span']:.0f} area {descs[k]['area']:.0f}" for k in near[:3]) + ")"
+            elif all(descs[k]["merged"] for k in near if descs[k]["cuttable"]):
+                entry["why"] = "cuttable, but uncuttable openings elsewhere join the clusters on both sides"
+            else:
+                best = max(best_side(k) for k in near if descs[k]["cuttable"] and not descs[k]["merged"])
+                entry["why"] = (f"its best cut has a smaller side of {best} clusters (--min-side {min_side})"
+                                if best < min_side else
+                                "its cuts cross too many openings (--max-openings) or fall under --min-volume")
+            out.append(entry)
+    return out
+
+
+def print_compare(path, entries, listed_count, ranks_listed):
+    n = len(entries)
+    print(f"\nMapper areaportals in {path}: {n} brushes")
+    for e in entries:
+        what = f"{e['class'][5:]:<16} id {e['id']:>6}"
+        if "mins" in e:
+            size = tuple(e["maxs"][k] - e["mins"][k] for k in range(3))
+            where = f"at {fmt3(tuple(0.5 * (e['mins'][k] + e['maxs'][k]) for k in range(3)), 0)} size {fmt3(size, 0)}"
+        else:
+            where = ""
+        if e["rank"] is None:
+            verdict = "no cut: " + e["why"]
+        elif e["rank"] > listed_count:
+            verdict = f"cut rank {e['rank']} (not listed: beyond --top {listed_count})"
+        else:
+            verdict = f"cut rank {e['rank']}" + (" (folded member)" if e["nested"] else "")
+        print(f"  {what} {where:<44} {verdict}")
+    listed = sum(1 for e in entries if e["rank"] is not None and e["rank"] <= listed_count)
+    anyrank = sum(1 for e in entries if e["rank"] is not None)
+    print(f"mapper areaportals matched: {listed} of {n}")
+    if anyrank != listed:
+        print(f"  matched by some cut beyond --top {listed_count}: {anyrank} of {n}")
+    hit_rows = {r for e in entries for r in e["rows"]}
+    miss = [r for r in ranks_listed if r not in hit_rows]
+    print(f"listed cuts that match no mapper areaportal: "
+          + (", ".join(str(r) for r in miss) if miss else "none")
+          + f" ({len(ranks_listed) - len(miss)} of {len(ranks_listed)} listed cuts match one)")
+    return listed, anyrank
+
 
 
 # ---------------------------------------------------------------------------
@@ -1036,18 +1293,132 @@ def unit_float(text):
     return v
 
 
+
+
+# ---------------------------------------------------------------------------
+# --selftest: the flow and the tree against brute force
+
+
+def brute_cut(n, edges, s, t):
+    """The minimum s-t cut of a small graph by trying every node subset that holds s and not t."""
+    best = None
+    for mask in range(1 << n):
+        if not (mask >> s) & 1 or (mask >> t) & 1:
+            continue
+        val = sum(c for u, v, c in edges if ((mask >> u) & 1) != ((mask >> v) & 1))
+        if best is None or val < best:
+            best = val
+    return best
+
+
+def selftest(graphs=1000, seed=97):
+    """Random small graphs, integer and float capacities, ties and disconnected ones included:
+    min_cut against the brute-force minimum cut of every pair, with its side checked to be a
+    cut of that value; gomory_hu's path minimum against the brute force of every pair of a
+    component, and every tree edge's own split to be a cut of its weight. Returns the number
+    of failures, printing the first few."""
+    rng = random.Random(seed)
+    bad = 0
+
+    def fail(msg):
+        nonlocal bad
+        bad += 1
+        if bad <= 5:
+            print(f"selftest FAIL: {msg}")
+
+    for gi in range(graphs):
+        n = rng.randint(2, 9)
+        scale = 1.0 if gi % 2 == 0 else 0.37       # integers, then floats
+        top = rng.choice((2, 3, 9))                # small capacities make many ties
+        edges = []
+        for u in range(n):
+            for v in range(u + 1, n):
+                if rng.random() < rng.choice((0.25, 0.5, 0.8)):
+                    edges.append((u, v, rng.randint(1, top) * scale))
+        tol = 1e-9
+        g = FlowGraph(n, edges)
+        for s in range(n):
+            for t in range(s + 1, n):
+                want = brute_cut(n, edges, s, t)
+                val, side = min_cut(g, s, t)
+                sset = set(side)
+                got = sum(c for u, v, c in edges if (u in sset) != (v in sset))
+                if abs(val - want) > tol or abs(got - want) > tol or s not in sset or t in sset:
+                    fail(f"graph {gi}: min_cut({s}, {t}) = {val}, its side cuts {got}, brute force {want}")
+        parent, weight = gomory_hu(n, edges)
+        cyclic = False
+        for v in range(n):
+            x, steps = v, 0
+            while parent[x] >= 0 and steps <= n:
+                x = parent[x]
+                steps += 1
+            cyclic = cyclic or parent[x] >= 0
+        if cyclic:
+            fail(f"graph {gi}: gomory_hu's parent pointers contain a cycle")
+            continue
+        kids = [[] for _ in range(n)]
+        for v in range(n):
+            if parent[v] >= 0:
+                kids[parent[v]].append(v)
+
+        def subtree(v):
+            out, stack = set(), [v]
+            while stack:
+                x = stack.pop()
+                out.add(x)
+                stack.extend(kids[x])
+            return out
+
+        for v in range(n):
+            if parent[v] < 0:
+                continue
+            sub = subtree(v)
+            cut = sum(c for u, w, c in edges if (u in sub) != (w in sub))
+            want = brute_cut(n, edges, v, parent[v])
+            if abs(cut - weight[v]) > tol or abs(weight[v] - want) > tol:
+                fail(f"graph {gi}: tree edge ({v}, {parent[v]}): weight {weight[v]}, its split cuts {cut}, "
+                     f"brute force {want}")
+        depth = []
+        for v in range(n):
+            d, x = 0, v
+            while parent[x] >= 0:
+                x = parent[x]
+                d += 1
+            depth.append((d, x))               # depth and root: the component
+        for s in range(n):
+            for t in range(s + 1, n):
+                want = brute_cut(n, edges, s, t)
+                if depth[s][1] != depth[t][1]:
+                    got = 0.0
+                else:
+                    a, b, got = s, t, None
+                    while a != b:              # climb the deeper one; the path minimum
+                        if depth[a][0] < depth[b][0]:
+                            a, b = b, a
+                        got = weight[a] if got is None else min(got, weight[a])
+                        a = parent[a]
+                if got is None or abs(got - want) > tol:
+                    fail(f"graph {gi}: tree path minimum for ({s}, {t}) is {got}, brute force {want}")
+    print(f"selftest: {graphs} random graphs, {bad} failures")
+    return bad
+
+
+# ---------------------------------------------------------------------------
+
+
 def run(args):
     t_start = time.time()
     nclusters, portals = load_prt(args.prt)
     vmf_counts = count_vmf_areaportals(args.vmf) if args.vmf else None
+    mapper_found = scan_vmf_areaportals(args.compare_vmf, want_brushes=True) if args.compare_vmf else None
     if args.min_volume and not args.bsp:
         raise InputError("--min-volume needs --bsp: without a BSP the sides are counted in clusters")
 
-    weight = None
+    cluster_vol = None
     total_vol = None
     if args.bsp:
-        weight = bsp_cluster_volumes(args.bsp, nclusters)
-        total_vol = sum(weight)
+        cluster_vol = bsp_cluster_volumes(args.bsp, nclusters)
+        total_vol = sum(cluster_vol)
         if total_vol <= 0.0:
             raise InputError(f"{args.bsp}: the open leaves of the world tree have no volume")
 
@@ -1057,184 +1428,88 @@ def run(args):
     for k, plist in enumerate(openings):
         for i in plist:
             op_of[i] = k
+    descs = [describe_opening(plist, portals, area, nrm, ctr, lo, hi) for plist in openings]
+    for d in descs:
+        d["cuttable"] = d["span"] <= args.max_opening_span and d["area"] <= args.max_opening_area
+    op_area = [d["area"] for d in descs]
     adj = [[] for _ in range(nclusters)]
     for i, (c0, c1, _) in enumerate(portals):
         if usable[i]:
             adj[c0].append((c1, i))
             adj[c1].append((c0, i))
     comp, comp_size = components(nclusters, portals, usable)
-    comp_clusters = {}
-    for c, cid in enumerate(comp):
-        comp_clusters.setdefault(cid, []).append(c)
-    comp_clusters = {cid: frozenset(cs) for cid, cs in comp_clusters.items()}
-    comp_vol = {cid: sum(weight[c] for c in cs) for cid, cs in comp_clusters.items()} if weight else None
     in_graph = [bool(adj[c]) for c in range(nclusters)]
     areas_now = len({comp[c] for c in range(nclusters) if in_graph[c]})
+    uncuttable = sum(1 for d in descs if not d["cuttable"])
 
     print(f"{args.prt}")
-    print(f"clusters {nclusters}  portals {len(portals)}  openings {len(openings)}  "
-          f"portal-graph components {areas_now}")
-    if weight is not None:
+    print(f"clusters {nclusters}  portals {len(portals)}  openings {len(openings)} "
+          f"({uncuttable} uncuttable: span over {args.max_opening_span:g} or area over "
+          f"{args.max_opening_area:g})  portal-graph components {areas_now}")
+    if cluster_vol is not None:
         print(f"BSP {args.bsp}: the clusters hold {total_vol:,.0f} cubic units of open leaf boxes")
-        if len(comp_vol) > 1:      # other components, clusters with no portal among them
+        if areas_now > 1 or not all(in_graph):
             print("  volume shares are of the whole map: a row's two shares fall short of 100% by "
                   "what the clusters outside its portal-graph component hold")
+
+    # the flow graph and its Gomory-Hu tree
+    t0 = time.time()
+    node_of, members, edges = contract_graph(nclusters, portals, usable, op_of,
+                                             [d["cuttable"] for d in descs], area)
+    parent, weight = gomory_hu(len(members), edges)
+    tree = CutTree(parent, weight, members, cluster_vol)
+    t_tree = time.time() - t0
+    print(f"flow graph: {len(members)} nodes after merging the clusters that uncuttable openings join, "
+          f"{len(edges)} edges; Gomory-Hu tree {t_tree:.1f} s")
+
+    portal_cap = [max(a, PORTAL_CAP_FLOOR) for a in area]
+    cuts, stats = tree.cuts(total_vol, adj, op_of, op_area, portal_cap, args.min_side, args.min_volume,
+                            args.max_openings)
 
     def measure(c):
         # what the score calls "the smaller side": the cluster count of the side with fewer
         # clusters, or with --bsp the share of the map's open volume of the side with less
         # volume (not always the same side)
-        return min(c["vol"], c["volb"]) / total_vol if weight is not None else c["side_a"]
+        return min(c["vol"], c["volb"]) / total_vol if cluster_vol is not None else c["side_a"]
 
-    # single openings
-    t0 = time.time()
-    op_area = [sum(area[i] for i in plist) for plist in openings]
-    labels = cycle_labels(nclusters, portals, usable, HASH_SEED)
-    singles = []        # one dict per separating opening
-    separating = set()  # every opening that separates alone, also the ones --min-volume drops:
-                        # the pair phase must not pick them up (a pair is "only together")
-    under_min_volume = 0
-    pairs_under_min_volume = 0
-    for k, plist in enumerate(openings):
-        ends, total = endpoints_of(plist, portals, comp, comp_size)
-        if total < 2 * args.min_side:
-            continue
-        # no subset of the opening's portals is a whole cut: removing them separates nothing
-        if not has_dependency([labels[i] for i in plist]):
-            continue
-        cid = comp[ends[0]]
-        pieces = separate(adj, op_of, k, -2, ends, total, args.min_side, comp_clusters[cid])
-        if pieces is None:
-            continue
-        separating.add(k)
-        sa, sa_set = pieces[0]
-        cand = {"k": k, "side_a": sa, "side_b": total - sa, "set": sa_set, "cid": cid,
-                "vol": None, "volb": None}
-        if weight is not None:
-            cand["vol"] = sum(weight[c] for c in sa_set)
-            cand["volb"] = comp_vol[cid] - cand["vol"]
-            if args.min_volume and min(cand["vol"], cand["volb"]) / total_vol < args.min_volume:
-                under_min_volume += 1
-                continue
-        singles.append(cand)
-    ranked = sorted(singles, key=lambda s: (-score_of(measure(s), op_area[s["k"]]),
-                                            op_area[s["k"]], s["k"]))
-    print(f"single-opening search: {time.time() - t0:.1f} s")
-    if under_min_volume:
-        print(f"  {under_min_volume} more openings separate two regions but are under "
-              f"--min-volume {args.min_volume:g} and are left out of every count below")
+    cuts.sort(key=lambda c: (-score_of(measure(c), c["area"]), c["area"], c["ops"]))
+    ranked, seen = [], set()
+    for c in cuts:
+        if c["ops"] not in seen:     # the same openings from two tree edges: one cut
+            seen.add(c["ops"])
+            ranked.append(c)
+    print(f"tree edges {sum(1 for p in parent if p >= 0)}: dropped {stats['side']} with a side under "
+          f"--min-side {args.min_side}" + (f", {stats['volume']} under --min-volume {args.min_volume:g}"
+                                           if args.min_volume else "")
+          + f", {stats['openings']} with more than --max-openings {args.max_openings} openings; "
+          f"{len(cuts) - len(ranked)} repeat an opening set; {len(ranked)} cuts left")
+    if stats["capacity_mismatch"]:
+        print(f"  WARNING: {stats['capacity_mismatch']} cuts whose portal areas differ from the tree's weight")
 
-    groups = collapse_groups(ranked, weight) if not args.no_collapse else [[c] for c in ranked]
-    cands = []
+    collapsed = not args.no_collapse
+    groups = collapse_groups(ranked, cluster_vol) if collapsed else [[c] for c in ranked]
+    rows = []
     for r, g in enumerate(groups[:args.top], 1):
         best = g[0]
-        o = describe_opening(openings[best["k"]], portals, area, nrm, ctr, lo, hi)
-        cands.append({"rank": r, "score": score_of(measure(best), o["area"]), "opening": o,
-                      "k": best["k"], "side_a": best["side_a"], "side_b": best["side_b"],
-                      "vol": best["vol"], "volb": best["volb"], "group": g})
-    print_candidates(cands, len(ranked), len(groups), not args.no_collapse, total_vol)
-
-    # pairs
-    pairs = []
-    pairs_total = 0
-    pair_groups = []
-    pair_note = ""
-    if not args.no_pairs:
-        t0 = time.time()
-        single_ks = set(separating)
-        classes = {}
-        for k, plist in enumerate(openings):
-            if k in single_ks or op_area[k] >= args.max_area:
-                continue
-            h = 0
-            for i in plist:
-                h ^= labels[i]
-            if h:
-                classes.setdefault(h, []).append(k)
-        # Every bound that drops pairs says so: the totals below are then "at least".
-        notes = []
-        todo = []
-        dropped = 0
-        for members in classes.values():
-            if len(members) < 2:
-                continue
-            members = sorted(members, key=lambda k: op_area[k])
-            if len(members) > PAIR_CLASS_MAX:
-                n = len(members)
-                dropped += n * (n - 1) // 2 - PAIR_CLASS_MAX * (PAIR_CLASS_MAX - 1) // 2
-                members = members[:PAIR_CLASS_MAX]
-            for a in range(len(members)):
-                for b in range(a + 1, len(members)):
-                    todo.append((op_area[members[a]] + op_area[members[b]], members[a], members[b]))
-        if dropped:
-            notes.append(f"{dropped:,} pairs were not searched: a group of openings with one cut label is "
-                         f"paired up only among its {PAIR_CLASS_MAX} smallest")
-        todo.sort()
-        if len(todo) > PAIR_MAX_CHECKS:
-            notes.append(f"{len(todo) - PAIR_MAX_CHECKS:,} of the remaining {len(todo):,} pairs were not "
-                         f"searched: only the {PAIR_MAX_CHECKS:,} with the smallest total area were")
-            todo = todo[:PAIR_MAX_CHECKS]
-        used = [0]
-        found = []
-        try:
-            for tot_area, k1, k2 in todo:
-                plist = openings[k1] + openings[k2]
-                ends, total = endpoints_of(plist, portals, comp, comp_size)
-                if total < 2 * args.min_side:
-                    continue
-                cid = comp[ends[0]]
-                pieces = separate(adj, op_of, k1, k2, ends, total, args.min_side,
-                                  comp_clusters[cid], used, PAIR_STEP_BUDGET)
-                if pieces is None:
-                    continue
-                sa, sa_set = pieces[0]
-                cand = {"ks": (k1, k2), "side_a": sa, "side_b": total - sa, "set": sa_set,
-                        "cid": cid, "area": tot_area, "vol": None, "volb": None}
-                if weight is not None:
-                    cand["vol"] = sum(weight[c] for c in sa_set)
-                    cand["volb"] = comp_vol[cid] - cand["vol"]
-                    if args.min_volume and min(cand["vol"], cand["volb"]) / total_vol < args.min_volume:
-                        pairs_under_min_volume += 1
-                        continue
-                found.append(cand)
-        except StepBudget:
-            notes.append(f"the search stopped at its budget of {PAIR_STEP_BUDGET:,} steps "
-                         f"(cheapest pairs first)")
-        pair_note = "; ".join(notes)
-        found.sort(key=lambda p: (-score_of(measure(p), p["area"]), p["area"], p["ks"][0], p["ks"][1]))
-        pairs_total = len(found)
-        pair_groups = collapse_groups(found, weight) if not args.no_collapse else [[p] for p in found]
-        for r, g in enumerate(pair_groups[:args.top], 1):
-            k1, k2 = g[0]["ks"]
-            os_ = [describe_opening(openings[k], portals, area, nrm, ctr, lo, hi) for k in (k1, k2)]
-            pairs.append({"rank": r, "score": score_of(measure(g[0]), g[0]["area"]),
-                          "area": g[0]["area"], "openings": os_, "ks": (k1, k2),
-                          "side_a": g[0]["side_a"], "side_b": g[0]["side_b"],
-                          "vol": g[0]["vol"], "volb": g[0]["volb"], "group": g})
-        print(f"pair search: {time.time() - t0:.1f} s, {used[0]:,} steps")
-        print_pairs(pairs, pairs_total, len(pair_groups), args.max_area, pair_note,
-                    not args.no_collapse, total_vol)
-        if pairs_under_min_volume:
-            print(f"  {pairs_under_min_volume} more pairs separate two regions but are under "
-                  f"--min-volume {args.min_volume:g} and are left out of the pair counts")
+        ods = [descs[k] for k in best["ops"]]
+        tot = sum(o["area"] for o in ods)
+        centre = tuple(sum(o["area"] * o["centre"][a] for o in ods) / tot for a in range(3)) if tot > 0 \
+            else ods[0]["centre"]
+        rows.append({"rank": r, "score": score_of(measure(best), best["area"]), "cut": best,
+                     "openings": ods, "centre": centre, "group": g})
+    print_cuts(rows, len(ranked), len(groups), collapsed, total_vol)
 
     # budget facts
-    # Everything listed above counts: a pair is two areaportals, and a folded candidate is
+    # Everything listed above counts: each opening is an areaportal, and a folded cut is
     # another place for the same areaportal, not an extra one.
-    listed = {c["k"] for c in cands} | {k for p in pairs for k in p["ks"]}
+    listed = {k for r in rows for k in r["cut"]["ops"]}
     after = components(nclusters, portals, [usable[i] and op_of[i] not in listed for i in range(len(portals))])[0]
     areas_after = len({after[c] for c in range(nclusters) if in_graph[c]})
-    collapsed = not args.no_collapse
     print("\nBudget: the BSP format allows "
           f"{MAX_AREAS} areas; the game allows {MAX_AREAPORTAL_ENTITIES} areaportals in a map, the mapper's own included.")
-    print(f"  candidates in all: {len(ranked)} single openings"
-          + (f" in {len(groups)} chokepoints" if collapsed else "")
-          + ((f", {'at least ' if pair_note else ''}{pairs_total} pairs"
-              + (f" in {len(pair_groups)} chokepoints" if collapsed else ""))
-             if not args.no_pairs else ""))
-    rows = "chokepoints" if collapsed else "candidates"
-    print(f"  listed above ({rows}): single openings {len(cands)}, pairs {len(pairs)}; together they would use "
-          f"{len(listed)} of {MAX_AREAPORTAL_ENTITIES} areaportals"
+    print(f"  cuts in all: {len(ranked)}" + (f" in {len(groups)} chokepoints" if collapsed else ""))
+    print(f"  listed above: {len(rows)} cuts; together they would use {len(listed)} of "
+          f"{MAX_AREAPORTAL_ENTITIES} areaportals"
           + (" (the map's own not counted: give --vmf)" if vmf_counts is None else "")
           + ("  -- OVER THE GAME'S LIMIT" if len(listed) > MAX_AREAPORTAL_ENTITIES else "")
           + f" and cut the map into {areas_after} areas (now {areas_now}) of {MAX_AREAS}"
@@ -1251,53 +1526,65 @@ def run(args):
                   f"over the game's limit of {MAX_AREAPORTAL_ENTITIES}.")
         if stands_down:
             print("A generator would stand down on this map: the mapper's own areaportals win. "
-                  "The candidates above are still listed.")
+                  "The cuts above are still listed.")
+
+    compare = None
+    if args.compare_vmf:
+        rows_of_op = {}
+        for rank, g in enumerate(groups, 1):
+            for mi, m in enumerate(g):
+                for k in m["ops"]:
+                    rows_of_op.setdefault(k, []).append((rank, mi > 0))
+        for d in descs:      # no cut can cross an opening whose clusters other uncuttable openings join
+            d["merged"] = all(node_of[portals[i][0]] == node_of[portals[i][1]] for i in d["portals"])
+
+        def best_side(k):
+            pairs = [(node_of[portals[i][0]], node_of[portals[i][1]]) for i in descs[k]["portals"]]
+            return max([tree.small_side(v) for v in tree.edges()
+                        if any(tree.separates(v, a, b) for a, b in pairs)], default=0)
+
+        entries = compare_mapper(mapper_found, descs, rows_of_op, best_side, args.min_side)
+        listed_n, any_n = print_compare(args.compare_vmf, entries, len(rows), [r["rank"] for r in rows])
+        compare = {"path": args.compare_vmf, "mapper_brushes": len(entries), "matched_listed": listed_n,
+                   "matched_any": any_n, "entries": entries}
 
     if args.json:
         data = {"clusters": nclusters, "portals": len(portals), "openings": len(openings),
-                "candidates_total": len(ranked), "chokepoints_total": len(groups),
-                "collapsed": collapsed, "pairs_total": pairs_total,
-                "pairs_chokepoints_total": len(pair_groups),
+                "openings_uncuttable": uncuttable, "flow_nodes": len(members), "flow_edges": len(edges),
+                "cuts_total": len(ranked), "chokepoints_total": len(groups), "collapsed": collapsed,
                 "budget": {"area_limit": MAX_AREAS, "areaportal_limit": MAX_AREAPORTAL_ENTITIES,
                            "areaportal_lump_entries": MAX_AREAPORTALS, "areaportals_listed": len(listed),
                            "areas_now": areas_now, "areas_after_top": areas_after,
-                           "top_count": len(cands)},
-                "min_side": args.min_side, "max_area": args.max_area,
-                "candidates": [], "pairs": []}
-        if weight is not None:
+                           "top_count": len(rows)},
+                "min_side": args.min_side, "max_opening_span": args.max_opening_span,
+                "max_opening_area": args.max_opening_area, "max_openings": args.max_openings,
+                "seconds": {"gomory_hu": round(t_tree, 2), "total": round(time.time() - t_start, 2)},
+                "candidates": []}
+        if cluster_vol is not None:
             data["bsp"] = {"path": args.bsp, "total_volume": round(total_vol, 1),
                            "min_volume": args.min_volume}
         if vmf_counts is not None:
             data["vmf"] = {"func_areaportal": vmf_counts[0], "func_areaportalwindow": vmf_counts[1],
                            "generator_stands_down": stands_down}
-        if pair_note:
-            data["pairs_note"] = pair_note
-        for c in cands:
-            e = opening_json(c["opening"])
-            entry = {"rank": c["rank"], "score": float(f"{c['score']:.6g}"), "area": e["area"],
-                     "portals": e["portals"], "normal": e["normal"], "centre": e["centre"],
-                     "mins": e["mins"], "maxs": e["maxs"],
+        if compare is not None:
+            data["compare_vmf"] = {k: v for k, v in compare.items() if k != "entries"}
+            data["compare_vmf"]["entries"] = [
+                {k: ([round(x, 3) for x in v] if k in ("mins", "maxs", "thin") else v)
+                 for k, v in e.items()} for e in compare["entries"]]
+        for r in rows:
+            c = r["cut"]
+            entry = {"rank": r["rank"], "score": float(f"{r['score']:.6g}"), "area": round(c["area"], 3),
+                     "capacity": round(c["cap"], 3), "centre": [round(x, 3) for x in r["centre"]],
+                     "openings": [opening_json(o) for o in r["openings"]],
                      "side_a": c["side_a"], "side_b": c["side_b"],
-                     "nested": [{"portals": sorted(openings[m["k"]]), "side_a": m["side_a"],
-                                 "side_b": m["side_b"]} for m in c["group"][1:]]}
-            if weight is not None:
+                     "nested": [{"openings": [sorted(openings[k]) for k in m["ops"]],
+                                 "side_a": m["side_a"], "side_b": m["side_b"]} for m in r["group"][1:]]}
+            if cluster_vol is not None:
                 entry["side_a_volume"] = round(c["vol"], 1)
                 entry["side_b_volume"] = round(c["volb"], 1)
                 entry["side_a_share"] = round(c["vol"] / total_vol, 6)
                 entry["side_b_share"] = round(c["volb"] / total_vol, 6)
             data["candidates"].append(entry)
-        for p in pairs:
-            entry = {"rank": p["rank"], "score": float(f"{p['score']:.6g}"), "area": round(p["area"], 3),
-                     "openings": [opening_json(o) for o in p["openings"]],
-                     "side_a": p["side_a"], "side_b": p["side_b"],
-                     "nested": [{"portals": sorted(openings[m["ks"][0]] + openings[m["ks"][1]]),
-                                 "side_a": m["side_a"], "side_b": m["side_b"]} for m in p["group"][1:]]}
-            if weight is not None:
-                entry["side_a_volume"] = round(p["vol"], 1)
-                entry["side_b_volume"] = round(p["volb"], 1)
-                entry["side_a_share"] = round(p["vol"] / total_vol, 6)
-                entry["side_b_share"] = round(p["volb"] / total_vol, 6)
-            data["pairs"].append(entry)
         try:
             with open(args.json, "w") as f:
                 json.dump(data, f, indent=1)
@@ -1305,35 +1592,45 @@ def run(args):
             raise InputError(f"{args.json}: cannot write ({e.strerror or e})")
 
     if args.vmf_out:
-        labelled = [(f"candidate {c['rank']}", c["opening"]["portals"]) for c in cands]
-        labelled += [(f"pair {p['rank']}", sorted(p["openings"][0]["portals"] + p["openings"][1]["portals"]))
-                     for p in pairs]
+        labelled = [(f"cut {r['rank']}", sorted(i for o in r["openings"] for i in o["portals"])) for r in rows]
         write_vmf(args.vmf_out, labelled, portals, nrm, area)
-        print(f"\nwrote {len(labelled)} candidate groups to {args.vmf_out}")
+        print(f"\nwrote {len(labelled)} cut groups to {args.vmf_out}")
     print(f"total {time.time() - t_start:.1f} s")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("prt", help="the map's PRT1 portal file")
+    ap.add_argument("prt", nargs="?", help="the map's PRT1 portal file")
+    ap.add_argument("--selftest", action="store_true",
+                    help="check the max-flow and the Gomory-Hu tree against brute force on random graphs, then exit")
     ap.add_argument("--vmf", help="the map source, to count the mapper's own areaportal entities")
+    ap.add_argument("--compare-vmf", help="the map source with the mapper's areaportals: which of them a "
+                                          "listed cut has an opening at")
     ap.add_argument("--min-side", type=positive_int, default=8,
                     help="clusters each of the two separated regions must hold (default 8)")
-    ap.add_argument("--max-area", type=positive_float, default=16384.0,
-                    help="largest opening, in square units, that a pair may use (default 16384)")
+    ap.add_argument("--max-opening-span", type=positive_float, default=512.0,
+                    help="longest side, in units, of an opening's box in its plane that can still be "
+                         "cut; larger ones are uncuttable (default 512)")
+    ap.add_argument("--max-opening-area", type=positive_float, default=65536.0,
+                    help="largest area, in square units, of an opening that can still be cut (default 65536)")
+    ap.add_argument("--max-openings", type=positive_int, default=8,
+                    help="most openings one cut may cross (default 8)")
     ap.add_argument("--top", type=non_negative_int, default=40,
-                    help="chokepoints to list (candidates, with --no-collapse; default 40)")
-    ap.add_argument("--no-pairs", action="store_true", help="skip the pair search")
+                    help="chokepoints to list (cuts, with --no-collapse; default 40)")
     ap.add_argument("--bsp", help="the compiled map, to weight the clusters by open-leaf volume "
                                   "(sides as volume shares, score on the smaller side's share)")
     ap.add_argument("--min-volume", type=unit_float, default=0.0,
-                    help="drop candidates whose smaller side holds less than this share of the "
+                    help="drop cuts whose smaller side holds less than this share of the "
                          "map's volume (default 0: off; needs --bsp)")
     ap.add_argument("--no-collapse", action="store_true",
-                    help="list every candidate separately instead of one row per chokepoint")
+                    help="list every cut separately instead of one row per chokepoint")
     ap.add_argument("--json", help="write the same data as JSON")
-    ap.add_argument("--vmf-out", help="write the listed candidates as thin tool brushes in a VMF")
+    ap.add_argument("--vmf-out", help="write the listed cuts as thin tool brushes in a VMF")
     args = ap.parse_args(argv)
+    if args.selftest:
+        return 1 if selftest() else 0
+    if not args.prt:
+        ap.error("the portal file is required (or --selftest)")
     try:
         run(args)
     except InputError as e:
