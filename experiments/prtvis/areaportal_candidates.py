@@ -63,8 +63,8 @@ What it does
      sum of its portals' areas; its centre, normal and box come from all of its portals.
   3. Caps. An opening is uncuttable when its span (the longer side of the rectangle it
      fills in its plane) or its area is over the caps above. The caps are per opening: open
-     air and most block-grid planes through open space are far over them and can never be
-     cut, but a narrow corridor's cross section, or a grid plane across one, is within them
+     air and most block-grid planes through open space are far over the default caps and
+     cannot be cut, but a narrow corridor's cross section, or a grid plane across one, is within them
      and can be.
   4. Flow graph. Two clusters are joined by capacity: the summed area of the portals
      between them that belong to cuttable openings (each portal counts at least 1 square
@@ -106,8 +106,9 @@ What it does
      to the brush's thin direction. It prints, per brush, the best-ranked cut with such an
      opening (a folded-away member counts, and says so) or why none has, then
      "mapper areaportals matched: X of N" for the listed rows, the count over every cut
-     found when some match lies beyond --top, and the listed cuts that match none. A mapper's areaportal in a door that is
-     closed in game is expected to be missed: the portal graph sees every door as open.
+     found when some match lies beyond --top, and the listed cuts that match none. A
+     mapper's areaportal in a door that is closed in game is expected to be missed: the
+     portal graph sees every door as open.
   9. Budget facts: the BSP format allows 255 areas; the game allows 191 areaportals in a
      map, the mapper's own included (it keeps each client's open areaportals in 192 bits
      indexed by portal number, numbers start at 1, and its server stops on an open one
@@ -256,8 +257,9 @@ def scan_vmf_areaportals(path, want_brushes=False):
     (classname, entity id, brushes); brushes is one list per solid of the plane point
     triples of its sides (empty unless want_brushes).
 
-    Entities Hammer keeps inside a `hidden { }` block, and entities whose every solid is
-    hidden, are left out: VBSP skips them, so they are not areaportals of the compiled map.
+    Entities Hammer keeps inside a `hidden { }` block, and entities with no solid outside
+    one, are left out: VBSP skips hidden objects, and an areaportal entity left with no
+    brush is not an areaportal the compiled map can hold.
     """
     try:
         with open(path, "r", errors="replace") as f:
@@ -300,15 +302,28 @@ def scan_vmf_areaportals(path, want_brushes=False):
                     if m:
                         cur[1] = m.group(1)
             elif solid is not None and s.startswith('"plane"') and stack[-1] == "side":
-                try:
-                    tri = [tuple(float(v) for v in m.split()) for m in POINT.findall(s)]
-                except ValueError:
-                    raise InputError(f"{path}: a side plane is not three numeric points: {s[:80]}")
-                if len(tri) == 3 and all(len(p) == 3 for p in tri):
-                    solid.append(tri)
+                solid.append(parse_plane(path, s))
         elif s:
             pending = s
     return found
+
+
+PLANE_VALUE = re.compile(r'^"plane"\s+"\s*(\([^()]*\))\s*(\([^()]*\))\s*(\([^()]*\))\s*"$')
+
+
+def parse_plane(path, line):
+    """The three points of a VMF side's "plane" line; InputError unless it is exactly three
+    parenthesised points of three finite numbers."""
+    m = PLANE_VALUE.match(line)
+    tri = None
+    if m:
+        try:
+            tri = [tuple(float(v) for v in g.strip("()").split()) for g in m.groups()]
+        except ValueError:
+            tri = None
+    if not tri or any(len(p) != 3 or not all(math.isfinite(v) for v in p) for p in tri):
+        raise InputError(f"{path}: a side plane is not three points of three numbers: {line[:80]}")
+    return tri
 
 
 def count_vmf_areaportals(path):
@@ -324,7 +339,7 @@ def brush_geometry(planes):
     The corners are the intersections of three planes that no other plane cuts off. thin is
     the unit normal, among the sides', along which the brush is narrowest: an areaportal's
     plane. The side normals' sign does not matter: they are turned to face away from the
-    mean of the plane points. That mean lies inside the brush only when each side's three
+    mean of the plane points. That mean is sure to lie inside the brush when each side's three
     points lie on its face, as Hammer writes them; a hand-edited or decompiled VMF whose
     points lie elsewhere on the plane can give a wrong box."""
     pl = []
