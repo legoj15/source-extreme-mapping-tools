@@ -258,8 +258,9 @@ def scan_vmf_areaportals(path, want_brushes=False):
     triples of its sides (empty unless want_brushes).
 
     Entities Hammer keeps inside a `hidden { }` block, and entities with no solid outside
-    one, are left out: VBSP skips hidden objects, and an areaportal entity left with no
-    brush is not an areaportal the compiled map can hold.
+    one, are left out: neither is an areaportal of a compiled map (VBSP stops on a
+    func_areaportal that does not have exactly one brush). Only areaportal entities' planes
+    are parsed, so a bad plane elsewhere in the map does not stop the run.
     """
     try:
         with open(path, "r", errors="replace") as f:
@@ -269,7 +270,7 @@ def scan_vmf_areaportals(path, want_brushes=False):
     found = []
     stack, pending = [], None      # open block names; the name waiting for its "{"
     cur = solid = None             # the entity [classname, id, brushes] and solid (plane list) being read
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), 1):
         s = raw.strip()
         if s == "{":
             stack.append(pending)
@@ -277,8 +278,8 @@ def scan_vmf_areaportals(path, want_brushes=False):
                 cur = ["", "", [], 0]
             elif pending == "solid" and cur is not None and stack[-2] == "entity":
                 cur[3] += 1                # a solid outside any hidden block
-                if want_brushes:
-                    solid = []
+                if want_brushes and cur[0].lower() in AREAPORTAL_CLASSES:
+                    solid = []             # Hammer writes the classname before the solids
             pending = None
         elif s == "}":
             if stack:
@@ -302,7 +303,7 @@ def scan_vmf_areaportals(path, want_brushes=False):
                     if m:
                         cur[1] = m.group(1)
             elif solid is not None and s.startswith('"plane"') and stack[-1] == "side":
-                solid.append(parse_plane(path, s))
+                solid.append(parse_plane(f"{path}:{lineno}", s))
         elif s:
             pending = s
     return found
@@ -322,7 +323,7 @@ def parse_plane(path, line):
         except ValueError:
             tri = None
     if not tri or any(len(p) != 3 or not all(math.isfinite(v) for v in p) for p in tri):
-        raise InputError(f"{path}: a side plane is not three points of three numbers: {line[:80]}")
+        raise InputError(f"{path}: a side plane is not three points of three finite numbers: {line[:80]}")
     return tri
 
 
