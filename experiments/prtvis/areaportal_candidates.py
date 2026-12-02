@@ -62,9 +62,10 @@ What it does
      either facing) and share a stretch of edge are one opening. An opening's area is the
      sum of its portals' areas; its centre, normal and box come from all of its portals.
   3. Caps. An opening is uncuttable when its span (the longer side of the rectangle it
-     fills in its plane) or its area is over the caps above. Open air, a hall's cross
-     section and the planes of VBSP's 1,024-unit block grid are far over them, so a cut
-     never runs through open space; only doorway-sized openings can be part of a cut.
+     fills in its plane) or its area is over the caps above. The caps are per opening: open
+     air and most block-grid planes through open space are far over them and can never be
+     cut, but a narrow corridor's cross section, or a grid plane across one, is within them
+     and can be.
   4. Flow graph. Two clusters are joined by capacity: the summed area of the portals
      between them that belong to cuttable openings (each portal counts at least 1 square
      unit, so no cut is free), or infinite when any portal between them belongs to an
@@ -80,7 +81,7 @@ What it does
      areaportal has to fill the whole opening, so a cut's area is the area of all its
      openings. Cuts that cross the same set of openings are one cut. About
      (nodes - 1) max-flows: fightspace3 (3,981 clusters) with the caps switched off, so
-     that nothing merges, takes about two minutes; with the default caps it merges to a
+     that nothing merges, takes about 90 seconds; with the default caps it merges to a
      few hundred nodes and takes seconds, as do the other maps tried.
   6. Chokepoints. One doorway often comes out several times: the compiler cuts it by
      parallel planes a few units apart, and a long passage gives a cut per cross section.
@@ -104,8 +105,8 @@ What it does
      are within 16 units of each other on every axis and the opening's normal is parallel
      to the brush's thin direction. It prints, per brush, the best-ranked cut with such an
      opening (a folded-away member counts, and says so) or why none has, then
-     "mapper areaportals matched: X of N" for the listed rows, the count for every cut
-     found, and the listed cuts that match none. A mapper's areaportal in a door that is
+     "mapper areaportals matched: X of N" for the listed rows, the count over every cut
+     found when some match lies beyond --top, and the listed cuts that match none. A mapper's areaportal in a door that is
      closed in game is expected to be missed: the portal graph sees every door as open.
   9. Budget facts: the BSP format allows 255 areas; the game allows 191 areaportals in a
      map, the mapper's own included (it keeps each client's open areaportals in 192 bits
@@ -255,8 +256,8 @@ def scan_vmf_areaportals(path, want_brushes=False):
     (classname, entity id, brushes); brushes is one list per solid of the plane point
     triples of its sides (empty unless want_brushes).
 
-    Entities Hammer keeps inside a `hidden { }` block are left out: VBSP skips them, so
-    they are not areaportals of the compiled map.
+    Entities Hammer keeps inside a `hidden { }` block, and entities whose every solid is
+    hidden, are left out: VBSP skips them, so they are not areaportals of the compiled map.
     """
     try:
         with open(path, "r", errors="replace") as f:
@@ -271,15 +272,17 @@ def scan_vmf_areaportals(path, want_brushes=False):
         if s == "{":
             stack.append(pending)
             if pending == "entity" and "hidden" not in stack:
-                cur = ["", "", []]
-            elif pending == "solid" and cur is not None and want_brushes and stack[-2] == "entity":
-                solid = []
+                cur = ["", "", [], 0]
+            elif pending == "solid" and cur is not None and stack[-2] == "entity":
+                cur[3] += 1                # a solid outside any hidden block
+                if want_brushes:
+                    solid = []
             pending = None
         elif s == "}":
             if stack:
                 name = stack.pop()
                 if name == "entity" and cur is not None:
-                    if cur[0].lower() in AREAPORTAL_CLASSES:
+                    if cur[0].lower() in AREAPORTAL_CLASSES and cur[3]:
                         found.append((cur[0].lower(), cur[1], cur[2]))
                     cur = None
                 elif name == "solid" and solid is not None:
@@ -297,7 +300,10 @@ def scan_vmf_areaportals(path, want_brushes=False):
                     if m:
                         cur[1] = m.group(1)
             elif solid is not None and s.startswith('"plane"') and stack[-1] == "side":
-                tri = [tuple(float(v) for v in m.split()) for m in POINT.findall(s)]
+                try:
+                    tri = [tuple(float(v) for v in m.split()) for m in POINT.findall(s)]
+                except ValueError:
+                    raise InputError(f"{path}: a side plane is not three numeric points: {s[:80]}")
                 if len(tri) == 3 and all(len(p) == 3 for p in tri):
                     solid.append(tri)
         elif s:
@@ -318,7 +324,9 @@ def brush_geometry(planes):
     The corners are the intersections of three planes that no other plane cuts off. thin is
     the unit normal, among the sides', along which the brush is narrowest: an areaportal's
     plane. The side normals' sign does not matter: they are turned to face away from the
-    mean of the plane points, which lies inside a convex brush."""
+    mean of the plane points. That mean lies inside the brush only when each side's three
+    points lie on its face, as Hammer writes them; a hand-edited or decompiled VMF whose
+    points lie elsewhere on the plane can give a wrong box."""
     pl = []
     allpts = []
     for a, b, c in planes:
@@ -622,7 +630,7 @@ def describe_opening(plist, portals, area, nrm, ctr, lo, hi):
 
 
 def components(nclusters, portals, usable):
-    """(component id per cluster, size per component id) of the cluster graph."""
+    """Component id per cluster of the cluster graph."""
     parent = list(range(nclusters))
 
     def find(x):
@@ -636,11 +644,7 @@ def components(nclusters, portals, usable):
             a, b = find(c0), find(c1)
             if a != b:
                 parent[b] = a
-    comp = [find(c) for c in range(nclusters)]
-    size = {}
-    for c in comp:
-        size[c] = size.get(c, 0) + 1
-    return comp, size
+    return [find(c) for c in range(nclusters)]
 
 
 
@@ -899,7 +903,9 @@ class CutTree:
 
         A cut crosses an opening when some portal of the opening joins the two sides; the
         areaportal that closes the cut has to fill the whole opening, so the cut's area is the
-        openings' whole area, which is at least its capacity when a cut splits an opening."""
+        openings' whole area. That is at least its capacity whenever each crossed portal is at
+        least PORTAL_CAP_FLOOR square units (a smaller sliver counts as the floor in the
+        capacity but its own area here)."""
         order, pos, end, top = self.order, self.pos, self.end, self.top
         scnt, svol, members = self.scnt, self.svol, self.members
         stats = {"side": 0, "volume": 0, "openings": 0, "capacity_mismatch": 0}
@@ -1060,7 +1066,7 @@ def box_gap_ok(amins, amaxs, bmins, bmaxs, gap):
     return all(amins[k] - gap <= bmaxs[k] and bmins[k] - gap <= amaxs[k] for k in range(3))
 
 
-def compare_mapper(found, descs, rows_of_op, best_side, min_side):
+def compare_mapper(found, descs, rows_of_op, best_side, min_side, min_volume=0.0):
     """Match every mapper areaportal brush (found: scan_vmf_areaportals' result for the VMF)
     against the openings of the cuts.
 
@@ -1104,7 +1110,8 @@ def compare_mapper(found, descs, rows_of_op, best_side, min_side):
                 best = max(best_side(k) for k in near if descs[k]["cuttable"] and not descs[k]["merged"])
                 entry["why"] = (f"its best cut has a smaller side of {best} clusters (--min-side {min_side})"
                                 if best < min_side else
-                                "its cuts cross too many openings (--max-openings) or fall under --min-volume")
+                                "its cuts cross too many openings (--max-openings)"
+                                + (" or fall under --min-volume" if min_volume > 0 else ""))
             out.append(entry)
     return out
 
@@ -1437,7 +1444,7 @@ def run(args):
         if usable[i]:
             adj[c0].append((c1, i))
             adj[c1].append((c0, i))
-    comp, comp_size = components(nclusters, portals, usable)
+    comp = components(nclusters, portals, usable)
     in_graph = [bool(adj[c]) for c in range(nclusters)]
     areas_now = len({comp[c] for c in range(nclusters) if in_graph[c]})
     uncuttable = sum(1 for d in descs if not d["cuttable"])
@@ -1503,7 +1510,7 @@ def run(args):
     # Everything listed above counts: each opening is an areaportal, and a folded cut is
     # another place for the same areaportal, not an extra one.
     listed = {k for r in rows for k in r["cut"]["ops"]}
-    after = components(nclusters, portals, [usable[i] and op_of[i] not in listed for i in range(len(portals))])[0]
+    after = components(nclusters, portals, [usable[i] and op_of[i] not in listed for i in range(len(portals))])
     areas_after = len({after[c] for c in range(nclusters) if in_graph[c]})
     print("\nBudget: the BSP format allows "
           f"{MAX_AREAS} areas; the game allows {MAX_AREAPORTAL_ENTITIES} areaportals in a map, the mapper's own included.")
@@ -1543,7 +1550,7 @@ def run(args):
             return max([tree.small_side(v) for v in tree.edges()
                         if any(tree.separates(v, a, b) for a, b in pairs)], default=0)
 
-        entries = compare_mapper(mapper_found, descs, rows_of_op, best_side, args.min_side)
+        entries = compare_mapper(mapper_found, descs, rows_of_op, best_side, args.min_side, args.min_volume)
         listed_n, any_n = print_compare(args.compare_vmf, entries, len(rows), [r["rank"] for r in rows])
         compare = {"path": args.compare_vmf, "mapper_brushes": len(entries), "matched_listed": listed_n,
                    "matched_any": any_n, "entries": entries}
