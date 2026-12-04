@@ -9,7 +9,8 @@ being the reference the percentages are against.
 Usage:
   python -I .agents/scripts/blockgrid_sweep.py --game <dir> --out <workdir> \
       --variant 1024= --variant "2048=-blocksize 2048" [--variant label=args ...] \
-      [--vis=-mergeflow] [--bin <dir>] [--strip-visclusters] [--reuse | --remeasure] \
+      [--vis=-mergeflow] [--bin <dir>] [--strip-visclusters] [--strip-hints] \
+      [--reuse | --remeasure] \
       [--json <file>] map.vmf [map.vmf ...]
 
   --variant  label=<vbsp arguments>; an empty argument list is the stock grid
@@ -20,6 +21,15 @@ Usage:
              checkout's game/bin/x64)
   --strip-visclusters  compile a copy of the VMF without its func_viscluster
              entities, so the grid alone decides the clusters
+  --strip-hints  compile a copy of the VMF without its hint brushes: every solid
+             (in the world or in any entity, func_detail included) whose sides are
+             all tools/toolshint or tools/toolsskip, so the question "what do the
+             mapper's hints buy" has a compile to compare with. It prints how many
+             hint solids (and hint sides) it removed and fails a map that had none;
+             solids that mix a hint side with another material are kept and
+             counted (they still split like a hint). Run the map twice into
+             different --out folders, with and without the flag: it applies to
+             every variant of a run
   --reuse    keep a (map, variant) whose result is already in --out
   --json     also write every row to this file
 
@@ -33,8 +43,8 @@ a coarser grid cuts fewer faces, so it can show fewer triangles while the PVS
 itself got looser; floor seen and props do not move with the face count.
 --remeasure re-runs pvs_cost.py on the BSPs a previous run left in --out, and
 compiles any variant that has no result there yet. A stored result is only
-used when its vbsp arguments, vis arguments and --strip-visclusters match this
-run's; otherwise that variant is compiled again. A row ending in
+used when its vbsp arguments, vis arguments, --strip-visclusters and
+--strip-hints match this run's; otherwise that variant is compiled again. A row ending in
 [areaportal leak] compiled, but vbsp reported that leak: a grid line can cut
 an areaportal brush so it no longer seals. The PVS numbers do not depend on
 areas; the BSP is still not one to ship.
@@ -59,6 +69,7 @@ import pvs_cost  # noqa: E402
 VMF_TOKEN = re.compile(r'"[^"]*"|[{}]|[^\s{}"]+')  # a quoted string, a brace, a bare word
 # vbsp finishes with exit code 0 on these; the BSP is still not what the map meant
 VBSP_WARNINGS = (("Areaportal leak", "areaportal leak"),)
+HINT_MATERIALS = ("tools/toolshint", "tools/toolsskip")  # lower case
 
 
 def strip_visclusters(text):
@@ -98,10 +109,81 @@ def strip_visclusters(text):
     return "".join(out)
 
 
+def strip_hints(text):
+    """The VMF without its hint brushes, and what was removed: (text, stats).
+
+    A hint brush is a solid, in the world or inside any entity (func_detail
+    too), whose sides are all tools/toolshint or tools/toolsskip, compared
+    without regard to case. Both kinds have no contents in VBSP (map.cpp), so
+    the removed solids were never solid space. stats: "removed" solids, of
+    which "hint_solids" carry at least one toolshint side ("hint_sides" of
+    them) and "skip_only" carry none (a brush of toolsskip alone is no hint:
+    VBSP never splits on it, so it is inert either way). Solids with a hint
+    side next to some other material are kept and counted in "mixed": they are
+    not the mapper's hint brushes (a drawn face may be on them) but they
+    still split like one. Solids under a `hidden` block are not compiled and
+    are left alone. A brush entity that loses all its solids is dropped with
+    them ("entities"), so no empty brush entity reaches VBSP. Same tokenizer
+    and refusals as strip_visclusters.
+    """
+    if text.count('"') % 2:
+        raise ValueError("the VMF has an odd number of quote characters (one is not closed)")
+    stats = {"removed": 0, "hint_solids": 0, "hint_sides": 0, "skip_only": 0, "mixed": 0, "entities": 0}
+    cuts = []        # (start, end) spans of text to drop
+    stack = []       # (block name, start of its name) for every open block
+    name, name_at, key = None, 0, None
+    block_cuts, block_solids = [], 0   # of the open top-level block
+    mats = None      # materials of the open solid's sides, when one is open
+    for m in VMF_TOKEN.finditer(text):
+        token = m.group()
+        if token == "{":
+            stack.append((name, name_at))
+            if len(stack) == 2 and name == "solid":
+                mats = []
+                block_solids += 1
+            key = None
+        elif token == "}":
+            key = None
+            closed, closed_at = stack.pop()
+            if len(stack) == 1 and closed == "solid" and mats is not None:
+                hints = mats.count(HINT_MATERIALS[0])
+                if mats and all(mat in HINT_MATERIALS for mat in mats):
+                    block_cuts.append((closed_at, m.end()))
+                    stats["removed"] += 1
+                    stats["hint_sides"] += hints
+                    stats["hint_solids" if hints else "skip_only"] += 1
+                elif hints:
+                    stats["mixed"] += 1
+                mats = None
+            elif not stack:
+                if closed == "entity" and block_cuts and len(block_cuts) == block_solids:
+                    cuts.append((closed_at, m.end()))
+                    stats["entities"] += 1
+                else:
+                    cuts.extend(block_cuts)
+                block_cuts, block_solids = [], 0
+        elif not token.startswith('"'):
+            name, name_at, key = token, m.start(), None
+        elif mats is not None and len(stack) == 3 and stack[2][0] == "side":
+            if key is None:
+                key = token.lower()
+            else:
+                if key == '"material"':
+                    mats.append(token[1:-1].lower())
+                key = None
+    out, last = [], 0
+    for start, end in cuts:
+        out.append(text[last:start])
+        last = end
+    out.append(text[last:])
+    return "".join(out), stats
+
+
 def settings(vbsp_args, opts):
     """What decides a row's result besides the map; stored with it and checked before a reuse."""
     return {"vbsp_args": list(vbsp_args), "vis_args": list(opts.vis),
-            "strip_visclusters": bool(opts.strip_visclusters)}
+            "strip_visclusters": bool(opts.strip_visclusters),
+            "strip_hints": bool(opts.strip_hints)}
 
 
 def run(cmd, log):
@@ -117,13 +199,22 @@ def compile_variant(vmf, work, vbsp_args, opts):
     name = vmf.stem
     target = work / vmf.name
     row = {"map": name, **settings(vbsp_args, opts)}
-    if opts.strip_visclusters:
+    if opts.strip_visclusters or opts.strip_hints:
+        # latin-1 maps every byte to one character and back, so nothing else changes
+        text, flag = vmf.read_bytes().decode("latin-1"), None
         try:
-            # latin-1 maps every byte to one character and back, so nothing else changes
-            target.write_bytes(strip_visclusters(vmf.read_bytes().decode("latin-1")).encode("latin-1"))
+            if opts.strip_visclusters:
+                flag, text = "--strip-visclusters", strip_visclusters(text)
+            if opts.strip_hints:
+                flag = "--strip-hints"
+                text, row["hints"] = strip_hints(text)
         except ValueError as e:
-            row["error"] = f"--strip-visclusters: {e}"
+            row["error"] = f"{flag}: {e}"
             return row
+        if opts.strip_hints and not row["hints"]["hint_solids"]:
+            row["error"] = "--strip-hints: no hint brush found (0 solids with a toolshint side removed)"
+            return row
+        target.write_bytes(text.encode("latin-1"))
     else:
         shutil.copyfile(vmf, target)
     for ext in (".bsp", ".prt", ".lin"):
@@ -200,6 +291,7 @@ def main():
     ap.add_argument("--vis", default="")
     ap.add_argument("--bin", type=Path, default=binpaths.BIN)
     ap.add_argument("--strip-visclusters", action="store_true")
+    ap.add_argument("--strip-hints", action="store_true")
     ap.add_argument("--reuse", action="store_true")
     ap.add_argument("--remeasure", action="store_true")
     ap.add_argument("--json", type=Path)
@@ -248,9 +340,13 @@ def main():
             failed |= "error" in row
             rows.append((label, row))
             everything.append(row)
+            hints = row.get("hints")
             print(f"[{vmf.stem} / {label}] " + (row.get("error") or
                   f"{row['clusters']} clusters, vvis {row['vvis_s']:.0f} s, "
-                  f"{row.get('floor_seen_pct', '?')} % of the floor seen"), flush=True)
+                  f"{row.get('floor_seen_pct', '?')} % of the floor seen")
+                  + (f"; stripped {hints['hint_solids']} hint solids ({hints['hint_sides']} hint sides) "
+                     f"and {hints['skip_only']} skip-only solids, dropped {hints['entities']} emptied "
+                     f"entities, kept {hints['mixed']} mixed solids" if hints else ""), flush=True)
         print_table(vmf.stem, rows)
     if opts.json:
         opts.json.write_text(json.dumps(everything, indent=1))
