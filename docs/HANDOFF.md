@@ -1,3 +1,20 @@
+# Handoff, 2026-12-04 (every open issue but #97 and #150 evaluated and acted on; in progress)
+
+Scout notes, evaluations, briefs and results are in the session scratchpad (`%TEMP%\claude\s88920680145\scratchpad`: `scout_N.md`, `eval_N.md`, `brief_N.md`, `result_N.md`); worktrees under its `wt\`.
+
+## Tracker
+- #197 fixed (73b8547e, da0d69ca): `|all_source_engine_paths|` resolved only against the -game parent, so a sourcemod got no hl2 VPK and no surface properties, and `EmitPhysCollision` passed a null name to `WriteIntKey`. The token now takes the first base under which the path exists (old base, the gameinfo's SteamAppId install, base dir); `gameinfo_search.py` follows. club.vmf is lump-identical to stock; background01 compiles with stock's physics lumps. Only vbsp was rebuilt in `game/bin/x64`: the other tools get the search-path change at their next build.
+- Owner decisions (2026-12-04): #192 stays open, the goal is `-occluders` on by default with an opt-out once its soundness is proven, not sampled (next: design the proof). #160 item 4 now, #144 waits on it (link reversed). #99 unlinked from #97, hint-headroom measurement first. #139 parked with a reopen trigger. #140 rerun on shop26. #196: exhaustive confirmation, no cost ceiling, never sampled. #195: lattice density in thin leaves plus corners; proof = tier diff with zero clear rays plus traces of the named faces; waits on #196.
+- #140: shop26's GPU had 31.2 of 32.6 GB in use (the review lane's model) on 2026-12-04, so the fightspace3 rerun cannot start there until the owner frees it or picks this box.
+- In flight: #176 (per-cell sureness, branch `claude/issue-176`), #196 measurement (`claude/issue-196`), #160 (extract `x160`), #99 measurement (`claude/issue-99`).
+
+## Delegation log
+- scout (Haiku) x10 then Opus evaluator x10 (workflow): one per open issue. The #197 scout missed the content-mount difference between our log and stock's; the evaluator caught it.
+- #197: orchestrator (debugging by reproduction under cdb, then a fix of about 60 lines on a diagnosis in hand; not started at `implement_single` for that reason). reviewer (Haiku): pass with nits, found the Python mirror and the no-`-game` order. review_fast x2 (shop26 + glm-flash): approve both rounds, lows only.
+- #176: impl-opus from the start (subsystem-scale, soundness-critical, iterates against GPU runs).
+- #196 measurement, #99 measurement: impl (Sonnet) from the start (measuring against live runs).
+- #160: implement_single (glm-5.3, no_build) through tpr-courier.
+
 # Handoff, 2026-11-26 (issue campaign: organize every open issue and act on it; in progress)
 
 The session's goal: every open issue organized and acted on. Briefs, scout notes and results are in the session scratchpad (`%TEMP%\claude\ff733e34cc562fa0\05fa8c20-...\scratchpad`: `brief_*.md`, `scout_*.md`, `result_*.md`); worktrees under its `wt\`.
