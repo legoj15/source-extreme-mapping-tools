@@ -933,37 +933,52 @@ FSReturnCode_t FileSystem_LoadSearchPaths(CFSSearchPathsInit &initInfo) {
       // This allows using another game's gameinfo.txt (e.g. Garry's Mod)
       // with -binroot pointing at the SDK for compatible binaries only.
       //
-      // A sourcemod's parent (steamapps\sourcemods) holds no engine content:
-      // Steam resolves the token against the install of the gameinfo's
-      // SteamAppId (#197: without this a Mapbase mod got no hl2 VPK, so no
-      // surface properties). Take the first base under which the path exists:
-      // the -game parent, then the SteamAppId install, then the base dir.
+      // A sourcemod's parent (steamapps\sourcemods) holds no engine content
+      // (#197: a Mapbase mod got no hl2 VPK, so no surface properties). The
+      // token takes the first base under which the path exists: the -game
+      // parent (the base dir without -game), then the install of the
+      // gameinfo's SteamAppId, then the base dir. A path found under none
+      // keeps the first base.
       static char gameParentDir[MAX_PATH];
       static char engineAppDir[MAX_PATH];
-      const char *candidates[3];
-      int nCandidates = 0;
+      const char *pFirstBase = baseDir;
       const char *pGameDir = GetVProjectCmdLineValue();
       if (pGameDir) {
         Q_MakeAbsolutePath(gameParentDir, sizeof(gameParentDir), pGameDir);
         Q_StripTrailingSlash(gameParentDir);
         Q_StripFilename(gameParentDir);
-        candidates[nCandidates++] = gameParentDir;
+        pFirstBase = gameParentDir;
       }
-      int nEngineAppId = pFileSystemInfo->GetInt("SteamAppId", -1);
-      if (nEngineAppId > 0 &&
-          GetAppInstallDirFromSteamVDF(nEngineAppId, engineAppDir,
-                                       sizeof(engineAppDir))) {
-        candidates[nCandidates++] = engineAppDir;
+      pszBaseDir = pFirstBase;
+      // What must exist: the path itself, or for a wildcard entry the folder
+      // before its first wildcard segment.
+      char szProbeLoc[MAX_PATH];
+      V_strcpy_safe(szProbeLoc, pLocation);
+      char *pWild = strpbrk(szProbeLoc, "*?");
+      if (pWild) {
+        while (pWild > szProbeLoc && pWild[-1] != '/' && pWild[-1] != '\\')
+          pWild--;
+        *pWild = 0;
       }
-      candidates[nCandidates++] = baseDir;
-      pszBaseDir = candidates[0];
-      for (int iCand = 0; iCand < nCandidates; iCand++) {
+      for (int iCand = 0; iCand < 3; iCand++) {
+        const char *pCand = pFirstBase;
+        if (iCand == 1) {
+          // Read Steam's library files only when the first base has no such path.
+          int nEngineAppId = pFileSystemInfo->GetInt("SteamAppId", -1);
+          if (nEngineAppId <= 0 ||
+              !GetAppInstallDirFromSteamVDF(nEngineAppId, engineAppDir,
+                                            sizeof(engineAppDir)))
+            continue;
+          pCand = engineAppDir;
+        } else if (iCand == 2) {
+          pCand = baseDir;
+        }
         char szProbe[MAX_PATH];
-        V_MakeAbsolutePath(szProbe, sizeof(szProbe), pLocation,
-                           candidates[iCand]);
+        V_MakeAbsolutePath(szProbe, sizeof(szProbe), szProbeLoc, pCand);
         V_FixSlashes(szProbe);
+        V_StripTrailingSlash(szProbe);
         bool bExists = _access(szProbe, 0) == 0;
-        if (!bExists && V_stristr(szProbe, ".vpk")) {
+        if (!bExists && !pWild && V_stristr(szProbe, ".vpk")) {
           // "hl2_misc.vpk" names the pack whose file is "hl2_misc_dir.vpk".
           char szDirVpk[MAX_PATH];
           V_StripExtension(szProbe, szDirVpk, sizeof(szDirVpk));
@@ -971,7 +986,7 @@ FSReturnCode_t FileSystem_LoadSearchPaths(CFSSearchPathsInit &initInfo) {
           bExists = _access(szDirVpk, 0) == 0;
         }
         if (bExists) {
-          pszBaseDir = candidates[iCand];
+          pszBaseDir = pCand;
           break;
         }
       }

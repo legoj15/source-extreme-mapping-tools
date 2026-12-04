@@ -288,7 +288,27 @@ def search_paths(game_dir: Path, bin_root: Optional[Path] = None,
         elif low.startswith('|gameinfo_path|'):
             loc, base = loc[len('|gameinfo_path|'):], game_dir
         elif low.startswith('|all_source_engine_paths|'):
+            # filesystem_init.cpp: the first base under which the path exists
+            # (for a wildcard entry, its folder): the -game parent, the install
+            # of the gameinfo's SteamAppId, the base dir; else the -game parent.
             loc, base = loc[len('|all_source_engine_paths|'):], game_dir.parent
+            rel = loc.replace('\\', '/')
+            if '*' in rel or '?' in rel:
+                rel = rel[:min(i for i in (rel.find('*'), rel.find('?')) if i >= 0)]
+                rel = rel[:rel.rfind('/') + 1]
+
+            def _has(b: Path) -> bool:
+                p = Path(os.path.normpath(os.path.join(str(b), rel)))
+                return p.exists() or _dir_vpk(p).exists()
+
+            if not _has(base):
+                app_id = _find(fs, 'SteamAppId')
+                app_dir = (app_install_dir(int(app_id))
+                           if isinstance(app_id, str) and app_id.strip().isdigit() else None)
+                for cand in (app_dir, base_dir):
+                    if cand is not None and _has(cand):
+                        base = cand
+                        break
         full = Path(os.path.normpath(os.path.join(str(base), loc.replace('\\', '/'))))
         if '*' in loc or '?' in loc:
             out.extend(_dir_vpk(p) for p in _expand_wildcard(full))

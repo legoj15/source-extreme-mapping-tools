@@ -1577,7 +1577,7 @@ void EmitPhysCollision()
 						if ( !pPropName )
 						{
 							// No surface property has this index: the table is empty or partial (#197).
-							Error( "Surface property %d has no name: scripts/surfaceproperties_manifest.txt or a file it lists was not found in the game's search paths. Check that the -game directory mounts the base game content.\n", propIndex );
+							Error( "Surface property %d has no name, so the surface property table is empty or incomplete. It is loaded from scripts/surfaceproperties_manifest.txt and the files it lists, through the search paths of the -game directory's gameinfo.txt.\n", propIndex );
 						}
 						pTextBuffer[i]->WriteIntKey( pPropName, j+1 );
 					}
