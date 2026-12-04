@@ -932,13 +932,48 @@ FSReturnCode_t FileSystem_LoadSearchPaths(CFSSearchPathsInit &initInfo) {
       // Resolve relative to the -game directory's parent, not -binroot.
       // This allows using another game's gameinfo.txt (e.g. Garry's Mod)
       // with -binroot pointing at the SDK for compatible binaries only.
+      //
+      // A sourcemod's parent (steamapps\sourcemods) holds no engine content:
+      // Steam resolves the token against the install of the gameinfo's
+      // SteamAppId (#197: without this a Mapbase mod got no hl2 VPK, so no
+      // surface properties). Take the first base under which the path exists:
+      // the -game parent, then the SteamAppId install, then the base dir.
+      static char gameParentDir[MAX_PATH];
+      static char engineAppDir[MAX_PATH];
+      const char *candidates[3];
+      int nCandidates = 0;
       const char *pGameDir = GetVProjectCmdLineValue();
       if (pGameDir) {
-        static char gameParentDir[MAX_PATH];
         Q_MakeAbsolutePath(gameParentDir, sizeof(gameParentDir), pGameDir);
         Q_StripTrailingSlash(gameParentDir);
         Q_StripFilename(gameParentDir);
-        pszBaseDir = gameParentDir;
+        candidates[nCandidates++] = gameParentDir;
+      }
+      int nEngineAppId = pFileSystemInfo->GetInt("SteamAppId", -1);
+      if (nEngineAppId > 0 &&
+          GetAppInstallDirFromSteamVDF(nEngineAppId, engineAppDir,
+                                       sizeof(engineAppDir))) {
+        candidates[nCandidates++] = engineAppDir;
+      }
+      candidates[nCandidates++] = baseDir;
+      pszBaseDir = candidates[0];
+      for (int iCand = 0; iCand < nCandidates; iCand++) {
+        char szProbe[MAX_PATH];
+        V_MakeAbsolutePath(szProbe, sizeof(szProbe), pLocation,
+                           candidates[iCand]);
+        V_FixSlashes(szProbe);
+        bool bExists = _access(szProbe, 0) == 0;
+        if (!bExists && V_stristr(szProbe, ".vpk")) {
+          // "hl2_misc.vpk" names the pack whose file is "hl2_misc_dir.vpk".
+          char szDirVpk[MAX_PATH];
+          V_StripExtension(szProbe, szDirVpk, sizeof(szDirVpk));
+          V_strcat_safe(szDirVpk, "_dir.vpk");
+          bExists = _access(szDirVpk, 0) == 0;
+        }
+        if (bExists) {
+          pszBaseDir = candidates[iCand];
+          break;
+        }
       }
     }
 

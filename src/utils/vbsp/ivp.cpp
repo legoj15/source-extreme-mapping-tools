@@ -1573,7 +1573,13 @@ void EmitPhysCollision()
 					}
 					else
 					{
-						pTextBuffer[i]->WriteIntKey( physprops->GetPropName( propIndex ), j+1 );
+						const char *pPropName = physprops->GetPropName( propIndex );
+						if ( !pPropName )
+						{
+							// No surface property has this index: the table is empty or partial (#197).
+							Error( "Surface property %d has no name: scripts/surfaceproperties_manifest.txt or a file it lists was not found in the game's search paths. Check that the -game directory mounts the base game content.\n", propIndex );
+						}
+						pTextBuffer[i]->WriteIntKey( pPropName, j+1 );
 					}
 				}
 				pTextBuffer[i]->WriteText( "}\n" );
