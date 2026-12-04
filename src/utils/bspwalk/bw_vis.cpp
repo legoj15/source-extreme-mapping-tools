@@ -326,6 +326,97 @@ static EyeStore *s_pStore;
 // #39 stage C: the refinement level the face pass runs at (0: the eye set's spacing). At a level
 // s_pStore is that level's store and s_PassFaces the faces still hidden.
 static int s_RefineLevel;
+
+// #196 measurement, off unless BSPWALK_PAIRSTATS is set (read once, at the start of the vis run): for
+// every face, per refinement level and per kind (direct, through a mirror), the eyes and the (eye,
+// sample) pairs of the confirmation passes that ran to the end without a clear pair, that is the
+// pairs an exhaustive confirmation (every candidate eye with every confirm sample) would have to
+// trace for the face to end hidden. Nothing here changes a tier or a ray; PairStatsReport prints it.
+#define PAIRSTATS_LEVELS ( EYE_MAX_REFINE + 1 )
+static std::unique_ptr< std::atomic<long long>[] > s_PairStatsPairs, s_PairStatsEyes;
+static int s_PairStatsFaces;
+static inline void PairStatsAdd( int fi, int mirror, long long eyes, long long samples )
+{
+	if ( !s_PairStatsPairs )
+		return;
+	const size_t at = ( (size_t)s_RefineLevel * 2 + ( mirror >= 0 ? 1 : 0 ) ) * (size_t)s_PairStatsFaces + (size_t)fi;
+	s_PairStatsPairs[at].fetch_add( eyes * samples, std::memory_order_relaxed );
+	s_PairStatsEyes[at].fetch_add( eyes, std::memory_order_relaxed );
+}
+// The report, after the tiers are final: only the faces that end tier B count. 'rays' is the run's
+// -eyeconfirm, what the confirmation traced for each eye.
+static void PairStatsReport( const VisResult &out, int nf, int rays )
+{
+	struct Bucket { long long faces, pairs; };
+	Bucket byKind[2] = { { 0, 0 }, { 0, 0 } };
+	Bucket bySamples[4] = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } };	// mean samples per eye: <= 24, <= 256, <= 4096, more
+	long long levelPairs[PAIRSTATS_LEVELS] = { 0 }, levelEyes[PAIRSTATS_LEVELS] = { 0 };
+	long long total = 0, eyes = 0;
+	int faces = 0;
+	struct Top { long long pairs; int fi; };
+	std::vector<Top> top;
+	long long maxPass = 0, maxPassEyes = 0;
+	int maxPassFace = -1, maxPassLevel = 0, maxPassKind = 0;
+	const size_t row = (size_t)nf;
+	for ( int f = 0; f < nf; f++ )
+	{
+		if ( out.tier[f] != TIER_B )
+			continue;
+		long long fp = 0, fe = 0, kp[2] = { 0, 0 };
+		for ( int level = 0; level < PAIRSTATS_LEVELS; level++ )
+		{
+			for ( int kind = 0; kind < 2; kind++ )
+			{
+				const size_t at = ( (size_t)level * 2 + kind ) * row + (size_t)f;
+				const long long p = s_PairStatsPairs[at].load( std::memory_order_relaxed );
+				const long long e = s_PairStatsEyes[at].load( std::memory_order_relaxed );
+				fp += p;
+				fe += e;
+				kp[kind] += p;
+				levelPairs[level] += p;
+				levelEyes[level] += e;
+				if ( p > maxPass )
+					maxPass = p, maxPassEyes = e, maxPassFace = f, maxPassLevel = level, maxPassKind = kind;
+			}
+		}
+		if ( !fp )
+			continue;
+		faces++;
+		total += fp;
+		eyes += fe;
+		for ( int kind = 0; kind < 2; kind++ )
+		{
+			byKind[kind].faces += kp[kind] > 0;
+			byKind[kind].pairs += kp[kind];
+		}
+		const double mean = (double)fp / (double)fe;
+		Bucket &b = bySamples[mean <= 24 ? 0 : mean <= 256 ? 1 : mean <= 4096 ? 2 : 3];
+		b.faces++;
+		b.pairs += fp;
+		Top tp = { fp, f };
+		top.push_back( tp );
+	}
+	std::sort( top.begin(), top.end(), []( const Top &a, const Top &b ) { return a.pairs != b.pairs ? a.pairs > b.pairs : a.fi < b.fi; } );
+	Msg( "vis: pair stats (#196): %d faces end tier B after a confirmation ran to the end (%d direct, %d through a mirror)\n", faces,
+		 (int)byKind[0].faces, (int)byKind[1].faces );
+	Msg( "vis: pair stats: %lld candidate eyes confirmed; -eyeconfirm %d traced %lld pairs for them, every eye with every sample would "
+		 "trace %lld (x%.2f); direct %lld, through a mirror %lld\n", eyes, rays, eyes * rays, total,
+		 eyes * rays ? (double)total / (double)( eyes * rays ) : 0.0, byKind[0].pairs, byKind[1].pairs );
+	for ( int level = 0; level < PAIRSTATS_LEVELS; level++ )
+	{
+		if ( levelPairs[level] )
+			Msg( "vis: pair stats: level %d: %lld eyes, %lld exhaustive pairs\n", level, levelEyes[level], levelPairs[level] );
+	}
+	static const char *names[4] = { "<= 24", "25..256", "257..4096", "> 4096" };
+	for ( int k = 0; k < 4; k++ )
+		Msg( "vis: pair stats: faces with %s samples (mean per eye): %lld, %lld exhaustive pairs\n", names[k], bySamples[k].faces,
+			 bySamples[k].pairs );
+	if ( maxPassFace >= 0 )
+		Msg( "vis: pair stats: largest single pass: face %d at level %d%s: %lld eyes, %lld pairs (%.1f samples per eye)\n", maxPassFace,
+			 maxPassLevel, maxPassKind ? " through a mirror" : "", maxPassEyes, maxPass, (double)maxPass / (double)MAX( 1LL, maxPassEyes ) );
+	for ( size_t k = 0; k < top.size() && k < 5; k++ )
+		Msg( "vis: pair stats: largest face #%d (all levels): face %d, %lld pairs\n", (int)k + 1, top[k].fi, top[k].pairs );
+}
 static std::vector<int> s_BucketOfs;
 static std::vector<EyeRun> s_BucketRuns;
 static std::vector<long long> s_BucketCount;
@@ -6065,7 +6156,11 @@ static bool ConfirmPairs( int iThread, FaceThread &t, int mirror, int fi, size_t
 				return true;
 		}
 	}
-	return FlushPairs( iThread, t, pR != NULL );
+	const bool seen = FlushPairs( iThread, t, pR != NULL );
+	// #196: every eye with confirmRays of the nS samples found nothing; an exhaustive pass would pair them with all nS
+	if ( !seen && !t.cpuReplay )
+		PairStatsAdd( fi, mirror, (long long)t.pts.size(), (long long)nS );
+	return seen;
 }
 
 // Tests the samples tile by tile against the binned points; true at the first
@@ -8849,6 +8944,8 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 		}
 		if ( ok && !fallback )
 		{
+			if ( !seen )
+				PairStatsAdd( fi, -1, (long long)n, (long long)t.confirm.size() );	// #196: the chunk, as ConfirmPairs counts its own
 			if ( seen && t.trace >= 0 )
 			{
 				// the kernel names no pair (#85): the chunk's pairs again on the CPU, for the log only
@@ -10591,6 +10688,18 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 	st.tierBRan = tierB;
 	s_Visible.reset( new std::atomic<unsigned char>[nf] );
 	s_Player.reset( new std::atomic<unsigned char>[nf] );
+	if ( tierB && getenv( "BSPWALK_PAIRSTATS" ) )
+	{
+		const size_t n = (size_t)PAIRSTATS_LEVELS * 2 * (size_t)nf;
+		s_PairStatsFaces = nf;
+		s_PairStatsPairs.reset( new std::atomic<long long>[n] );
+		s_PairStatsEyes.reset( new std::atomic<long long>[n] );
+		for ( size_t i = 0; i < n; i++ )
+		{
+			s_PairStatsPairs[i].store( 0, std::memory_order_relaxed );
+			s_PairStatsEyes[i].store( 0, std::memory_order_relaxed );
+		}
+	}
 	for ( int f = 0; f < nf; f++ )
 	{
 		VisibleSet( f, 0 );
@@ -11203,6 +11312,12 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 				Warning( "bspwalk: BSPWALK_DROP_AUDIT: %lld dropped pairs are free on the CPU: the sweep filter's proof is wrong "
 						 "(bw_sweepdir.h, #176)\n", s_AuditFree.load() );
 		}
+	}
+	if ( s_PairStatsPairs )
+	{
+		PairStatsReport( out, nf, opts.confirmRays );
+		s_PairStatsPairs.reset();
+		s_PairStatsEyes.reset();
 	}
 	Msg( "vis timings (s): face clusters %.4f (leaf-less faces %.4f), eye tiles %.3f, tier A %.3f, occluders %.3f, fan %.3f "
 		 "(GPU setup %.3f), mirror setup %.3f, face pass %.3f, total %.3f\n", st.tFaceClusters, st.tFaceBounds, st.tEyeTiles,
