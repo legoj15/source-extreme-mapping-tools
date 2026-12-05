@@ -399,11 +399,12 @@ enum FaceTier
 // shrink by its sky camera's scale, and 1u stays clear of that below scale 64. A
 // larger scale only merges fan cells (fewer fan eyes; the ray passes still decide).
 #define VIS_MIN_FAN_SPACING		1.0
-// -eyeconfirm: every candidate eye of a face that the tiles left hidden traces
-// this many pairs (past the 65536 cap every candidate too, a chunk at a time:
-// bw_vis.cpp RunSweep, SweepThroughMirror), so the bound keeps a face's confirmation within
-// 256 pairs per candidate.
-#define VIS_MAX_CONFIRM_RAYS	256
+// The confirmation (#25, exhaustive since #196): before a face the tiles left hidden can be tier B,
+// every candidate eye is paired with every confirmation sample of the face. The first
+// VIS_CONFIRM_FIRST of a face's samples in the confirmation order (BwVis_ConfirmOrder) are paired
+// with every eye before the rest are: an order only, so that a face some eye sees usually stops
+// early; no verdict depends on it.
+#define VIS_CONFIRM_FIRST	24
 
 struct VisOptions
 {
@@ -418,8 +419,6 @@ struct VisOptions
 						// (1 .. VIS_MAX_BINS: more bins than the face candidate cap changes nothing)
 	int binLevels;		// a tile with no clear ray retries at 2x, 4x, ... the bins over untried eyes
 						// (1 .. VIS_MAX_BIN_LEVELS)
-	int confirmRays;	// then every candidate eye traces to this many samples spread over the face (0: off)
-						// (0 .. VIS_MAX_CONFIRM_RAYS)
 	bool cpuOnly;		// -cpuvis: never try the GPU for the fan, face and mirror passes
 	bool check;			// -vischeck: trace those passes on both paths, follow the CPU, report disagreements
 						// beyond float rounding (not with gpuSim: there is no second path to compare)
@@ -430,7 +429,7 @@ struct VisOptions
 						// the eye spacing of the one before (0 .. EYE_MAX_REFINE; 0 off), #39 stage C
 	double eyeCacheMB;	// a refinement level's eye store cache budget (EyeOptions::cacheMB)
 
-	VisOptions(): tierB( true ), fanRays( 1024 ), fanSpacing( 64 ), faceSpacing( 4 ), bins( 32 ), binLevels( 2 ), confirmRays( 24 ),
+	VisOptions(): tierB( true ), fanRays( 1024 ), fanSpacing( 64 ), faceSpacing( 4 ), bins( 32 ), binLevels( 2 ),
 				   cpuOnly( false ), check( false ), gpuSim( false ), eyeRefine( 2 ), eyeCacheMB( 4096 ) {}
 };
 
@@ -524,8 +523,8 @@ struct VisStats
 	int cappedFaces;				// faces (mirrors included) whose candidate eyes passed the cap (65536, bw_vis.cpp): the
 									// tiles bin a thinned set, then every candidate is swept (sweptFaces). A mirror counts
 									// when its status was worked out (every mirror a face of the face pass lies in front of)
-	int sweptFaces;					// faces the tiles left hidden whose candidates (or a mirror's) were all paired with the
-									// -eyeconfirm samples (bw_vis.cpp RunSweep, block by block; SweepThroughMirror)
+	int sweptFaces;					// faces the tiles left hidden whose candidates (or a mirror's) were all paired with
+									// every confirmation sample (bw_vis.cpp RunSweep, block by block; SweepThroughMirror)
 	int sweptVisible;				// ... of which the sweep found a clear ray: the thinned set alone would have hidden them
 	int sweptMirror;				// sweeps through a capped mirror (one per face and mirror; bw_vis.cpp SweepThroughMirror)
 	// #177: faces the face pass marked a player's by a rule that does not tell whose eye saw them
@@ -543,7 +542,6 @@ struct VisStats
 	int claimedMirrorSweep, claimedMirrorSweepCube;
 	int claimedMirrorPicks, claimedMirrorPicksCube;
 	int claimedSolidView, claimedSolidViewCube;
-	int cappedKept;					// faces past the cap kept visible untested (-eyeconfirm 0: nothing to sweep with)
 	long long sweepEyes;			// eyes the candidate sweeps paired, and the kept eyes of a capped-mirror sweep's paired runs
 	long long sweepListed;			// clear pairs the sweep kernel listed for the CPU re-check (#114)
 	long long sweepDropped;			// ... and those its one-way filter dropped as surely blocked instead (#141)
@@ -642,10 +640,7 @@ enum VisReason
 						//    the last refinement level: an earlier level leaves it hidden for the next
 						//    level's finer eyes to test again (#155), or
 						//  - a visible reflective face R it shows in (part of it lies in front of R) meets
-						//    any of the conditions just above, or
-						//  - with -eyeconfirm 0, its candidate eyes (or a mirror's) passed the cap and the
-						//    thinned set found no clear ray: the rest cannot be swept without confirmation
-						//    pairs.
+						//    any of the conditions just above.
 	WHY_SOLIDVIEW,		// visible: a viewpoint sample in a solid leaf (cluster -1: the engine draws every cluster
 						//  from it) sees the face: it lies in front of it (any such sample for a two-sided face
 						//  or a displacement) and a segment from it to one of the face's samples is clear of the
@@ -679,13 +674,38 @@ struct VisSegment
 // endpoints are rounded to float here, so a GPU answer can differ from the
 // double trace (SegmentCrossesConvex) for a segment grazing an occluder.
 void BwVis_EncodeSegment( BwArc &out, const dvec3 &a, const dvec3 &b, float gravity );
-// The confirmation pass's choice (bw_vis.cpp ConfirmPairs, and the GPU sweep
-// kernel in bw_arcs.cu, which must match it): of nS samples, the one ray r of
-// 'rays' pairs with the eye numbered 'eye' (its rank in a face's candidate list
-// for a direct sweep, whatever order the eyes are traced in; in a mirror sweep its place among the eyes kept after the
-// culls, a number unique per face and mirror). 'key' is
-// face index << 32 ^ (mirror + 1) << 48. Exposed for -selftest.
-size_t BwVis_ConfirmSample( unsigned long long key, unsigned long long eye, int r, int rays, size_t nS );
+// The confirmation's order (#196; bw_vis.cpp ConfirmPairs and the sweep kernel in bw_arcs.cu, which
+// must agree): a permutation of the nS confirmation samples 0 .. nS - 1, in 'order', every sample
+// exactly once. Its first 'first' entries (MIN( VIS_CONFIRM_FIRST, nS )) are spread evenly over the
+// list (sample floor( (2j + 1) nS / (2 first) ) for j < first), the rest follow in ascending order.
+// The sweep kernel's ray r is the sample at place r of this order (its slot holds the samples in it).
+void BwVis_ConfirmOrder( size_t nS, std::vector<int> &order, size_t &first );
+// Every (eye, confirmation sample) pair of a confirmation, in its order: the places [0, first) of
+// 'order' with eyes 0 .. eyes - 1, then passEnd(), then the places [first, nS) with every eye, then
+// passEnd() again (when the second part is not empty). pair( i, k ) gets eye i and sample order[j];
+// true from pair or passEnd stops the walk (a clear pair: the face is seen) and is returned. A false
+// return means every eyes x nS pair was handed to 'pair'. ConfirmPairs and -selftest both walk it.
+template <class Pair, class PassEnd>
+inline bool BwVis_ConfirmEach( size_t eyes, const int *order, size_t first, size_t nS, Pair &&pair, PassEnd &&passEnd )
+{
+	for ( int part = 0; part < 2; part++ )
+	{
+		const size_t j0 = part ? first : 0, j1 = part ? nS : first;
+		if ( j0 >= j1 )
+			continue;
+		for ( size_t i = 0; i < eyes; i++ )
+		{
+			for ( size_t j = j0; j < j1; j++ )
+			{
+				if ( pair( i, (size_t)order[j] ) )
+					return true;
+			}
+		}
+		if ( passEnd() )
+			return true;
+	}
+	return false;
+}
 // Traces segs against the BW_MESH_VIS mesh in one launch (BwOptix_Init and
 // BwOptix_BuildMesh( BW_MESH_VIS, ... ) first), serialized with the face pass's
 // own launches. blocked[i] = 1 when segment i hits the mesh. False when the
@@ -706,7 +726,7 @@ int BwVis_DispMirrorPairs( const dvec3 &mins, const dvec3 &maxs, double tol, con
 // runs in tiles and buckets, against the old sweep that paired every kept eye: level and tilted
 // mirrors, faces that cull or not, samples grazing the mirror, and single eyes whose pairs cross
 // the plane just inside and outside MIRROR_TOL past an edge. Per scene the pairs in the window
-// (rank, sample, ray, eye id) must be the same in the same order, and no tile pinned while they
+// (rank, sample, eye id; every confirm sample with every kept eye, #196) must be the same in the same order, and no tile pinned while they
 // are paired. ConfirmPairs and TestPair need the traced world, so the pairs stop at TestPair's
 // window test (MirrorPairInWindow, its expressions). Returns the scenes that differ; skipped: runs
 // left unpaired before the last paired one (their kept eyes still counted for the ranks), all: of

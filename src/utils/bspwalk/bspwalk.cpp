@@ -106,8 +106,8 @@ static void PrintUsage()
 		 "  -facespacing <u> tier B face sample spacing, 0.25 to 4 (default 4); -eyebins <n> angular bins per axis,\n"
 		 "                   1 to 256 (default 32)\n"
 		 "  -eyebinlevels <n> a face tile with no clear ray retries at 2x the bins, up to n levels, 1 to 8 (default 2)\n"
-		 "  -eyeconfirm <n>  then, before a face is tier B, every candidate eye traces to n samples spread over it\n"
-		 "                   (the part in front of a mirror), 0 to 256 (default 24, 0 off)\n" );
+		 "                   Before a face is tier B, every candidate eye is paired with every one of its samples (the\n"
+		 "                   part in front of a mirror). -eyeconfirm is gone (#196): ignored with a warning.\n" );
 	// a second Msg: tier0's spew buffer holds about 5000 characters
 	Msg( "  -cubemapnearz <u> an env_cubemap whose near cube (origin +- u: the six frustums' near planes) overlaps a world\n"
 		 "                   brush is not a viewpoint (default 7, the client's near plane; 0 tests the origin only)\n"
@@ -140,9 +140,9 @@ static void PrintUsage()
 		 "  -threads <n>     worker threads (default: all cores; zero, negative or non-numeric: all cores, warned)\n"
 		 "  -out <json>      write run stats as JSON\n"
 		 "Exit 1 on a missing, malformed or out-of-range number after -eyespacing, -fanspacing or -facespacing (must\n"
-		 "be > 0), -fanrays, -eyeconfirm, -eyerefine or -cubemapnearz (>= 0), -eyebins,\n"
+		 "be > 0), -fanrays, -eyerefine or -cubemapnearz (>= 0), -eyebins,\n"
 		 "-eyebinlevels, -eyecache or -cubemapnodraw (>= 1); negative ones included. -facespacing, -eyebins,\n"
-		 "-eyebinlevels, -eyeconfirm, -eyerefine and -cubemaprays past their ranges above are clamped.\n"
+		 "-eyebinlevels, -eyerefine and -cubemaprays past their ranges above are clamped.\n"
 		 "An unrecognized -option is warned about and ignored.\n" );
 }
 
@@ -600,10 +600,10 @@ static void WriteVisJson( FILE *fp, const EyeVolume &e, const VisResult &v, cons
 			 "\"solid_view_pvs\": %d, \"solid_view_rays\": %d, "
 			 "\"capped_faces\": %d, \"capped_swept\": %d, \"capped_swept_visible\": %d, \"capped_swept_mirror\": %d, "
 			 "\"claimed_mirror_sweep\": %d, \"claimed_mirror_sweep_cube\": %d, \"claimed_mirror_picks\": %d, "
-			 "\"claimed_mirror_picks_cube\": %d, \"claimed_solid_view\": %d, \"claimed_solid_view_cube\": %d, \"capped_kept\": %d, "
+			 "\"claimed_mirror_picks_cube\": %d, \"claimed_solid_view\": %d, \"claimed_solid_view_cube\": %d, "
 			 "\"capped_sweep_eyes\": %lld, \"fan_rays_per_eye\": %d, \"fan_spacing\": %g, \"face_spacing\": %g, "
 			 "\"face_spacing_used_max\": %g, \"faces_spacing_widened\": %d, \"bins\": %d, "
-			 "\"bin_levels\": %d, \"confirm_rays\": %d, \"ray_unit\": \"%s\", \"path\": \"%s\", \"gpu_launch_failures\": %lld, "
+			 "\"bin_levels\": %d, \"confirm\": \"exhaustive\", \"ray_unit\": \"%s\", \"path\": \"%s\", \"gpu_launch_failures\": %lld, "
 			 "\"mesh_tris\": %d, \"fan_path\": \"%s\", \"fan_launch_failures\": %d, \"fan_mesh_tris\": %lld, \"fan_degenerate\": %d, \"fan_plates\": %d, "
 			 "\"fan_eye_in_slab\": %d, "
 			 "\"check\": {\"segments\": %lld, \"gpu_only_blocked\": %lld, \"cpu_only_blocked\": %lld, "
@@ -619,10 +619,10 @@ static void WriteVisJson( FILE *fp, const EyeVolume &e, const VisResult &v, cons
 			 s.fanRays, s.faceRays, s.mirrorRays, s.visibleFan, s.visibleFace, s.visibleMirror, s.cubemapOnly, s.visibleConfirm, s.visibleNoEye,
 			 s.noEyeClusters, s.solidEyes, s.solidViewPvs, s.solidViewRays, s.cappedFaces, s.sweptFaces, s.sweptVisible,
 			 s.sweptMirror, s.claimedMirrorSweep, s.claimedMirrorSweepCube, s.claimedMirrorPicks, s.claimedMirrorPicksCube,
-			 s.claimedSolidView, s.claimedSolidViewCube, s.cappedKept, s.sweepEyes,
+			 s.claimedSolidView, s.claimedSolidViewCube, s.sweepEyes,
 			 vo.fanRays, vo.fanSpacing, vo.faceSpacing, s.facesWidened ? s.faceSpacingMax : vo.faceSpacing,
 			 s.facesWidened, vo.bins, vo.binLevels,
-			 vo.confirmRays, s.rayUnit, s.path, s.gpuLaunchFailures, s.meshTris, s.fanPath, s.fanLaunchFailures, s.fanMeshTris,
+			 s.rayUnit, s.path, s.gpuLaunchFailures, s.meshTris, s.fanPath, s.fanLaunchFailures, s.fanMeshTris,
 			 s.fanDegenerate, s.fanPlates, s.fanEyeInSlab,
 			 s.checkSegments, s.gpuOnlyBlocked, s.cpuOnlyBlocked, s.checkMaxDist, VIS_FLOAT_BOUND, s.checkUnexplained,
 			 s.checkTileDiffer, s.fanCheckRays, s.fanGpuShort, s.fanMaxShort, s.fanGpuOnlyFaces, s.fanCpuOnlyFaces,
@@ -1261,7 +1261,7 @@ static bool ParseRunOptions( int argc, char **argv, std::vector<dvec3> &seeds, E
 
 	double eyeSpacing = eyeOpts.spacing, eyeCache = eyeOpts.cacheMB;
 	double fanSpacing = visOpts.fanSpacing, faceSpacing = visOpts.faceSpacing;
-	int fanRays = visOpts.fanRays, bins = visOpts.bins, binLevels = visOpts.binLevels, confirmRays = visOpts.confirmRays;
+	int fanRays = visOpts.fanRays, bins = visOpts.bins, binLevels = visOpts.binLevels;
 	int eyeRefine = visOpts.eyeRefine;
 	double cubeNearZ = eyeOpts.cubemaps.nearZ;
 	int cubeRays = eyeOpts.cubemaps.raysPerFace, cubeNodraw = eyeOpts.cubemaps.nodrawMin;
@@ -1288,7 +1288,7 @@ static bool ParseRunOptions( int argc, char **argv, std::vector<dvec3> &seeds, E
 	if ( !OptionNumber( argc, argv, "-eyespacing", eyeSpacing ) || !OptionNumber( argc, argv, "-fanspacing", fanSpacing ) ||
 		 !OptionNumber( argc, argv, "-facespacing", faceSpacing ) ||
 		 !OptionInt( argc, argv, "-fanrays", fanRays ) || !OptionInt( argc, argv, "-eyebins", bins ) ||
-		 !OptionInt( argc, argv, "-eyebinlevels", binLevels ) || !OptionInt( argc, argv, "-eyeconfirm", confirmRays ) ||
+		 !OptionInt( argc, argv, "-eyebinlevels", binLevels ) ||
 		 !OptionNumber( argc, argv, "-eyecache", eyeCache ) || !OptionInt( argc, argv, "-eyerefine", eyeRefine ) )
 		return false;
 	if ( eyeRefine < 0 )
@@ -1311,15 +1311,21 @@ static bool ParseRunOptions( int argc, char **argv, std::vector<dvec3> &seeds, E
 		Warning( "bspwalk: -eyespacing, -fanspacing and -facespacing must be positive\n" );
 		return false;
 	}
-	if ( fanRays < 0 || confirmRays < 0 )
+	if ( fanRays < 0 )
 	{
-		Warning( "bspwalk: -fanrays and -eyeconfirm must be 0 or more\n" );
+		Warning( "bspwalk: -fanrays must be 0 or more\n" );
 		return false;
 	}
-	if ( confirmRays > VIS_MAX_CONFIRM_RAYS )
+	// #196: the confirmation pairs every candidate eye with every face sample; the option that set how many
+	// samples each eye got is gone. It stays a known option (one value), so an old command line still parses.
+	for ( int a = 1; a < argc; a++ )
 	{
-		Warning( "bspwalk: -eyeconfirm %d is above %d; using %d\n", confirmRays, VIS_MAX_CONFIRM_RAYS, VIS_MAX_CONFIRM_RAYS );
-		confirmRays = VIS_MAX_CONFIRM_RAYS;
+		if ( !Q_stricmp( argv[a], "-eyeconfirm" ) )
+		{
+			Warning( "bspwalk: -eyeconfirm is gone (#196): before a face is tier B every candidate eye is paired with every "
+					 "face sample; ignored\n" );
+			break;
+		}
 	}
 	if ( bins < 1 || binLevels < 1 )
 	{
@@ -1378,7 +1384,6 @@ static bool ParseRunOptions( int argc, char **argv, std::vector<dvec3> &seeds, E
 	visOpts.fanRays = fanRays;
 	visOpts.bins = bins;
 	visOpts.binLevels = binLevels;
-	visOpts.confirmRays = confirmRays;
 	visOpts.eyeRefine = eyeRefine;
 	visOpts.eyeCacheMB = eyeCache;
 	return true;

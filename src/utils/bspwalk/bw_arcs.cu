@@ -90,7 +90,7 @@ extern "C" __global__ void __miss__arcs()
 	optixSetPayload_0( 0u );
 }
 
-// bw_vis.cpp Mix64 (splitmix64's finalizer).
+// bw_vis.cpp Mix64 (splitmix64's finalizer): picks the pairs the #176 drop audit lists, nothing else.
 static __forceinline__ __device__ unsigned long long Mix64( unsigned long long x )
 {
 	x += 0x9e3779b97f4a7c15ULL;
@@ -99,25 +99,18 @@ static __forceinline__ __device__ unsigned long long Mix64( unsigned long long x
 	return x ^ ( x >> 31 );
 }
 
-// The face sample of ray r of launch eye i: the one bw_vis.cpp's ConfirmPairs picks for confirmation
-// ray r of that eye (BwVis_ConfirmSample: the same hashed stratum of the eye's rank sweepRank[i], in
-// double without FMA contraction so it rounds as the host does).
-static __forceinline__ __device__ const double *SweepSample( unsigned int r, unsigned int i )
+// The face sample of ray r of a launch: place sweepRayBase + r of the face's confirmation order,
+// which is how the slot holds them (bw_vis.cpp BwVis_ConfirmOrder, RunSweep), so ray index = sample
+// index and every launch eye meets every sample once over the launches of a chunk (#196). No hash.
+static __forceinline__ __device__ const double *SweepSample( unsigned int r )
 {
-	const unsigned long long h = Mix64( params.sweepKey ^ params.sweepRank[i] );
-	const double u = (double)( Mix64( h + (unsigned long long)r ) >> 11 ) * ( 1.0 / 9007199254740992.0 );
-	const unsigned int nS = params.sweepNumSamples;
-	unsigned long long k = (unsigned long long)__ddiv_rn( __dmul_rn( __dadd_rn( (double)r, u ), (double)nS ),
-														   (double)params.sweepRays );
-	if ( k > nS - 1 )
-		k = nS - 1;
-	return params.sweepSamples + 6 * k;
+	return params.sweepSamples + 6ull * ( (unsigned long long)params.sweepRayBase + r );
 }
 
 // The #35 sweep: launch (rays, eyes). Thread (r, i) makes the pair bw_vis.cpp's
-// ConfirmPairs makes for ray r of eye i of rank sweepRank[i] (SweepSample, the same
-// back-face test in double, without FMA contraction so it rounds as the host
-// does) and traces it as __raygen__arcs traces the zero-gravity one-chord arc
+// ConfirmPairs makes for eye i and the sample at place sweepRayBase + r of the
+// confirmation order (SweepSample, the same back-face test in double, without FMA
+// contraction so it rounds as the host does) and traces it as __raygen__arcs traces the zero-gravity one-chord arc
 // BwVis_EncodeSegment makes of it: the same float origin and direction, so
 // both paths answer alike. A clear pair sets *sweepClear; threads that start
 // after that skip their trace. When listing with the one-way filter (#141), a clear pair
@@ -126,13 +119,14 @@ extern "C" __global__ void __raygen__sweep()
 {
 	const uint3 li = optixGetLaunchIndex();
 	const unsigned int r = li.x, i = li.y;
-	if ( r >= params.sweepRays || i >= params.sweepEyes )
+	if ( r >= params.sweepRays || i >= params.sweepEyes ||
+		 (unsigned long long)params.sweepRayBase + r >= (unsigned long long)params.sweepNumSamples )
 		return;
 	// listing (#114): stop once the list is full (the caller falls back); else at the first clear pair
 	if ( params.sweepOut ? *(volatile unsigned int *)params.sweepOutCount >= params.sweepOutCap
 						 : *(volatile unsigned int *)params.sweepClear != 0 )
 		return;
-	const double *s = SweepSample( r, i );
+	const double *s = SweepSample( r );
 	// The float index is 64-bit: 3 * e in 32 bits wraps from 1.43e9 eyes up.
 	const unsigned long long e3 = 3ull * params.sweepIdx[i];
 	const double ex = (double)params.eyes[e3], ey = (double)params.eyes[e3 + 1], ez = (double)params.eyes[e3 + 2];
@@ -192,7 +186,7 @@ extern "C" __global__ void __raygen__sweep()
 extern "C" __global__ void __anyhit__sweepdir()
 {
 	const uint3 li = optixGetLaunchIndex();
-	const double *s = SweepSample( li.x, li.y );
+	const double *s = SweepSample( li.x );
 	const unsigned long long e3 = 3ull * params.sweepIdx[li.y];
 	const unsigned int ob = params.sweepDirPrim[optixGetPrimitiveIndex()];
 	const unsigned int a = params.sweepDirOfs[ob], b = params.sweepDirOfs[ob + 1];

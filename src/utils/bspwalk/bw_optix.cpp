@@ -65,7 +65,7 @@ struct BwOptixState
 
 	// the #35 sweep (__raygen__sweep): one block of eye samples (grow-only), a launch's eye index
 	// and rank buffers, the clear flag (the slots' confirmation samples: s_SweepSlots)
-	CUdeviceptr dSweepEyes, dSweepIdx, dSweepRank, dSweepClear;
+	CUdeviceptr dSweepEyes, dSweepIdx, dSweepClear;
 	size_t sweepEyeCap, sweepIdxCap;
 	bool sweepBlock;						// dSweepEyes holds the last SweepEyes' block
 	CUdeviceptr dSweepOut, dSweepOutCount;	// #114: the clear pair list (BW_SWEEP_OUT_CAP) and its count
@@ -440,8 +440,6 @@ void BwOptix_SweepFree()
 	{
 		if ( s_Ox.dSweepIdx )
 			cudaFree( (void *)s_Ox.dSweepIdx );
-		if ( s_Ox.dSweepRank )
-			cudaFree( (void *)s_Ox.dSweepRank );
 		if ( s_Ox.dSweepClear )
 			cudaFree( (void *)s_Ox.dSweepClear );
 		if ( s_Ox.dSweepOut )
@@ -456,7 +454,7 @@ void BwOptix_SweepFree()
 				cudaFree( (void *)s_SweepSlots[k].d );
 		}
 	}
-	s_Ox.dSweepIdx = s_Ox.dSweepRank = s_Ox.dSweepClear = s_Ox.dSweepOut = s_Ox.dSweepOutCount = s_Ox.dSweepDropped = 0;
+	s_Ox.dSweepIdx = s_Ox.dSweepClear = s_Ox.dSweepOut = s_Ox.dSweepOutCount = s_Ox.dSweepDropped = 0;
 	s_Ox.sweepIdxCap = 0;
 	std::vector<BwSweepSlot>().swap( s_SweepSlots );
 }
@@ -532,9 +530,9 @@ bool BwOptix_SweepSamples( int slot, const double *samples, unsigned int n )
 // #176, BSPWALK_DEBUG: the filter's dropped-pair sample (BwOptix_SweepAudit), 0: off
 static unsigned int s_SweepAudit = 0;
 
-bool BwOptix_SweepTrace( int slot, const unsigned int *idx, const unsigned long long *rank, unsigned int n, unsigned int rays,
-						 bool twoSided, unsigned long long key, bool &clear, std::vector<unsigned long long> *pairs,
-						 bool *pOverflow, unsigned long long *pDropped )
+bool BwOptix_SweepTrace( int slot, const unsigned int *idx, unsigned int n, unsigned int rayBase, unsigned int rays, bool twoSided,
+						 unsigned long long key, bool &clear, std::vector<unsigned long long> *pairs, bool *pOverflow,
+						 unsigned long long *pDropped )
 {
 	clear = false;
 	if ( pairs )
@@ -548,20 +546,19 @@ bool BwOptix_SweepTrace( int slot, const unsigned int *idx, const unsigned long 
 		return false;
 	if ( !n || !rays )
 		return true;
+	// the samples rayBase .. rayBase + rays - 1 must be in the slot, and a launch is at most 2^30 threads (OptiX)
+	if ( (unsigned long long)rayBase + rays > s_SweepSlots[slot].n || (unsigned long long)n * rays > ( 1ull << 30 ) )
+		return false;
 	if ( n > s_Ox.sweepIdxCap )
 	{
 		if ( s_Ox.dSweepIdx )
 			cudaFree( (void *)s_Ox.dSweepIdx );
-		if ( s_Ox.dSweepRank )
-			cudaFree( (void *)s_Ox.dSweepRank );
-		s_Ox.dSweepIdx = s_Ox.dSweepRank = 0;
+		s_Ox.dSweepIdx = 0;
 		s_Ox.sweepIdxCap = 0;
 		BW_CUDA( cudaMalloc( (void **)&s_Ox.dSweepIdx, (size_t)n * sizeof( unsigned int ) ) );
-		BW_CUDA( cudaMalloc( (void **)&s_Ox.dSweepRank, (size_t)n * sizeof( unsigned long long ) ) );
 		s_Ox.sweepIdxCap = n;
 	}
 	BW_CUDA( cudaMemcpy( (void *)s_Ox.dSweepIdx, idx, (size_t)n * sizeof( unsigned int ), cudaMemcpyHostToDevice ) );
-	BW_CUDA( cudaMemcpy( (void *)s_Ox.dSweepRank, rank, (size_t)n * sizeof( unsigned long long ), cudaMemcpyHostToDevice ) );
 	BW_CUDA( cudaMemset( (void *)s_Ox.dSweepClear, 0, sizeof( unsigned int ) ) );
 	if ( pairs )
 	{
@@ -580,11 +577,11 @@ bool BwOptix_SweepTrace( int slot, const unsigned int *idx, const unsigned long 
 		p.gas[m] = s_Ox.handle[m];
 	p.eyes = (const float *)s_Ox.dSweepEyes;
 	p.sweepIdx = (const unsigned int *)s_Ox.dSweepIdx;
-	p.sweepRank = (const unsigned long long *)s_Ox.dSweepRank;
 	p.sweepSamples = (const double *)s_SweepSlots[slot].d;
 	p.sweepClear = (unsigned int *)s_Ox.dSweepClear;
 	p.sweepEyes = n;
 	p.sweepRays = rays;
+	p.sweepRayBase = rayBase;
 	p.sweepNumSamples = s_SweepSlots[slot].n;
 	p.sweepTwoSided = twoSided ? 1 : 0;
 	p.sweepKey = key;

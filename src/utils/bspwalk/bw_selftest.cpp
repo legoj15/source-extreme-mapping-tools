@@ -2172,6 +2172,156 @@ static bool CpuSegmentBlocked( const std::vector< std::vector<DPlane> > &occ, co
 	return false;
 }
 
+// BwOptix_SweepEyes' fill from a vector of dvec3 (ctx): the xyz of eyes [first, first + count) as floats.
+static void SweepFillEyes( void *ctx, size_t first, size_t count, float *out )
+{
+	const std::vector<dvec3> &e = *(const std::vector<dvec3> *)ctx;
+	for ( size_t k = 0; k < count; k++ )
+	{
+		out[3 * k] = (float)e[first + k].x;
+		out[3 * k + 1] = (float)e[first + k].y;
+		out[3 * k + 2] = (float)e[first + k].z;
+	}
+}
+
+// The sight mesh (BW_MESH_VIS) of convex occluders: their hulls' triangles.
+static bool BuildVisMesh( const std::vector< std::vector<DPlane> > &occ )
+{
+	std::vector<float> mv;
+	std::vector<unsigned int> mt;
+	for ( size_t o = 0; o < occ.size(); o++ )
+	{
+		ConvexShape cs;
+		if ( !ConvexFromPlanes( occ[o].data(), (int)occ[o].size(), cs ) )
+			return false;
+		const unsigned int base = (unsigned int)( mv.size() / 3 );
+		for ( size_t k = 0; k < cs.verts.size(); k++ )
+		{
+			mv.push_back( (float)cs.verts[k].x );
+			mv.push_back( (float)cs.verts[k].y );
+			mv.push_back( (float)cs.verts[k].z );
+		}
+		for ( size_t f = 0; f < cs.faces.size(); f++ )
+		{
+			for ( size_t k = 1; k + 1 < cs.faces[f].size(); k++ )
+			{
+				mt.push_back( base + cs.faces[f][0] );
+				mt.push_back( base + cs.faces[f][k] );
+				mt.push_back( base + cs.faces[f][k + 1] );
+			}
+		}
+	}
+	return BwOptix_BuildMesh( BW_MESH_VIS, mv, mt );
+}
+
+// i3, #196: a face that exactly one eye sees through exactly one sample. A wall (x 0 to 1) with a
+// 0.5u square hole about y = z = 0; 200 face samples 4u apart on the plane x = 50, facing the eyes;
+// eyes on the plane x = -50: one at y = z = 0, which sees the sample at y = z = 0 through the hole and
+// no other, and 18 more whose y is 2 mod 4 off the hole's, so that the hole's footprint on the face
+// (about 0.5u either side of where their line through it lands) holds no sample: they see nothing.
+// Before #196 the confirmation paired each eye with 24 of the 200 samples, picked by a hash of the
+// eye's rank, and could miss the one clear pair. Now the walk ConfirmPairs makes (BwVis_ConfirmEach)
+// must hand out every eye x sample pair exactly once and find exactly that pair on the CPU, and the
+// sweep kernel, launched over both parts of the confirmation order as SweepChunk launches it, must list
+// exactly it. The pair's sample is not in the order's first part (VIS_CONFIRM_FIRST spread picks), so
+// a walk or a kernel that stops after the first part misses it too.
+static void TestSweepPinhole( unsigned long long key )
+{
+	std::vector< std::vector<DPlane> > wall( 4 );
+	const double h = 0.25, big = 100;
+	VisBoxPlanes( dvec3( 0, -big, -big ), dvec3( 1, -h, big ), wall[0] );
+	VisBoxPlanes( dvec3( 0, h, -big ), dvec3( 1, big, big ), wall[1] );
+	VisBoxPlanes( dvec3( 0, -h, -big ), dvec3( 1, h, -h ), wall[2] );
+	VisBoxPlanes( dvec3( 0, -h, h ), dvec3( 1, h, big ), wall[3] );
+	if ( !BuildVisMesh( wall ) )
+	{
+		Check( false, "sweep kernel pinhole: the wall's sight mesh builds on the GPU" );
+		return;
+	}
+	std::vector<dvec3> sp, sn;
+	size_t pin = 0;
+	for ( int i = 0; i < 20; i++ )
+	{
+		for ( int j = 0; j < 10; j++ )
+		{
+			const dvec3 p( 50, 4.0 * ( i - 10 ), 4.0 * ( j - 5 ) );
+			if ( p.y == 0 && p.z == 0 )
+				pin = sp.size();
+			sp.push_back( p );
+			sn.push_back( dvec3( -1, 0, 0 ) );
+		}
+	}
+	std::vector<dvec3> eyes;
+	size_t pinEye = 0;
+	static const double offY[6] = { -10, -6, -2, 2, 6, 10 };
+	for ( int a = 0; a < 6; a++ )
+	{
+		for ( int b = -1; b <= 1; b++ )
+		{
+			if ( a == 3 && b == 0 )
+			{
+				pinEye = eyes.size();
+				eyes.push_back( dvec3( -50, 0, 0 ) );
+			}
+			eyes.push_back( dvec3( -50, offY[a], 4.0 * b ) );
+		}
+	}
+	const size_t nS = sp.size(), nE = eyes.size();
+	std::vector<int> order;
+	size_t first = 0;
+	BwVis_ConfirmOrder( nS, order, first );
+	const size_t pinPlace = std::find( order.begin(), order.end(), (int)pin ) - order.begin();
+	// the CPU: every pair the walk hands out, each counted, its clear ones as eye * nS + sample
+	std::vector<unsigned char> handed( nE * nS, 0 );
+	bool twice = false;
+	std::vector<unsigned long long> cpuPairs;
+	BwVis_ConfirmEach(
+		nE, order.data(), first, nS,
+		[&]( size_t i, size_t k ) -> bool {
+			unsigned char &v = handed[i * nS + k];
+			twice = twice || v != 0;
+			v = 1;
+			if ( DDot( eyes[i] - sp[k], sn[k] ) > 0 && !CpuSegmentBlocked( wall, sp[k], eyes[i] ) )
+				cpuPairs.push_back( (unsigned long long)i * nS + k );
+			return false;
+		},
+		[]() { return false; } );
+	const bool every = !twice && std::find( handed.begin(), handed.end(), 0 ) == handed.end();
+	const std::vector<unsigned long long> want( 1, (unsigned long long)pinEye * nS + pin );
+	Check( every && pinPlace >= first && pinPlace < nS,
+		   "sweep kernel pinhole: the confirmation walk hands out every one of the %d x %d pairs exactly once (the pinhole "
+		   "sample at place %d of the order, past its first part of %d)", (int)nE, (int)nS, (int)pinPlace, (int)first );
+	Check( cpuPairs == want, "sweep kernel pinhole: the CPU finds exactly the one clear pair, eye %d with sample %d (%d found)",
+		   (int)pinEye, (int)pin, (int)cpuPairs.size() );
+	// the kernel: the samples in the order, every eye in one launch per part, listing
+	std::vector<double> samp;
+	for ( size_t j = 0; j < nS; j++ )
+	{
+		const dvec3 &p = sp[order[j]], &n = sn[order[j]];
+		double v[6] = { p.x, p.y, p.z, n.x, n.y, n.z };
+		samp.insert( samp.end(), v, v + 6 );
+	}
+	std::vector<unsigned int> idx( nE );
+	for ( size_t i = 0; i < nE; i++ )
+		idx[i] = (unsigned int)i;
+	bool ok = BwOptix_SweepEyes( nE, SweepFillEyes, (void *)&eyes ) && BwOptix_SweepSamples( 0, samp.data(), (unsigned int)nS );
+	bool anyClear = false;
+	std::vector<unsigned long long> gpuPairs, listed;
+	for ( int part = 0; part < 2 && ok; part++ )
+	{
+		const unsigned int r0 = part ? (unsigned int)first : 0, r1 = part ? (unsigned int)nS : (unsigned int)first;
+		bool clear = false, overflow = true;
+		ok = BwOptix_SweepTrace( 0, idx.data(), (unsigned int)nE, r0, r1 - r0, false, key, clear, &listed, &overflow ) && !overflow;
+		anyClear = anyClear || clear;
+		for ( size_t q = 0; ok && q < listed.size(); q++ )
+			gpuPairs.push_back( ( listed[q] / ( r1 - r0 ) ) * nS + (unsigned long long)order[r0 + listed[q] % ( r1 - r0 )] );
+	}
+	std::sort( gpuPairs.begin(), gpuPairs.end() );
+	Check( ok && anyClear && gpuPairs == want, "sweep kernel pinhole: the kernel lists exactly the one clear pair (%d listed)",
+		   (int)gpuPairs.size() );
+	BwOptix_SweepFree();
+}
+
 static void TestVisGpu()
 {
 	Msg( "(i) visibility: GPU segments against the CPU\n" );
@@ -2353,14 +2503,15 @@ static void TestVisGpuDevice( const float g )
 			   "4096 random segments: the GPU and the CPU agree on all (%d differ; %d blocked)", differ, blockedCount );
 	}
 
-	// i3: the #35 sweep kernel against the CPU. 300 eyes (float, as eye samples are) and 37 face
-	// samples with random normals (some eyes behind some samples); per eye, the 8 pairs ConfirmPairs
-	// makes (BwVis_ConfirmSample) traced on the CPU, and the kernel's answer for that eye alone must
-	// match: the same sample choice, the same back-face test, the same segments. Then all 300 in one
-	// launch: clear exactly when some eye is. The hash takes each eye's rank from the rank buffer, not
-	// its place in the launch or the block (the block sweep's eyes come in tile order, #39 stage B part
-	// 2b): a second block holding the eyes in reverse, the slot set before it, must list the same pairs,
-	// and ranks past 32 bits must pick the samples the CPU picks for them.
+	// i3: the #35 sweep kernel against the CPU (exhaustive since #196). 300 eyes (float, as eye
+	// samples are) and 37 face samples with random normals (some eyes behind some samples), uploaded in
+	// the confirmation order as RunSweep uploads them (BwVis_ConfirmOrder). The CPU side walks every
+	// pair ConfirmPairs walks (BwVis_ConfirmEach: every eye with every sample) and traces it; the kernel,
+	// launched per eye over both parts of the order as SweepChunk launches them, must give each eye the
+	// same answer: the same samples, the same back-face test, the same segments. Then all 300 eyes in
+	// one launch per part, listing the clear pairs: exactly the CPU's (pairs as eye and sample, a launch's
+	// ray r being sample order[rayBase + r]). Then the same with the places cut at another point (the
+	// ray base), and a new block holding the eyes in reverse: the same pairs.
 	if ( launched )
 	{
 		unsigned int seed = 777u;
@@ -2386,7 +2537,6 @@ static void TestVisGpuDevice( const float g )
 			if ( outside( p ) )
 				eyes.push_back( p );
 		}
-		std::vector<double> samp;
 		std::vector<dvec3> sp, sn;
 		while ( sp.size() < 37 )
 		{
@@ -2397,119 +2547,105 @@ static void TestVisGpuDevice( const float g )
 			DNormalize( n );
 			sp.push_back( p );
 			sn.push_back( n );
+		}
+		const unsigned long long key = 41ULL << 32;
+		std::vector<int> order;
+		size_t first = 0;
+		BwVis_ConfirmOrder( sp.size(), order, first );
+		std::vector<double> samp;
+		for ( size_t j = 0; j < order.size(); j++ )
+		{
+			const dvec3 &p = sp[order[j]], &n = sn[order[j]];
 			double v[6] = { p.x, p.y, p.z, n.x, n.y, n.z };
 			samp.insert( samp.end(), v, v + 6 );
 		}
-		struct Fill
-		{
-			static void Eyes( void *ctx, size_t first, size_t count, float *out )
-			{
-				const std::vector<dvec3> &e = *(const std::vector<dvec3> *)ctx;
-				for ( size_t k = 0; k < count; k++ )
-				{
-					out[3 * k] = (float)e[first + k].x;
-					out[3 * k + 1] = (float)e[first + k].y;
-					out[3 * k + 2] = (float)e[first + k].z;
-				}
-			}
-		};
-		const unsigned long long key = 41ULL << 32;
-		const int rays = 8;
-		bool ok = BwOptix_SweepEyes( eyes.size(), Fill::Eyes, (void *)&eyes ) &&
-				  BwOptix_SweepSamples( 0, samp.data(), (unsigned int)sp.size() );
-		int differ = 0, clearEyes = 0, backPairs = 0;
-		std::vector<unsigned int> all;
-		std::vector<unsigned long long> cpuPairs;	// i * rays + r of every clear pair
-		for ( unsigned int i = 0; ok && i < eyes.size(); i++ )
-		{
-			bool cpuClear = false;
-			for ( int r = 0; r < rays; r++ )
-			{
-				size_t k = BwVis_ConfirmSample( key, i, r, rays, sp.size() );
+		const size_t nS = sp.size();
+		bool ok = BwOptix_SweepEyes( eyes.size(), SweepFillEyes, (void *)&eyes ) &&
+				  BwOptix_SweepSamples( 0, samp.data(), (unsigned int)nS );
+		// the CPU: every pair of BwVis_ConfirmEach, its clear ones as eye * nS + sample
+		int backPairs = 0;
+		long long walked = 0;
+		std::vector<unsigned char> cpuEye( eyes.size(), 0 );
+		std::vector<unsigned long long> cpuPairs;
+		BwVis_ConfirmEach(
+			eyes.size(), order.data(), first, nS,
+			[&]( size_t i, size_t k ) -> bool {
+				walked++;
 				if ( DDot( eyes[i] - sp[k], sn[k] ) <= 0 )
 				{
 					backPairs++;
-					continue;
+					return false;
 				}
-				bool pairClear = !CpuSegmentBlocked( occ, sp[k], eyes[i] );
-				cpuClear = cpuClear || pairClear;
-				if ( pairClear )
-					cpuPairs.push_back( (unsigned long long)i * rays + r );
-			}
+				if ( !CpuSegmentBlocked( occ, sp[k], eyes[i] ) )
+				{
+					cpuEye[i] = 1;
+					cpuPairs.push_back( (unsigned long long)i * nS + k );
+				}
+				return false;
+			},
+			[]() { return false; } );
+		std::sort( cpuPairs.begin(), cpuPairs.end() );
+		// the kernel, eye by eye, over the two parts of the order
+		int differ = 0, clearEyes = 0;
+		std::vector<unsigned int> all;
+		for ( unsigned int i = 0; ok && i < eyes.size(); i++ )
+		{
 			bool gpuClear = false;
-			const unsigned long long rank = i;
-			ok = BwOptix_SweepTrace( 0, &i, &rank, 1, rays, false, key, gpuClear );
-			differ += ok && gpuClear != cpuClear;
-			clearEyes += cpuClear;
+			for ( int part = 0; part < 2 && ok && !gpuClear; part++ )
+			{
+				const unsigned int r0 = part ? (unsigned int)first : 0, r1 = part ? (unsigned int)nS : (unsigned int)first;
+				if ( r1 > r0 )
+					ok = BwOptix_SweepTrace( 0, &i, 1, r0, r1 - r0, false, key, gpuClear );
+			}
+			differ += ok && gpuClear != ( cpuEye[i] != 0 );
+			clearEyes += cpuEye[i];
 			all.push_back( i );
 		}
-		std::vector<unsigned long long> allRank( all.begin(), all.end() );
-		bool allClear = false;
-		ok = ok && BwOptix_SweepTrace( 0, all.data(), allRank.data(), (unsigned int)all.size(), rays, false, key, allClear );
 		// The agreement is the check; the scene only has to be non-degenerate (some eye clear, some blocked, some
 		// pair back-facing) so that agreeing means something. Its exact counts are not pinned.
 		Check( ok && differ == 0 && clearEyes >= 1 && clearEyes < (int)eyes.size() && backPairs >= 1 &&
-				   allClear == ( clearEyes > 0 ),
-			   "sweep kernel: %d eyes x %d confirmation pairs agree with the CPU eye by eye (%d differ; %d eyes clear, "
-			   "%d pairs back-facing) and in one launch (%s)", (int)eyes.size(), rays, differ, clearEyes, backPairs,
-			   allClear ? "clear" : "blocked" );
-		// #114: the same launch listing its clear pairs (the one-way occluder path) lists exactly the
-		// pairs clear on the CPU
-		std::vector<unsigned long long> listed;
-		bool listClear = false, overflow = true;
-		bool okList = ok && BwOptix_SweepTrace( 0, all.data(), allRank.data(), (unsigned int)all.size(), rays, false, key,
-												listClear, &listed, &overflow );
-		std::sort( listed.begin(), listed.end() );
-		Check( okList && !overflow && listClear == allClear && listed == cpuPairs,
-			   "sweep kernel: the listed clear pairs are exactly the CPU's (%d listed, %d on the CPU)", (int)listed.size(),
-			   (int)cpuPairs.size() );
-		// A new block: the eyes in reverse (eye i at 299 - i), slot 0 kept from before it. Launch eye j
-		// is block sample j, with eye 299 - j's rank; its listed pairs, mapped back to eyes, are the CPU's.
-		const size_t ne = eyes.size();
-		std::vector<dvec3> rev( eyes.rbegin(), eyes.rend() );
-		std::vector<unsigned long long> revRank( ne );
-		for ( size_t j = 0; j < ne; j++ )
-			revRank[j] = ne - 1 - j;
-		bool revClear = false;
-		overflow = true;
-		bool okRev = okList && BwOptix_SweepEyes( ne, Fill::Eyes, (void *)&rev ) &&
-					 BwOptix_SweepTrace( 0, all.data(), revRank.data(), (unsigned int)ne, rays, false, key, revClear, &listed,
-										 &overflow );
-		for ( size_t q = 0; q < listed.size(); q++ )
-			listed[q] = ( ne - 1 - listed[q] / rays ) * rays + listed[q] % rays;
-		std::sort( listed.begin(), listed.end() );
-		Check( okRev && !overflow && revClear == allClear && listed == cpuPairs,
-			   "sweep kernel: a new block with the eyes in reverse and their ranks lists the same clear pairs (%d listed, "
-			   "%d on the CPU)", (int)listed.size(), (int)cpuPairs.size() );
-		// Ranks past 32 bits (a face with more candidates than that would have them), on a slot set after
-		// the block: the CPU's pairs for those ranks, which differ from the ones for ranks 0..299.
-		std::vector<unsigned long long> bigRank( ne ), bigPairs;
-		for ( size_t j = 0; j < ne; j++ )
-		{
-			const size_t i = ne - 1 - j;	// block sample j is eye i
-			bigRank[j] = ( 5ULL << 40 ) + 7919ULL * i;
-			for ( int r = 0; r < rays; r++ )
+				   walked == (long long)eyes.size() * (long long)nS,
+			   "sweep kernel: %d eyes x %d confirmation samples (every pair) agree with the CPU eye by eye (%d differ; %d eyes "
+			   "clear, %d pairs back-facing, %lld pairs walked)", (int)eyes.size(), (int)nS, differ, clearEyes, backPairs, walked );
+		// #114: every eye in one launch per range of places, listing its clear pairs (the one-way occluder
+		// path): the pairs listed, as (eye, sample), are exactly the CPU's
+		auto listRanges = [&]( const std::vector<unsigned int> &idx, const std::vector<unsigned int> &cuts, bool reverse,
+							   std::vector<unsigned long long> &out ) {
+			out.clear();
+			bool good = true;
+			std::vector<unsigned long long> listed;
+			for ( size_t c = 0; c + 1 < cuts.size() && good; c++ )
 			{
-				size_t k = BwVis_ConfirmSample( key, bigRank[j], r, rays, sp.size() );
-				if ( DDot( eyes[i] - sp[k], sn[k] ) > 0 && !CpuSegmentBlocked( occ, sp[k], eyes[i] ) )
-					bigPairs.push_back( (unsigned long long)j * rays + r );
+				const unsigned int r0 = cuts[c], rays = cuts[c + 1] - cuts[c];
+				bool clear = false, overflow = true;
+				good = BwOptix_SweepTrace( 0, idx.data(), (unsigned int)idx.size(), r0, rays, false, key, clear, &listed, &overflow ) &&
+					   !overflow && clear == !listed.empty();
+				for ( size_t q = 0; good && q < listed.size(); q++ )
+				{
+					const size_t j = listed[q] / rays, place = r0 + listed[q] % rays;
+					const size_t i = reverse ? idx.size() - 1 - j : j;
+					out.push_back( (unsigned long long)i * nS + (unsigned long long)order[place] );
+				}
 			}
-		}
-		bool bigClear = false;
-		overflow = true;
-		bool okBig = okRev && BwOptix_SweepSamples( 3, samp.data(), (unsigned int)sp.size() ) &&
-					 BwOptix_SweepTrace( 3, all.data(), bigRank.data(), (unsigned int)ne, rays, false, key, bigClear, &listed,
-										 &overflow );
-		std::sort( listed.begin(), listed.end() );
-		std::vector<unsigned long long> bigAsEyes;
-		for ( size_t q = 0; q < bigPairs.size(); q++ )
-			bigAsEyes.push_back( ( ne - 1 - bigPairs[q] / rays ) * rays + bigPairs[q] % rays );
-		std::sort( bigAsEyes.begin(), bigAsEyes.end() );
-		Check( okBig && !overflow && bigClear == !bigPairs.empty() && listed == bigPairs && !bigPairs.empty() &&
-				   bigAsEyes != cpuPairs,
-			   "sweep kernel: ranks past 32 bits pick the CPU's samples (%d listed, %d on the CPU)", (int)listed.size(),
-			   (int)bigPairs.size() );
+			std::sort( out.begin(), out.end() );
+			return good;
+		};
+		std::vector<unsigned long long> listed;
+		const std::vector<unsigned int> parts = { 0u, (unsigned int)first, (unsigned int)nS };
+		bool okList = ok && listRanges( all, parts, false, listed );
+		Check( okList && listed == cpuPairs, "sweep kernel: the listed clear pairs over the two parts of the order are exactly "
+			   "the CPU's (%d listed, %d on the CPU)", (int)listed.size(), (int)cpuPairs.size() );
+		const std::vector<unsigned int> odd = { 0u, 13u, (unsigned int)nS - 1, (unsigned int)nS };
+		bool okOdd = okList && listRanges( all, odd, false, listed );
+		Check( okOdd && listed == cpuPairs, "sweep kernel: the places cut at 13 and %d (the ray base) list the same pairs (%d "
+			   "listed, %d on the CPU)", (int)nS - 1, (int)listed.size(), (int)cpuPairs.size() );
+		// A new block: the eyes in reverse (launch eye j is eye 299 - j), slot 0 kept from before it
+		std::vector<dvec3> rev( eyes.rbegin(), eyes.rend() );
+		bool okRev = okOdd && BwOptix_SweepEyes( rev.size(), SweepFillEyes, (void *)&rev ) && listRanges( all, parts, true, listed );
+		Check( okRev && listed == cpuPairs, "sweep kernel: a new block with the eyes in reverse lists the same clear pairs (%d "
+			   "listed, %d on the CPU)", (int)listed.size(), (int)cpuPairs.size() );
 		BwOptix_SweepFree();
+		TestSweepPinhole( key );
 	}
 
 	// i4: the seam fillers on the sight mesh: the face pass's GPU mesh holds the shrunk occluders

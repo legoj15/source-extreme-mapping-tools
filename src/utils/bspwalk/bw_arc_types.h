@@ -47,16 +47,15 @@ struct BwArcLaunchParams
 	unsigned long long gas[BW_MESH_COUNT];	// OptixTraversableHandle per mesh
 
 	// The #35 sweep (__raygen__sweep, same module): thread (r, i) pairs eye
-	// sweepIdx[i] with the face sample bw_vis.cpp's ConfirmPairs picks for
-	// confirmation ray r of that eye (hashed with the eye's rank sweepRank[i]),
-	// and traces the segment on BW_MESH_VIS exactly as a zero-gravity arc of one
-	// chord. Any clear pair sets *sweepClear.
+	// sweepIdx[i] with confirmation sample sweepRayBase + r of the slot (the face's
+	// samples in bw_vis.cpp's confirmation order, BwVis_ConfirmOrder: ray index =
+	// sample index, #196), and traces the segment on BW_MESH_VIS exactly as a
+	// zero-gravity arc of one chord. Any clear pair sets *sweepClear.
 	const float *eyes;				// xyz per eye sample of the uploaded block
 	const unsigned int *sweepIdx;	// this launch's eyes (indices into 'eyes')
-	const unsigned long long *sweepRank;	// per launch eye: its rank among the face's candidates
-	const double *sweepSamples;		// per confirmation sample: p xyz, n xyz
+	const double *sweepSamples;		// per confirmation sample, in the confirmation order: p xyz, n xyz
 	unsigned int *sweepClear;		// out: 1 when some pair is clear (in: 0)
-	// #114: when sweepOut is set, every clear pair is listed (i * sweepRays + r) up to
+	// #114: when sweepOut is set, every clear pair is listed (i * sweepRays + r, r local to the launch) up to
 	// sweepOutCap, *sweepOutCount counting them all (past the cap: the list is incomplete),
 	// and a clear pair does not stop the launch; with one-way occluders the CPU then tests
 	// only the listed pairs against them
@@ -64,8 +63,9 @@ struct BwArcLaunchParams
 	unsigned int *sweepOutCount;	// in: 0
 	unsigned int sweepOutCap;
 	unsigned int sweepEyes, sweepRays, sweepNumSamples;
+	unsigned int sweepRayBase;		// the launch's ray r is sample sweepRayBase + r (a launch covers a range of them)
 	unsigned int sweepTwoSided;		// 1: no back-face test of the sample
-	unsigned long long sweepKey;	// face index << 32 (the hash key, mirror + 1 = 0 for direct rays)
+	unsigned long long sweepKey;	// face index << 32 (the drop audit's hash key)
 	// #141: when listing with sweepDirGas set, a clear pair is traced again against the one-way
 	// occluders' hulls (sweepDirGas, hit group record 1: __anyhit__sweepdir), and one that
 	// BwSweepDirSure (bw_sweepdir.h) finds surely blocked by an occluder it meets is dropped: not
