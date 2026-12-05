@@ -144,6 +144,8 @@ def strip_hints(text):
             key = None
         elif token == "}":
             key = None
+            if not stack:
+                raise ValueError("the VMF closes a block that was never opened")
             closed, closed_at = stack.pop()
             if len(stack) == 1 and closed == "solid" and mats is not None:
                 hints = mats.count(HINT_MATERIALS[0])
@@ -156,6 +158,7 @@ def strip_hints(text):
                     stats["mixed"] += 1
                 mats = None
             elif not stack:
+                # a hidden solid of the entity goes with it: VBSP never compiled it
                 if closed == "entity" and block_cuts and len(block_cuts) == block_solids:
                     cuts.append((closed_at, m.end()))
                     stats["entities"] += 1
@@ -169,8 +172,10 @@ def strip_hints(text):
                 key = token.lower()
             else:
                 if key == '"material"':
-                    mats.append(token[1:-1].lower())
+                    mats.append(token[1:-1].lower().replace(chr(92), "/"))
                 key = None
+    if stack:
+        raise ValueError(f"the VMF ends inside an open block ({stack[-1][0]})")
     out, last = [], 0
     for start, end in cuts:
         out.append(text[last:start])
@@ -323,10 +328,16 @@ def main():
             if (opts.reuse or opts.remeasure) and result.is_file():
                 row = json.loads(result.read_text())
                 wanted = settings(vbsp_args, opts)
-                if "vbsp_args" not in row:
+                if "vbsp_args" not in row and (opts.strip_hints or opts.strip_visclusters):
+                    # written before the settings were stored, so from the map as it is
+                    print(f"[{vmf.stem} / {label}] stored result has no settings and is not a stripped "
+                          f"compile; compiling again", flush=True)
+                    row = None
+                elif "vbsp_args" not in row:
                     # written before the settings were stored: cannot be checked
                     row["warnings"] = sorted(set(row.get("warnings", [])) | {"settings not recorded"})
-                elif any(row.get(k) != v for k, v in wanted.items()):
+                # a row from before --strip-hints existed was compiled with the hints in
+                elif any(row.get(k, False if k == "strip_hints" else None) != v for k, v in wanted.items()):
                     print(f"[{vmf.stem} / {label}] stored result used other settings; compiling again",
                           flush=True)
                     row = None
