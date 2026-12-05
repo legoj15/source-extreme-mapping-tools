@@ -10,7 +10,9 @@ Scout notes, evaluations, briefs and results are in the session scratchpad (`%TE
 - #196 measured (`claude/issue-196`, c3c5a4e4; `BSPWALK_PAIRSTATS=1` counter): exhaustive pairing is 0.59-0.78x the pairs `-eyeconfirm 256` traces on d1 and no face holds over 1.8 % of them, so brute force, no shaft culling. Projected about 3,900 s against 577 s on master at 8u, bound by the CPU re-check of GPU-clear pairs, which #176 cuts about 11x: re-project on the #176 build before briefing. The 16 witness faces of the issue exist only with the #195 change. `-eyeconfirm 256` is not exhaustive for faces with 129-256 samples.
 - #176 item 1 implemented (`claude/issue-176`): d1 CPU re-check pairs 237M to 21M, whole run 1,292 s to 967 s (2,022 s to 667 s at `-eyespacing 4`), tiers identical, 134M dropped pairs audited with 0 free. Setup 1 s to 44-125 s on d1 under load; the fixture suite's time is unchanged (267 s against 282 s side by side). Item 2 (the arc kernel's binned tiles, now the largest CPU cost at 4u) not started.
 - #198 filed: the winding chop snaps a split coordinate to the plane distance for a non-axial normal with a component of exactly 1.
-- In flight: #176 review, #160 (extract `x160`, investigation of 1,199 fewer eye samples on d1 before merge).
+- #176 item 1 merged (c3fa8ded, follow-up b3ab42af: sides are cut into cells only when the sweep kernel runs). Issue stays open for item 2.
+- #160 item 4 merged (86b611ad): rule 1 only (a dropped plane that bounds the vertices is kept). The vertex-box planes of the first design cut up to 28.4 u of real region on d1 and were removed. 388 of 54,713 d1 pieces still loose (449 before); items 1 to 3 open; #144 no longer waits on #160, still on #176 and #140.
+- In flight: #196 implementation (exhaustive confirmation, `claude/issue-196-impl`, worktree `wtw196impl`).
 
 ## Delegation log
 - scout (Haiku) x10 then Opus evaluator x10 (workflow): one per open issue. The #197 scout missed the content-mount difference between our log and stock's; the evaluator caught it.
@@ -19,7 +21,9 @@ Scout notes, evaluations, briefs and results are in the session scratchpad (`%TE
 - #196 measurement, #99 measurement: impl (Sonnet) from the start (measuring against live runs).
 - #160: implement_single (glm-5.3, no_build) through tpr-courier. The apply-check's failure was the brief's: the worktree had only bspwalk built, the fixtures need vbsp_lmo. reviewer (Haiku): fail, the new selftest case passed on the old code; orchestrator replaced it with the reviewer's eight planes. review_fast (shop26 approve, deepseek-flash request changes: duplicate-plane test, counter, tautological checks). impl (Sonnet) investigating the sample loss and those findings (second tier because it measures on live d1 runs).
 - #99: impl measurement and script; reviewer (Haiku) fail then fixed by the orchestrator (under 30 lines each); review_fast x2 approve.
-- #176: reviewer (Haiku) pass with nits, fixed by the orchestrator; review_fast on extract `x176`.
+- #176: reviewer (Haiku) pass with nits, fixed by the orchestrator; review_fast (glm-flash approve, deepseek-flash comment standing in for a full shop26; its medium had the run-window region's direction backwards, checked in the code). review_final (glm-5.3 approve, dgx comment, kimi hedge request changes): no soundness finding; the CPU-path setup cost all three raised is fixed in b3ab42af; kimi's audit-overflow medium cannot occur (a piece's pairs stay under the cap) but the fallback was made unconditional.
+- #160 rounds 2 and 3: impl removed the unsound box path on d1 evidence. reviewer (Haiku) fail on the test only (h5e rests on the #198 snap); review_fast round 2 (deepseek-flash comment, shop26 full), round 3 (shop26 approve, deepseek-flash request changes on the test and comments). Orchestrator fixes each round (h5f, normalised twin test, comments); adjudicated after round three; final sha verified on master (suites, d1 tiers identical).
+- #196 implementation: impl-opus from the start (soundness-critical, iterates against GPU runs, host and device in step), Haiku gate in the same workflow.
 
 # Handoff, 2026-11-26 (issue campaign: organize every open issue and act on it; in progress)
 
