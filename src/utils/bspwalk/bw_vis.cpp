@@ -8536,7 +8536,7 @@ static bool InFrontOfBareMirror( int fi )
 //     then (#155) the untestable faces the rays left hidden, no_eye at the last refinement level
 //     and left hidden for the next level's finer eyes at any level before it.
 // Each face meets the rules in the order the one-face-at-a-time pass had them, with the same
-// candidates, picks and pair hashes, so the same verdict; only the order of the work changed.
+// candidates, picks and pairs, so the same verdict; only the order of the work changed.
 //-----------------------------------------------------------------------------
 // A face of the face pass, from its setup to the end of its batch.
 struct PassFace
@@ -8800,7 +8800,7 @@ static void FaceTraceOne( int iThread, int item )
 // face's work in a block on one thread keep the ray counters the same at any thread count. On the
 // GPU path the sweep kernel (__raygen__sweep) pairs on the device, 4 B an eye instead of 48 B a
 // segment; -cpuvis, -vischeck, -visgpusim, a failed launch or a device that cannot hold a block take
-// the same blocks through ConfirmPairs.
+// the same blocks through ConfirmPairs (-vischeck: their first part only, the rest through the kernel, #196).
 // #149: a face's eyes of a block go in two lots, the player eyes and then the env_cubemap eyes. A
 // clear pair of the first lot is a player's and ends the face. A
 // clear pair of the second makes a hidden face visible (FaceSeenByAny) and the sweep goes on through

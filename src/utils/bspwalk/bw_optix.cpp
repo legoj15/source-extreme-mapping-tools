@@ -64,7 +64,7 @@ struct BwOptixState
 	size_t arcCap;
 
 	// the #35 sweep (__raygen__sweep): one block of eye samples (grow-only), a launch's eye index
-	// and rank buffers, the clear flag (the slots' confirmation samples: s_SweepSlots)
+	// buffer, the clear flag (the slots' confirmation samples: s_SweepSlots)
 	CUdeviceptr dSweepEyes, dSweepIdx, dSweepClear;
 	size_t sweepEyeCap, sweepIdxCap;
 	bool sweepBlock;						// dSweepEyes holds the last SweepEyes' block
