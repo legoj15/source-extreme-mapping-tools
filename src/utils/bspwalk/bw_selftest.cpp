@@ -1978,7 +1978,7 @@ static void TestSweepDir()
 			dvec3 v, p;
 			shoot( 0, dvec3( h.x, 0, 0 ), latZ, 0.8, 20, 20, v, p );
 			const int kx = planeOf[0][0];
-			const double *pl = &dir.planes[4 * kx];
+			const double *pl = &dir.planes[4 * ( kx < 0 ? 0 : kx )];	// kx < 0 fails the check below
 			const dvec3 d = p - v;
 			const double tE = ( pl[3] + BW_SWEEPDIR_SHRINK - ( pl[0] * v.x + pl[1] * v.y + pl[2] * v.z ) ) / ( pl[0] * d.x + pl[1] * d.y + pl[2] * d.z );
 			const dvec3 y( v.x + d.x * tE, v.y + d.y * tE, v.z + d.z * tE );	// the entry as BwSweepDirSure has it

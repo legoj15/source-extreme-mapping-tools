@@ -3660,6 +3660,11 @@ static void FanOneWayMesh( BwFanOneWay &out )
 // against it with its planes moved out by SWEEPDIR_GROW: a brush that truly meets the region then
 // meets it in a solid piece that ConvexFromPlanes builds. Any test that cannot be decided leaves
 // the side not sure: the kernel then lists the pair and the CPU re-tests it, as before.
+//
+// #176: a side that is not sure as a whole is cut into cells in its own plane, and the same
+// region tests run per cell with the cell's four planes moved out by each region's own margin, so
+// the argument above holds for every entry point inside a sure cell (bw_sweepdir.h has the proof
+// and the cell layout; BwSweepDirInSureCell is the test).
 //-----------------------------------------------------------------------------
 // past PointInAnyBrush's 1e-3u, a solid margin for ConvexFromPlanes
 static const double SWEEPDIR_GROW = 1e-3 + 1.0 / 128.0;
@@ -4282,9 +4287,6 @@ static void SweepDirSetup( bool upload )
 		 Plat_FloatTime() - t0 );
 }
 
-// The #141 selftest's hooks (bw_vis.h): the tables from the caller's BSP lumps by the production
-// builders (AddDirOccluder from BuildBrushShape, as BwVis_OccluderSolids' brush shapes; AddBrushRow;
-// SweepDirSureSides; SweepDirPack), and the real rule on them.
 // The filter's host tables (SweepDirSureSides), released: DirBlocked's fast path is off.
 static void SweepDirTablesRelease()
 {
@@ -4295,6 +4297,9 @@ static void SweepDirTablesRelease()
 	std::vector<unsigned char>().swap( s_DirAnySure );
 }
 
+// The #141 selftest's hooks (bw_vis.h): the tables from the caller's BSP lumps by the production
+// builders (AddDirOccluder from BuildBrushShape, as BwVis_OccluderSolids' brush shapes; AddBrushRow;
+// SweepDirSureSides; SweepDirPack), and the real rule on them.
 static void SweepDirTestRelease()
 {
 	std::vector<DPlane>().swap( s_DirPlanes );
@@ -10678,7 +10683,8 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 			else if ( debug )
 			{
 				s_DirFast = !( fast && *fast && atoi( fast ) == 0 );
-				s_AuditEvery = audit && atoi( audit ) > 0 ? (unsigned int)atoi( audit ) : 0;
+				// the audit re-checks what the sweep kernel dropped: nothing to audit without it
+				s_AuditEvery = audit && atoi( audit ) > 0 && s_bVisGpu && !s_bVisSim && !s_bVisCheck ? (unsigned int)atoi( audit ) : 0;
 			}
 		}
 		if ( HasDirOccluders() )
