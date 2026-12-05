@@ -12,7 +12,9 @@ Scout notes, evaluations, briefs and results are in the session scratchpad (`%TE
 - #198 filed: the winding chop snaps a split coordinate to the plane distance for a non-axial normal with a component of exactly 1.
 - #176 item 1 merged (c3fa8ded, follow-up b3ab42af: sides are cut into cells only when the sweep kernel runs). Issue stays open for item 2.
 - #160 item 4 merged (86b611ad): rule 1 only (a dropped plane that bounds the vertices is kept). The vertex-box planes of the first design cut up to 28.4 u of real region on d1 and were removed. 388 of 54,713 d1 pieces still loose (449 before); items 1 to 3 open; #144 no longer waits on #160, still on #176 and #140.
-- In flight: #196 implementation (exhaustive confirmation, `claude/issue-196-impl`, worktree `wtw196impl`).
+- #196 merged (973ab1b8 and the commits around it): tier B pairs every candidate eye with every confirm sample on every path; `-eyeconfirm` is accepted and ignored. On the 28,216-face d1 the tiers equal master's (the issue's 16 faces are hidden only with the #195 change; with #195 plus this all 16 are seen, 36 faces go visible, none newly hides). Cost, measured, replacing the projection above: vis 161 s to 413 s on that map, 119 s to 1,001 s on the 9,774-face map, the fixture suite about 2 min to 13-15 min. The binned tiles' confirmation still goes through the arc kernel: sending it through the sweep kernel is the cost follow-up (with #176 item 2). `-vischeck` compares only the first 24 samples per eye.
+- #192: proof design in `docs/vvis_occluders_proof/design_192.md`. The present test cannot be the proof (the flow's windows are not supersets of the sight lines); the route is an exact pair prover in vvis that restores what it cannot prove. Step 1 (engine facts on the shipped binaries) in flight; five owner decisions in its section 8.
+- #195 is unblocked by #196: rebase `claude/issue-195`, proof = tier diff with zero clear rays plus traces of the named faces.
 
 ## Delegation log
 - scout (Haiku) x10 then Opus evaluator x10 (workflow): one per open issue. The #197 scout missed the content-mount difference between our log and stock's; the evaluator caught it.
@@ -23,7 +25,8 @@ Scout notes, evaluations, briefs and results are in the session scratchpad (`%TE
 - #99: impl measurement and script; reviewer (Haiku) fail then fixed by the orchestrator (under 30 lines each); review_fast x2 approve.
 - #176: reviewer (Haiku) pass with nits, fixed by the orchestrator; review_fast (glm-flash approve, deepseek-flash comment standing in for a full shop26; its medium had the run-window region's direction backwards, checked in the code). review_final (glm-5.3 approve, dgx comment, kimi hedge request changes): no soundness finding; the CPU-path setup cost all three raised is fixed in b3ab42af; kimi's audit-overflow medium cannot occur (a piece's pairs stay under the cap) but the fallback was made unconditional.
 - #160 rounds 2 and 3: impl removed the unsound box path on d1 evidence. reviewer (Haiku) fail on the test only (h5e rests on the #198 snap); review_fast round 2 (deepseek-flash comment, shop26 full), round 3 (shop26 approve, deepseek-flash request changes on the test and comments). Orchestrator fixes each round (h5f, normalised twin test, comments); adjudicated after round three; final sha verified on master (suites, d1 tiers identical).
-- #196 implementation: impl-opus from the start (soundness-critical, iterates against GPU runs, host and device in step), Haiku gate in the same workflow.
+- #196 implementation: impl-opus from the start (soundness-critical, iterates against GPU runs, host and device in step); reviewer (Haiku) pass with nits; review_fast (shop26 approve, glm-flash approve, lows). Rebased onto #176/#160 by the orchestrator, suites and the d1 tiers rerun on the rebased build.
+- #192 design: three Opus designs, three Opus refutations, one synthesis (workflow). Engine-facts audit: impl-opus with REA, one verifier per fact.
 
 # Handoff, 2026-11-26 (issue campaign: organize every open issue and act on it; in progress)
 
