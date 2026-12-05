@@ -134,11 +134,15 @@ def strip_hints(text):
     name, name_at, key = None, 0, None
     block_cuts, block_solids = [], 0   # of the open top-level block
     mats = None      # materials of the open solid's sides, when one is open
+    sides = 0        # side blocks of the open solid
     for m in VMF_TOKEN.finditer(text):
         token = m.group()
         if token == "{":
             stack.append((name, name_at))
-            if len(stack) == 2 and name == "solid":
+            if len(stack) == 3 and name == "side" and mats is not None:
+                sides += 1
+            if len(stack) == 2 and name == "solid" and stack[0][0] != "hidden":
+                sides = 0
                 mats = []
                 block_solids += 1
             key = None
@@ -149,7 +153,8 @@ def strip_hints(text):
             closed, closed_at = stack.pop()
             if len(stack) == 1 and closed == "solid" and mats is not None:
                 hints = mats.count(HINT_MATERIALS[0])
-                if mats and all(mat in HINT_MATERIALS for mat in mats):
+                # a side with no material key is not a hint side
+                if mats and len(mats) == sides and all(mat in HINT_MATERIALS for mat in mats):
                     block_cuts.append((closed_at, m.end()))
                     stats["removed"] += 1
                     stats["hint_sides"] += hints
