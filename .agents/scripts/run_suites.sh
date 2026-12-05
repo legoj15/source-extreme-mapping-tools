@@ -7,7 +7,7 @@
 #
 # Suites (each passes its own default -game; see AGENTS.md):
 #   bspwalk_selftest  bspwalk.exe -selftest
-#   bspwalk_fixtures  tests/bspwalk/run_bspwalk_tests.py --walker-args=-vischeck  (about 2 min)
+#   bspwalk_fixtures  tests/bspwalk/run_bspwalk_tests.py --walker-args=-vischeck  (about 15 min since the exhaustive confirmation, #196)
 #   bspwalk_cache     tests/bspwalk/run_bspwalk_cache_tests.py: -eyeverify on every fixture BSP,
 #                     and the same tiers at any eye cache size and thread count (needs the
 #                     fixture BSPs bspwalk_fixtures compiles)
