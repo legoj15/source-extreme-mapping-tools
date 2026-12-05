@@ -27,6 +27,8 @@ Scout notes, evaluations, briefs and results are in the session scratchpad (`%TE
 - #160 rounds 2 and 3: impl removed the unsound box path on d1 evidence. reviewer (Haiku) fail on the test only (h5e rests on the #198 snap); review_fast round 2 (deepseek-flash comment, shop26 full), round 3 (shop26 approve, deepseek-flash request changes on the test and comments). Orchestrator fixes each round (h5f, normalised twin test, comments); adjudicated after round three; final sha verified on master (suites, d1 tiers identical).
 - #196 implementation: impl-opus from the start (soundness-critical, iterates against GPU runs, host and device in step); reviewer (Haiku) pass with nits; review_fast (shop26 approve, glm-flash approve, lows). Rebased onto #176/#160 by the orchestrator, suites and the d1 tiers rerun on the rebased build.
 - #192 design: three Opus designs, three Opus refutations, one synthesis (workflow). Engine-facts audit: impl-opus with REA, one Opus verifier per fact (workflow): the verifiers corrected four facts (F1, F19, F20, F24) and located three functions the audit said were not in the binary (displacement leaf builder, DrawOneMonitor, the leaf box loaders).
+- #192 step 2 (model fixes 2a to 2d, branch `claude/issue-192-step2`): impl-opus from the start, one agent per step in sequence (soundness-critical, iterates against live vvis runs and the checker), Haiku gate after (workflow, in flight).
+- #195 implementation (branch `claude/issue-195-impl`): workflow in flight.
 
 # Handoff, 2026-11-26 (issue campaign: organize every open issue and act on it; in progress)
 
