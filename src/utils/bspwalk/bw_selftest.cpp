@@ -1570,8 +1570,8 @@ static void TestVis()
 
 	// h7a2: the window sweep a capped face mirror runs (MirrorWindowSweep, its count cache included)
 	// skips eye runs by the window (#140) and, in the runs it pairs, the eyes no pair of which can be in
-	// the window (MirrorEyeMayPass), and keeps every window pair the old sweep had, with the same hashed
-	// samples, on synthetic runs; the pairs stop at TestPair's window test
+	// the window (MirrorEyeMayPass), and keeps every window pair the old sweep had, with every confirm
+	// sample, on synthetic runs; the pairs stop at TestPair's window test
 	{
 		long long skipped = 0, all = 0, counted = 0, fronted = 0, known = 0, boxPassed = 0, paired = 0, eyesOut = 0, chunksOut = 0;
 		int linScenes = 0;
