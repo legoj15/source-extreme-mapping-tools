@@ -71,14 +71,22 @@ struct BwArcLaunchParams
 	// BwSweepDirSure (bw_sweepdir.h) finds surely blocked by an occluder it meets is dropped: not
 	// listed, counted in *sweepDropped. Per triangle its occluder (sweepDirPrim); per occluder its
 	// planes by plane index, sweepDirOfs[o] .. sweepDirOfs[o + 1] (plane a: sweepDirPlanes[4 * a ..
-	// 4 * a + 3], n xyz and d of bw_vis.cpp s_DirPlanes), and per plane index sweepDirSure.
+	// 4 * a + 3], n xyz and d of bw_vis.cpp s_DirPlanes), and per plane index sweepDirSure and
+	// sweepDirCellOfs, the offset of its cell tree in sweepDirCells (#176).
 	unsigned long long sweepDirGas;	// OptixTraversableHandle, 0: no filter
 	const unsigned int *sweepDirPrim;
 	const double *sweepDirPlanes;
 	const unsigned char *sweepDirSure;
 	const unsigned int *sweepDirOfs;
+	const unsigned int *sweepDirCellOfs;
+	const double *sweepDirCells;
 	unsigned long long *sweepDropped;	// in: 0
+	// #176, BSPWALK_DEBUG: nonzero, a dropped pair whose hash (Mix64( sweepKey ^ pair )) is a
+	// multiple of this is also listed, with BW_SWEEP_AUDIT_BIT set, for the CPU to re-check
+	unsigned int sweepAudit;
 };
+// #176: the bit a listed pair carries when the filter dropped it (sweepAudit)
+#define BW_SWEEP_AUDIT_BIT	( 1ull << 63 )
 
 // The #14 tier B eye fan on the GPU (bw_fan.cu, its own module and pipeline).
 // Launch (numRays, eyes in this batch): ray x of eye y finds its first occluder

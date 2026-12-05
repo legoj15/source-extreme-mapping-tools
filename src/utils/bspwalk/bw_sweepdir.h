@@ -38,6 +38,29 @@
 //            inside the side, every slope of at least BW_SWEEPDIR_MIN_COS and
 //            every eye at least BW_SWEEPDIR_MIN_DIST away (bw_vis.cpp
 //            SweepDirSideSure), and flags the side sure only then.
+//          - Per cell (#176): a side that proof fails on as a whole (another
+//            brush covers part of it) is cut into cells, rectangles in the
+//            side's own (U, V) basis (unit vectors in its plane), and the same
+//            proof runs on each cell for the entry points in it. Every point
+//            the rest of DirSegmentBlocks looks at lies within a known distance
+//            m of the entry point y: the run's start and the tied sides within
+//            DIR_RUN_GAP (1e-3u) of it, the first run window within
+//            1u + DIR_RUN_GAP, the probe within OCC_SHRINK / c (at most 0.5u),
+//            and the leaves the probe lands in at the probe. For a unit U,
+//            |U . (x - y)| <= |x - y|, so for an entry y in the cell every such
+//            point x lies inside the cell's four side planes (U . x <= u1, ...)
+//            moved out by m. Each region test of the host therefore takes those
+//            four planes moved out by its own margin, the margin its other
+//            planes already have over the entry points: 1/64u for the covered
+//            test (m = 1e-3u), 1u + 1/64 for the run window (m = 1u + 1e-3u),
+//            0.5u + 1/64 for the probes and the leaves (m = 0.5u + rounding).
+//            Each region then still holds every point the CPU looks at for an
+//            entry in the cell, and the side's proof holds for those entries
+//            word for word. A cell the tests pass is sure; one they fail is
+//            split, down to a smallest size, and what is left stays not sure.
+//            Here the entry point must lie at least BW_SWEEPDIR_EPS inside a
+//            sure leaf (U, V and the bounds are the host's numbers; the entry is
+//            the one computed below, within about 1e-10u of the CPU's).
 //
 //=============================================================================//
 
@@ -66,11 +89,50 @@
 #define BW_SWEEPDIR_MIN_DIST	2.0
 #define BW_SWEEPDIR_EPS			1e-6
 
+// The cell tree of one side (#176), BW_SWEEPDIR_CELL_DOUBLES doubles a node after a header of U xyz
+// and V xyz; node 0 is the root. A node: its bounds u0 u1 v0 v1 (U . x and V . x of the points of
+// the side in it), its number of children (0: a leaf) and then, with children, the index of the
+// first (the others follow it; they tile the node), for a leaf 1 when the cell is sure, else 0.
+#define BW_SWEEPDIR_CELL_DOUBLES	6
+#define BW_SWEEPDIR_SURE_SIDE		1	// sure[k]: every entry point of side k, as BwSweepDirSure takes them
+#define BW_SWEEPDIR_SURE_CELLS		2	// ... those at least BW_SWEEPDIR_EPS inside a sure cell of its tree
+
+// Does point y of a side lie at least BW_SWEEPDIR_EPS inside a sure leaf of the side's cell tree t?
+BW_SWEEPDIR_FN bool BwSweepDirInSureCell( const double *t, double yx, double yy, double yz )
+{
+	const double a = t[0] * yx + t[1] * yy + t[2] * yz;
+	const double b = t[3] * yx + t[4] * yy + t[5] * yz;
+	const double *nodes = t + 6;
+	const double *nd = nodes;
+	if ( !( a >= nd[0] + BW_SWEEPDIR_EPS && a <= nd[1] - BW_SWEEPDIR_EPS && b >= nd[2] + BW_SWEEPDIR_EPS &&
+			b <= nd[3] - BW_SWEEPDIR_EPS ) )
+		return false;
+	for ( int depth = 0; depth < 64; depth++ )
+	{
+		const unsigned int kids = (unsigned int)nd[4];
+		if ( !kids )
+			return nd[5] > 0.5;
+		const double *c = nodes + BW_SWEEPDIR_CELL_DOUBLES * (unsigned int)nd[5];
+		const double *next = 0;
+		for ( unsigned int q = 0; q < kids && !next; q++, c += BW_SWEEPDIR_CELL_DOUBLES )
+		{
+			if ( a >= c[0] + BW_SWEEPDIR_EPS && a <= c[1] - BW_SWEEPDIR_EPS && b >= c[2] + BW_SWEEPDIR_EPS &&
+				 b <= c[3] - BW_SWEEPDIR_EPS )
+				next = c;
+		}
+		if ( !next )
+			return false;	// within BW_SWEEPDIR_EPS of a cut
+		nd = next;
+	}
+	return false;
+}
+
 // Does one-way occluder 'planes' (n planes: n xyz and d of s_DirPlanes, 4 doubles each; sure[k]
-// nonzero when the host proved side k, see above) surely block the view from eye v to face
-// sample p, as bw_vis.cpp DirSegmentBlocks( v, p, o ) would? False whenever in doubt.
+// BW_SWEEPDIR_SURE_SIDE when the host proved side k, BW_SWEEPDIR_SURE_CELLS when it proved cells of
+// it, their tree at cells + cellOfs[k]; see above) surely block the view from eye v to face sample
+// p, as bw_vis.cpp DirSegmentBlocks( v, p, o ) would? False whenever in doubt.
 BW_SWEEPDIR_FN bool BwSweepDirSure( double vx, double vy, double vz, double px, double py, double pz, const double *planes,
-									const unsigned char *sure, unsigned int n )
+									const unsigned char *sure, const unsigned int *cellOfs, const double *cells, unsigned int n )
 {
 	const double dx = px - vx, dy = py - vy, dz = pz - vz;
 	const double len = sqrt( dx * dx + dy * dy + dz * dz );
@@ -92,7 +154,7 @@ BW_SWEEPDIR_FN bool BwSweepDirSure( double vx, double vy, double vz, double px, 
 			kE = k;
 		}
 	}
-	if ( kE == n || !sure[kE] )
+	if ( kE == n || ( sure[kE] != BW_SWEEPDIR_SURE_SIDE && sure[kE] != BW_SWEEPDIR_SURE_CELLS ) )
 		return false;
 	const double *pe = planes + 4 * kE;
 	const double c = -( pe[0] * dx + pe[1] * dy + pe[2] * dz ) / len;
@@ -106,6 +168,8 @@ BW_SWEEPDIR_FN bool BwSweepDirSure( double vx, double vy, double vz, double px, 
 		if ( k != kE && pl[0] * yx + pl[1] * yy + pl[2] * yz - ( pl[3] + BW_SWEEPDIR_SHRINK ) > -( BW_SWEEPDIR_INSET + BW_SWEEPDIR_EPS ) )
 			return false;
 	}
+	if ( sure[kE] == BW_SWEEPDIR_SURE_CELLS && !BwSweepDirInSureCell( cells + cellOfs[kE], yx, yy, yz ) )
+		return false;
 	// two points past the entry, inside the shrunk volume: the first 1e-3u past the shrunk entry plane
 	const double sa = sE + BW_SWEEPDIR_SHRINK / c + 1e-3;
 	if ( !( sa + 1e-3 <= len ) )

@@ -71,7 +71,7 @@ struct BwOptixState
 	CUdeviceptr dSweepOut, dSweepOutCount;	// #114: the clear pair list (BW_SWEEP_OUT_CAP) and its count
 	CUdeviceptr dSweepDropped;				// #141: the pairs the one-way filter dropped
 	// #141: the one-way occluder filter (BwOptix_SweepOneWay); kept across blocks, not freed by SweepFree
-	CUdeviceptr sweepDirGas, dSweepDirPrim, dSweepDirPlanes, dSweepDirSure, dSweepDirOfs;
+	CUdeviceptr sweepDirGas, dSweepDirPrim, dSweepDirPlanes, dSweepDirSure, dSweepDirOfs, dSweepDirCellOfs, dSweepDirCells;
 	OptixTraversableHandle sweepDirHandle;
 
 	// the #14 eye fan: its own module (bspwalk_fan.ptx), pipeline and three meshes
@@ -529,6 +529,9 @@ bool BwOptix_SweepSamples( int slot, const double *samples, unsigned int n )
 	return true;
 }
 
+// #176, BSPWALK_DEBUG: the filter's dropped-pair sample (BwOptix_SweepAudit), 0: off
+static unsigned int s_SweepAudit = 0;
+
 bool BwOptix_SweepTrace( int slot, const unsigned int *idx, const unsigned long long *rank, unsigned int n, unsigned int rays,
 						 bool twoSided, unsigned long long key, bool &clear, std::vector<unsigned long long> *pairs,
 						 bool *pOverflow, unsigned long long *pDropped )
@@ -597,7 +600,10 @@ bool BwOptix_SweepTrace( int slot, const unsigned int *idx, const unsigned long 
 			p.sweepDirPlanes = (const double *)s_Ox.dSweepDirPlanes;
 			p.sweepDirSure = (const unsigned char *)s_Ox.dSweepDirSure;
 			p.sweepDirOfs = (const unsigned int *)s_Ox.dSweepDirOfs;
+			p.sweepDirCellOfs = (const unsigned int *)s_Ox.dSweepDirCellOfs;
+			p.sweepDirCells = (const double *)s_Ox.dSweepDirCells;
 			p.sweepDropped = (unsigned long long *)s_Ox.dSweepDropped;
+			p.sweepAudit = s_SweepAudit;
 		}
 	}
 	BW_CUDA( cudaMemcpy( (void *)s_Ox.dParams, &p, sizeof( p ), cudaMemcpyHostToDevice ) );
@@ -618,7 +624,8 @@ bool BwOptix_SweepTrace( int slot, const unsigned int *idx, const unsigned long 
 	clear = c != 0;
 	if ( pDropped && p.sweepDirGas )
 		BW_CUDA( cudaMemcpy( pDropped, (void *)s_Ox.dSweepDropped, sizeof( *pDropped ), cudaMemcpyDeviceToHost ) );
-	if ( pairs && clear )
+	// #176: with the audit on, a launch can list dropped pairs and no clear one
+	if ( pairs && ( clear || p.sweepAudit ) )
 	{
 		unsigned int count = 0;
 		BW_CUDA( cudaMemcpy( &count, (void *)s_Ox.dSweepOutCount, sizeof( count ), cudaMemcpyDeviceToHost ) );
@@ -640,15 +647,16 @@ static void SweepOneWayFree()
 {
 	if ( s_Ox.cudaUp )
 	{
-		CUdeviceptr *bufs[5] = { &s_Ox.sweepDirGas, &s_Ox.dSweepDirPrim, &s_Ox.dSweepDirPlanes, &s_Ox.dSweepDirSure,
-								 &s_Ox.dSweepDirOfs };
-		for ( int k = 0; k < 5; k++ )
+		CUdeviceptr *bufs[7] = { &s_Ox.sweepDirGas, &s_Ox.dSweepDirPrim, &s_Ox.dSweepDirPlanes, &s_Ox.dSweepDirSure,
+								 &s_Ox.dSweepDirOfs, &s_Ox.dSweepDirCellOfs, &s_Ox.dSweepDirCells };
+		for ( int k = 0; k < 7; k++ )
 		{
 			if ( *bufs[k] )
 				cudaFree( (void *)*bufs[k] );
 		}
 	}
 	s_Ox.sweepDirGas = s_Ox.dSweepDirPrim = s_Ox.dSweepDirPlanes = s_Ox.dSweepDirSure = s_Ox.dSweepDirOfs = 0;
+	s_Ox.dSweepDirCellOfs = s_Ox.dSweepDirCells = 0;
 	s_Ox.sweepDirHandle = 0;
 }
 
@@ -667,7 +675,13 @@ static bool SweepOneWayInner( const BwSweepOneWay &dir )
 	if ( !BuildGas( dir.verts, dir.tris, true, s_Ox.sweepDirGas, s_Ox.sweepDirHandle, bytes ) )
 		return false;
 	return UploadVector( s_Ox.dSweepDirPrim, dir.prim ) && UploadVector( s_Ox.dSweepDirPlanes, dir.planes ) &&
-		   UploadVector( s_Ox.dSweepDirSure, dir.sure ) && UploadVector( s_Ox.dSweepDirOfs, dir.ofs );
+		   UploadVector( s_Ox.dSweepDirSure, dir.sure ) && UploadVector( s_Ox.dSweepDirOfs, dir.ofs ) &&
+		   UploadVector( s_Ox.dSweepDirCellOfs, dir.cellOfs ) && UploadVector( s_Ox.dSweepDirCells, dir.cells );
+}
+
+void BwOptix_SweepAudit( unsigned int every )
+{
+	s_SweepAudit = every;
 }
 
 void BwOptix_SweepOneWayFree()

@@ -49,17 +49,21 @@ void BwOptix_SweepFree();
 // #141: the sweep's one-way occluder filter (BwArcLaunchParams::sweepDirGas, bw_sweepdir.h): the
 // hulls of the occluders with a sure side as one triangle mesh with the occluder of each
 // triangle (prim), and per occluder (ofs[o] .. ofs[o + 1]) its planes (n xyz, d of bw_vis.cpp
-// s_DirPlanes: 4 doubles each) and per plane whether it is sure. Kept until the next upload,
-// SweepOneWayFree or shutdown; false (no filter) when it cannot be built or uploaded.
+// s_DirPlanes: 4 doubles each), per plane whether it is sure (bw_sweepdir.h BW_SWEEPDIR_SURE_*) and
+// the offset of its cell tree in 'cells' (#176). Kept until the next upload, SweepOneWayFree or
+// shutdown; false (no filter) when it cannot be built or uploaded.
 struct BwSweepOneWay
 {
 	std::vector<float> verts;
-	std::vector<double> planes;
-	std::vector<unsigned int> tris, prim, ofs;
+	std::vector<double> planes, cells;
+	std::vector<unsigned int> tris, prim, ofs, cellOfs;
 	std::vector<unsigned char> sure;
 };
 bool BwOptix_SweepOneWay( const BwSweepOneWay &dir );
 void BwOptix_SweepOneWayFree();
+// #176, BSPWALK_DEBUG: with 'every' nonzero, SweepTrace also lists about one in 'every' of the pairs
+// the filter drops (picked by a hash of the pair), with BW_SWEEP_AUDIT_BIT set, for a CPU re-check.
+void BwOptix_SweepAudit( unsigned int every );
 
 // #14 eye fan (bspwalk_fan.ptx, BwFanLaunchParams). Setup loads the fan
 // pipeline (after BwOptix_Init) and uploads: the occluder mesh, the face slab

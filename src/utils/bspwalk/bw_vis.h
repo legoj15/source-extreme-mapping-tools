@@ -815,11 +815,12 @@ bool BwVis_SolidCamSees( const dvec3 &cam, const dvec3 &fn, double fd, bool twoS
 // and 'oneWay' as its one-way occluders, then the sure sides as SweepDirSetup works them out and the
 // filter's data in the layout the kernel reads. False when a brush does not close. Then
 // BwVis_SweepDirTestBlocks is DirSegmentBlocks( v, p, o ) and BwVis_SweepDirTestBlocked is
-// DirBlocked( v, p ) on those tables (viewer v); BwVis_SweepDirTestEnd releases them.
+// DirBlocked( v, p, fast ) on those tables (viewer v; 'fast' its #176 fast path, BwSweepDirSure first);
+// BwVis_SweepDirTestEnd releases them.
 struct BwSweepOneWay;
 bool BwVis_SweepDirTestBegin( const std::vector<int> &brushes, const std::vector<int> &oneWay, BwSweepOneWay &dir );
 bool BwVis_SweepDirTestBlocks( const dvec3 &v, const dvec3 &p, int o );
-bool BwVis_SweepDirTestBlocked( const dvec3 &v, const dvec3 &p );
+bool BwVis_SweepDirTestBlocked( const dvec3 &v, const dvec3 &p, bool fast = false );
 void BwVis_SweepDirTestEnd();
 // Unit direction i of n on a Fibonacci sphere.
 dvec3 FibonacciDir( int i, int n );

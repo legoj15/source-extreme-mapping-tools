@@ -1380,16 +1380,44 @@ static bool DirSegmentBlocks( const dvec3 &v, const dvec3 &p, int o, DirWhy *why
 	return !why->inBrush;
 }
 
-// Is the view from 'viewer' to p blocked by a one-way occluder?
-static bool DirBlocked( const dvec3 &viewer, const dvec3 &p )
+// #141 / #176: the sweep filter's tables on the host (SweepDirSureSides), in the layout
+// bw_sweepdir.h reads: per s_DirPlanes entry its n xyz and d (s_DirPacked, 4 doubles), its sureness
+// (s_DirSure: 0, BW_SWEEPDIR_SURE_SIDE or BW_SWEEPDIR_SURE_CELLS) and its cell tree's offset in
+// s_DirCells (s_DirCellOfs); per occluder whether any side is sure (s_DirAnySure). Empty until
+// SweepDirSetup runs.
+static std::vector<double> s_DirPacked;
+static std::vector<unsigned char> s_DirSure;
+static std::vector<unsigned int> s_DirCellOfs;
+static std::vector<double> s_DirCells;
+static std::vector<unsigned char> s_DirAnySure;
+// DirBlocked's fast path (#176); BSPWALK_DEBUG with BSPWALK_DIR_FAST=0 turns it off, to time it
+static bool s_DirFast = true;
+
+// Does BwSweepDirSure prove that DirSegmentBlocks( v, p, o ) blocks (grow 0: the same call)? Then
+// that call needs no run walk. False without the filter's tables or a sure side of o.
+static inline bool DirSureBlocks( const dvec3 &v, const dvec3 &p, int o )
+{
+	if ( (size_t)o >= s_DirAnySure.size() || !s_DirAnySure[o] )
+		return false;
+	const int a = s_DirOfs[o];
+	return BwSweepDirSure( v.x, v.y, v.z, p.x, p.y, p.z, &s_DirPacked[4 * (size_t)a], &s_DirSure[a], &s_DirCellOfs[a],
+						   s_DirCells.data(), (unsigned int)( s_DirOfs[o + 1] - a ) );
+}
+
+// Is the view from 'viewer' to p blocked by a one-way occluder? 'fast' (#176): an occluder for which
+// BwSweepDirSure proves DirSegmentBlocks( viewer, p, o ) blocks (DirSureBlocks: sure implies blocks,
+// bw_sweepdir.h) counts as blocking without the run walk; the answer is the same either way.
+static bool DirBlocked( const dvec3 &viewer, const dvec3 &p, bool fast = true )
 {
 	if ( s_DirBvh.nodes.empty() )
 		return false;
+	fast = fast && s_DirFast;
 	// The answer is whether any occluder blocks, so the one that blocked this thread's last
 	// segment can go first: neighbouring segments of a face's sweep mostly end at the same
 	// wall (#114), and that saves the walk to it. The set tested is the same.
 	thread_local int lastBlocker = -1;
-	if ( lastBlocker >= 0 && lastBlocker < (int)s_DirOfs.size() - 1 && DirSegmentBlocks( viewer, p, lastBlocker ) )
+	if ( lastBlocker >= 0 && lastBlocker < (int)s_DirOfs.size() - 1 &&
+		 ( ( fast && DirSureBlocks( viewer, p, lastBlocker ) ) || DirSegmentBlocks( viewer, p, lastBlocker ) ) )
 		return true;
 	dvec3 inv = SafeInv( p - viewer );
 	int stack[128];
@@ -1411,9 +1439,10 @@ static bool DirBlocked( const dvec3 &viewer, const dvec3 &p )
 		}
 		for ( int i = nd.first; i < nd.first + nd.count; i++ )
 		{
-			if ( DirSegmentBlocks( viewer, p, s_DirBvh.items[i] ) )
+			const int o = s_DirBvh.items[i];
+			if ( ( fast && DirSureBlocks( viewer, p, o ) ) || DirSegmentBlocks( viewer, p, o ) )
 			{
-				lastBlocker = s_DirBvh.items[i];
+				lastBlocker = o;
 				return true;
 			}
 		}
@@ -1497,6 +1526,9 @@ static bool RealBlocked( const dvec3 &a, const dvec3 &b, int *pSrc = NULL, bool 
 				continue;
 			const DPlane *pl = &s_DirPlanes[s_DirOfs[o]];
 			const int np = s_DirOfs[o + 1] - s_DirOfs[o];
+			// No DirSureBlocks fast path here (#176): its 'grow' differs from DirBlocked's call, and both
+			// callers come here only after DirBlocked( b, a ) found no occluder blocking, so
+			// DirSegmentBlocks( b, a, o ) did not block and BwSweepDirSure( b, a, o ) cannot be sure.
 			// s_DirPlanes are shrunk by OCC_SHRINK
 			if ( PointNearConvex( a, pl, np, OCC_SHRINK + REAL_NEAR ) || PointNearConvex( b, pl, np, OCC_SHRINK + REAL_NEAR ) ||
 				 !DirSegmentBlocks( b, a, o, NULL, OCC_SHRINK - margin ) )
@@ -3629,16 +3661,30 @@ static void FanOneWayMesh( BwFanOneWay &out )
 // meets it in a solid piece that ConvexFromPlanes builds. Any test that cannot be decided leaves
 // the side not sure: the kernel then lists the pair and the CPU re-tests it, as before.
 //-----------------------------------------------------------------------------
-static std::vector<unsigned char> s_DirSure;	// per s_DirPlanes
 // past PointInAnyBrush's 1e-3u, a solid margin for ConvexFromPlanes
 static const double SWEEPDIR_GROW = 1e-3 + 1.0 / 128.0;
 // DirSegmentBlocks gives up past DIR_RUN_MAX_SPANS brushes in a run window; a side whose first
 // window may hold more than this is not sure
 static const int SWEEPDIR_MAX_SPANS = DIR_RUN_MAX_SPANS - 4;
+// #176: a side's cells are not cut along an axis they span this little of (units)...
+static const double SWEEPDIR_CELL_MIN = 1.0;
+// ... and a side gets at most this many cell tests; the cells left untested stay not sure
+static const int SWEEPDIR_CELL_TESTS = 1024;
+
+// A cell of a side (#176): its bounds along the side's unit vectors U and V, u0 u1 v0 v1. 'exact':
+// its planes not moved out (SweepDirCellTest's look at what a smaller cell could pass).
+struct SweepDirCell
+{
+	const dvec3 *U, *V;
+	const double *b;
+	bool exact;
+};
 
 // The convex around side k of one-way occluder o: height lo .. hi over the side's real plane
-// (outward), and every other real plane of o moved in by 'in' (out when negative).
-static void SweepDirRegion( int o, int k, double lo, double hi, double in, std::vector<DPlane> &out )
+// (outward), and every other real plane of o moved in by 'in' (out when negative). With a cell, also
+// its four side planes (U . x <= u1, -U . x <= -u0, the same for V), moved out by the region's margin
+// over the entry points, the BW_SWEEPDIR_INSET - 'in' the other planes have (bw_sweepdir.h: per cell).
+static void SweepDirRegion( int o, int k, double lo, double hi, double in, std::vector<DPlane> &out, const SweepDirCell *cell = NULL )
 {
 	out.clear();
 	const DPlane &pk = s_DirPlanes[k];
@@ -3656,6 +3702,22 @@ static void SweepDirRegion( int o, int k, double lo, double hi, double in, std::
 			continue;
 		p = s_DirPlanes[j];
 		p.d += OCC_SHRINK - in;
+		out.push_back( p );
+	}
+	if ( cell )
+	{
+		const double m = cell->exact ? 0.0 : BW_SWEEPDIR_INSET - in;
+		p.n = *cell->U;
+		p.d = cell->b[1] + m;
+		out.push_back( p );
+		p.n = -*cell->U;
+		p.d = -cell->b[0] + m;
+		out.push_back( p );
+		p.n = *cell->V;
+		p.d = cell->b[3] + m;
+		out.push_back( p );
+		p.n = -*cell->V;
+		p.d = -cell->b[2] + m;
 		out.push_back( p );
 	}
 }
@@ -3756,8 +3818,53 @@ static bool SweepDirLeavesClustered( int node, std::vector<DPlane> &planes, cons
 	return dleafs[-1 - node].cluster >= 0;
 }
 
-// Is side k of one-way occluder o (o's brush: bi in the s_Brush table) sure (see above)?
-static bool SweepDirSideSure( int o, int k, int bi )
+// Has no leaf of the world tree under 'node' that the convex 'cs' reaches a cluster (#176: then no
+// part of a cell's probe region can do better)? The same walk as SweepDirLeavesClustered.
+static bool SweepDirLeavesUnclustered( int node, std::vector<DPlane> &planes, const ConvexShape &cs )
+{
+	while ( node >= 0 )
+	{
+		const dnode_t &dn = dnodes[node];
+		const dplane_t &pl = dplanes[dn.planenum];
+		const dvec3 n( pl.normal.x, pl.normal.y, pl.normal.z );
+		double lo = 1e300, hi = -1e300;
+		for ( size_t v = 0; v < cs.verts.size(); v++ )
+		{
+			const double d = DDot( n, cs.verts[v] ) - pl.dist;
+			lo = MIN( lo, d );
+			hi = MAX( hi, d );
+		}
+		if ( lo >= 1e-3 )
+		{
+			node = dn.children[0];
+			continue;
+		}
+		if ( hi <= -1e-3 )
+		{
+			node = dn.children[1];
+			continue;
+		}
+		for ( int side = 0; side < 2; side++ )
+		{
+			DPlane cut;
+			cut.n = side == 0 ? -n : n;
+			cut.d = ( side == 0 ? -pl.dist : pl.dist ) + 1e-3;
+			planes.push_back( cut );
+			ConvexShape half;
+			const bool built = ConvexFromPlanes( planes.data(), (int)planes.size(), half );
+			const bool none = SweepDirLeavesUnclustered( dn.children[side], planes, built ? half : cs );
+			planes.pop_back();
+			if ( !none )
+				return false;
+		}
+		return true;
+	}
+	return dleafs[-1 - node].cluster < 0;
+}
+
+// Does side k of one-way occluder o (o's brush: bi in the s_Brush table) have what every entry
+// through it needs from o's own brush: drawn, and that brush made of o's planes only (see above)?
+static bool SweepDirSideDrawn( int o, int k, int bi )
 {
 	if ( !s_DirDrawn[k] || bi < 0 )
 		return false;
@@ -3783,34 +3890,263 @@ static bool SweepDirSideSure( int o, int k, int bi )
 			side = true;
 		}
 	}
-	if ( !side )
-		return false;
-	std::vector<DPlane> region;
-	ConvexShape box;
-	// the entry points: no pair can enter a side this region is empty on, so it is not flagged,
-	// and an occluder with no other sure side stays off the device (the next region is larger
-	// and would build)
-	SweepDirRegion( o, k, -1.0 / 64.0, 1.0 / 64.0, BW_SWEEPDIR_INSET, region );
-	if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) )
-		return false;
-	// no other opaque brush within 1/64u of them
-	SweepDirRegion( o, k, -1.0 / 64.0, 1.0 / 64.0, BW_SWEEPDIR_INSET - 1.0 / 64.0, region );
-	if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) || SweepDirBrushCount( region, box, true, bi, 1 ) )
-		return false;
-	// the first run window
-	SweepDirRegion( o, k, -1.0 / 64.0, 1.0 + 1.0 / 64.0, BW_SWEEPDIR_INSET - 1.0 - 1.0 / 64.0, region );
-	if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) ||
-		 SweepDirBrushCount( region, box, true, -1, SWEEPDIR_MAX_SPANS + 1 ) > SWEEPDIR_MAX_SPANS )
-		return false;
-	// the probes
-	SweepDirRegion( o, k, 1.0 / 64.0, 1.0 / 16.0, BW_SWEEPDIR_INSET - 0.5 - 1.0 / 64.0, region );
-	if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) || SweepDirBrushCount( region, box, false, -1, 1 ) )
-		return false;
-	return SweepDirLeavesClustered( dmodels[0].headnode, region, box );
+	return side;
 }
 
-// Works out the sure sides (s_DirSure) of every one-way occluder.
-static void SweepDirSureSides()
+// Does one brush of the s_Brush table (only the opaque ones with runOnly, never 'skip') hold every
+// vertex of the convex 'cs' (within 1e-6u)? Then every nonempty part of cs meets that brush.
+static bool SweepDirBrushHolds( const ConvexShape &cs, bool runOnly, int skip )
+{
+	if ( cs.verts.empty() )
+		return false;
+	int stack[128];
+	int sp = 0;
+	stack[sp++] = 0;
+	while ( sp )
+	{
+		const BvhNode &nd = s_BrushBvh.nodes[stack[--sp]];
+		if ( cs.mins.x < nd.mins.x || cs.mins.y < nd.mins.y || cs.mins.z < nd.mins.z || cs.maxs.x > nd.maxs.x ||
+			 cs.maxs.y > nd.maxs.y || cs.maxs.z > nd.maxs.z )
+			continue;	// a brush holding cs holds its box, and its node's box does
+		if ( nd.left >= 0 )
+		{
+			if ( sp >= 126 )
+				return false;	// cannot tell: no
+			stack[sp++] = nd.left;
+			stack[sp++] = nd.right;
+			continue;
+		}
+		for ( int i = nd.first; i < nd.first + nd.count; i++ )
+		{
+			const int b = s_BrushBvh.items[i];
+			if ( b == skip || ( runOnly && !s_BrushRun[b] ) )
+				continue;
+			bool all = true;
+			for ( int j = s_BrushOfs[b]; j < s_BrushOfs[b + 1] && all; j++ )
+			{
+				for ( size_t v = 0; v < cs.verts.size() && all; v++ )
+					all = DDot( s_BrushPlanes[j].n, cs.verts[v] ) <= s_BrushPlanes[j].d + 1e-6;
+			}
+			if ( all )
+				return true;
+		}
+	}
+	return false;
+}
+
+enum
+{
+	SWEEPDIR_CELL_EMPTY,	// no entry point lies in the cell
+	SWEEPDIR_CELL_FAILS,	// a region test fails (or cannot be decided)
+	SWEEPDIR_CELL_DEAD,		// ... and so it does for every smaller cell in it: not worth cutting
+	SWEEPDIR_CELL_SURE
+};
+
+// The region tests of side k of one-way occluder o (o's brush: bi) for the entry points in 'cell';
+// see above, and bw_sweepdir.h for the cell's margins. The tests are numbered 1 (covered) to 4
+// (leaves); those before 'from' are taken as passed: the caller's parent cell passed them, and each
+// of this cell's regions lies inside the parent's (the same margins around a smaller cell), so the
+// parent's verdict on its region holds for this one's. *pAt: the test that failed.
+// A cell the covered, the probe or the leaf test fails because one brush holds (or only leaves
+// without a cluster hold) the whole of what that test's region would be with the cell's planes not
+// moved out is SWEEPDIR_CELL_DEAD: a smaller cell with entry points has that region nonempty and
+// inside this one, so its own (larger) region fails there too. That only saves cutting; it never
+// makes a cell sure.
+static int SweepDirCellTest( int o, int k, int bi, const SweepDirCell *cell, int from, int *pAt )
+{
+	std::vector<DPlane> region;
+	ConvexShape box, entry;
+	const SweepDirCell exact = { cell->U, cell->V, cell->b, true };
+	// the entry points: no pair can enter where this region is empty (the cell's planes are not
+	// moved out here: their margin is BW_SWEEPDIR_INSET - BW_SWEEPDIR_INSET)
+	SweepDirRegion( o, k, -1.0 / 64.0, 1.0 / 64.0, BW_SWEEPDIR_INSET, region, cell );
+	if ( !ConvexFromPlanes( region.data(), (int)region.size(), entry ) )
+		return SWEEPDIR_CELL_EMPTY;
+	// 1: no other opaque brush within 1/64u of them
+	*pAt = 1;
+	if ( from <= 1 )
+	{
+		SweepDirRegion( o, k, -1.0 / 64.0, 1.0 / 64.0, BW_SWEEPDIR_INSET - 1.0 / 64.0, region, cell );
+		if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) || SweepDirBrushCount( region, box, true, bi, 1 ) )
+			return SweepDirBrushHolds( entry, true, bi ) ? SWEEPDIR_CELL_DEAD : SWEEPDIR_CELL_FAILS;
+	}
+	// 2: the first run window
+	*pAt = 2;
+	if ( from <= 2 )
+	{
+		SweepDirRegion( o, k, -1.0 / 64.0, 1.0 + 1.0 / 64.0, BW_SWEEPDIR_INSET - 1.0 - 1.0 / 64.0, region, cell );
+		if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) ||
+			 SweepDirBrushCount( region, box, true, -1, SWEEPDIR_MAX_SPANS + 1 ) > SWEEPDIR_MAX_SPANS )
+			return SWEEPDIR_CELL_FAILS;
+	}
+	// 3: the probes in no brush
+	*pAt = 3;
+	SweepDirRegion( o, k, 1.0 / 64.0, 1.0 / 16.0, BW_SWEEPDIR_INSET - 0.5 - 1.0 / 64.0, region, cell );
+	if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) )
+		return SWEEPDIR_CELL_FAILS;
+	std::vector<DPlane> inner;
+	ConvexShape innerBox;
+	SweepDirRegion( o, k, 1.0 / 64.0, 1.0 / 16.0, BW_SWEEPDIR_INSET - 0.5 - 1.0 / 64.0, inner, &exact );
+	if ( from <= 3 && SweepDirBrushCount( region, box, false, -1, 1 ) )
+		return ConvexFromPlanes( inner.data(), (int)inner.size(), innerBox ) && SweepDirBrushHolds( innerBox, false, -1 )
+				   ? SWEEPDIR_CELL_DEAD : SWEEPDIR_CELL_FAILS;
+	// 4: every leaf they reach has a cluster
+	*pAt = 4;
+	if ( SweepDirLeavesClustered( dmodels[0].headnode, region, box ) )
+		return SWEEPDIR_CELL_SURE;
+	return ConvexFromPlanes( inner.data(), (int)inner.size(), innerBox ) && SweepDirLeavesUnclustered( dmodels[0].headnode, inner, innerBox )
+			   ? SWEEPDIR_CELL_DEAD : SWEEPDIR_CELL_FAILS;
+}
+
+// What side k of one-way occluder o (o's brush: bi in the s_Brush table) is (see above):
+// BW_SWEEPDIR_SURE_SIDE when the region tests pass for all of its entry points, else
+// BW_SWEEPDIR_SURE_CELLS when they pass for some cells of it (#176; 'tree' gets its cell tree in
+// bw_sweepdir.h's layout), else 0. *pTests: the cell tests run; *pCut: true when the
+// SWEEPDIR_CELL_TESTS budget left cells untested.
+static int SweepDirSideSure( int o, int k, int bi, std::vector<double> &tree, int *pTests, bool *pCut )
+{
+	tree.clear();
+	*pTests = 0;
+	*pCut = false;
+	if ( !SweepDirSideDrawn( o, k, bi ) )
+		return 0;
+	// the side's basis: unit vectors in its plane, from the axis least along its normal
+	dvec3 n = s_DirPlanes[k].n;
+	DNormalize( n );
+	const dvec3 ax = fabs( n.x ) <= fabs( n.y ) && fabs( n.x ) <= fabs( n.z ) ? dvec3( 1, 0, 0 )
+				   : fabs( n.y ) <= fabs( n.z ) ? dvec3( 0, 1, 0 ) : dvec3( 0, 0, 1 );
+	dvec3 U = DCross( n, ax );
+	DNormalize( U );
+	dvec3 V = DCross( n, U );
+	DNormalize( V );
+	// the root: the bounds of the entry points' region (every entry point lies in it), with room
+	// for BW_SWEEPDIR_EPS
+	std::vector<DPlane> region;
+	ConvexShape box;
+	SweepDirRegion( o, k, -1.0 / 64.0, 1.0 / 64.0, BW_SWEEPDIR_INSET, region );
+	if ( !ConvexFromPlanes( region.data(), (int)region.size(), box ) || box.verts.empty() )
+		return 0;	// no pair can enter it, so it is not flagged
+	struct Node
+	{
+		double b[4];
+		int kids, first;
+		bool sure;
+		int from;	// the first region test it runs (SweepDirCellTest): the one its parent failed
+	};
+	std::vector<Node> nodes( 1 );
+	Node &root = nodes[0];
+	root.b[0] = root.b[2] = 1e300;
+	root.b[1] = root.b[3] = -1e300;
+	for ( size_t v = 0; v < box.verts.size(); v++ )
+	{
+		const double a = DDot( U, box.verts[v] ), c = DDot( V, box.verts[v] );
+		root.b[0] = MIN( root.b[0], a - 1e-3 );
+		root.b[1] = MAX( root.b[1], a + 1e-3 );
+		root.b[2] = MIN( root.b[2], c - 1e-3 );
+		root.b[3] = MAX( root.b[3], c + 1e-3 );
+	}
+	root.kids = 0;
+	root.first = 0;
+	root.sure = false;
+	root.from = 1;
+	// breadth first, so the budget goes to the large cells; children follow their parent
+	bool anySure = false;
+	for ( size_t i = 0; i < nodes.size(); i++ )
+	{
+		if ( *pTests >= SWEEPDIR_CELL_TESTS )
+		{
+			*pCut = true;
+			break;	// this cell and those after it: leaves, not sure
+		}
+		double b[4];
+		memcpy( b, nodes[i].b, sizeof( b ) );
+		const SweepDirCell cell = { &U, &V, b, false };
+		++*pTests;
+		int at = 1;
+		const int r = SweepDirCellTest( o, k, bi, &cell, nodes[i].from, &at );
+		if ( r == SWEEPDIR_CELL_SURE )
+		{
+			if ( i == 0 )
+				return BW_SWEEPDIR_SURE_SIDE;	// the whole side: no tree
+			nodes[i].sure = anySure = true;
+			continue;
+		}
+		if ( r == SWEEPDIR_CELL_EMPTY || r == SWEEPDIR_CELL_DEAD )
+			continue;
+		// cut it in two along each axis it spans more than SWEEPDIR_CELL_MIN of
+		const bool cu = b[1] - b[0] > SWEEPDIR_CELL_MIN, cv = b[3] - b[2] > SWEEPDIR_CELL_MIN;
+		if ( !cu && !cv )
+			continue;
+		const double mu = 0.5 * ( b[0] + b[1] ), mv = 0.5 * ( b[2] + b[3] );
+		const int first = (int)nodes.size();
+		for ( int q = 0; q < ( cu ? 2 : 1 ); q++ )
+		{
+			for ( int r2 = 0; r2 < ( cv ? 2 : 1 ); r2++ )
+			{
+				Node c;
+				c.b[0] = cu ? ( q ? mu : b[0] ) : b[0];
+				c.b[1] = cu ? ( q ? b[1] : mu ) : b[1];
+				c.b[2] = cv ? ( r2 ? mv : b[2] ) : b[2];
+				c.b[3] = cv ? ( r2 ? b[3] : mv ) : b[3];
+				c.kids = 0;
+				c.first = 0;
+				c.sure = false;
+				c.from = at;
+				nodes.push_back( c );
+			}
+		}
+		nodes[i].kids = (int)nodes.size() - first;
+		nodes[i].first = first;
+	}
+	if ( !anySure )
+		return 0;
+	// the tree without the parts that hold no sure cell (children come after their parent, so one
+	// pass back up marks them), written breadth first: a node's children next to one another
+	std::vector<unsigned char> holds( nodes.size(), 0 );
+	for ( size_t i = nodes.size(); i-- > 0; )
+	{
+		holds[i] = nodes[i].sure;
+		for ( int q = 0; q < nodes[i].kids && !holds[i]; q++ )
+			holds[i] = holds[nodes[i].first + q];
+	}
+	tree.push_back( U.x );
+	tree.push_back( U.y );
+	tree.push_back( U.z );
+	tree.push_back( V.x );
+	tree.push_back( V.y );
+	tree.push_back( V.z );
+	std::vector<int> order( 1, 0 );
+	for ( size_t w = 0; w < order.size(); w++ )
+	{
+		const Node &nd = nodes[order[w]];
+		for ( int q = 0; q < 4; q++ )
+			tree.push_back( nd.b[q] );
+		if ( nd.kids && holds[order[w]] )
+		{
+			tree.push_back( (double)nd.kids );
+			tree.push_back( (double)order.size() );
+			for ( int q = 0; q < nd.kids; q++ )
+				order.push_back( nd.first + q );
+		}
+		else
+		{
+			tree.push_back( 0.0 );
+			tree.push_back( nd.kids == 0 && nd.sure ? 1.0 : 0.0 );
+		}
+	}
+	return BW_SWEEPDIR_SURE_CELLS;
+}
+
+// The filter's tally (SweepDirSureSides), for the setup message.
+struct SweepDirTally
+{
+	int drawn = 0, sides = 0, cellSides = 0, cells = 0, nodes = 0, cut = 0;
+	long long tests = 0;
+};
+
+// Works out the sure sides of every one-way occluder and the tables bw_sweepdir.h reads on the host
+// (s_DirPacked, s_DirSure, s_DirCellOfs, s_DirCells, s_DirAnySure).
+static void SweepDirSureSides( SweepDirTally *pTally = NULL )
 {
 	std::vector<int> table( MAX( numbrushes, 0 ), -1 );
 	for ( size_t i = 0; i < s_BrushSrc.size(); i++ )
@@ -3819,7 +4155,11 @@ static void SweepDirSureSides()
 			table[s_BrushSrc[i]] = (int)i;
 	}
 	const int numDir = (int)s_DirOfs.size() - 1;
-	s_DirSure.assign( s_DirPlanes.size(), 0 );
+	const size_t np = s_DirPlanes.size();
+	s_DirSure.assign( np, 0 );
+	std::vector< std::vector<double> > trees( np );
+	std::vector<int> tests( np, 0 );
+	std::vector<unsigned char> cut( np, 0 );
 	std::atomic<int> next( 0 );
 	auto work = [&]() {
 		for ( int o; ( o = next.fetch_add( 1 ) ) < numDir; )
@@ -3827,7 +4167,11 @@ static void SweepDirSureSides()
 			const int b = s_DirSrc[o];
 			const int bi = ( b >= 0 && b < numbrushes ) ? table[b] : -1;
 			for ( int k = s_DirOfs[o]; k < s_DirOfs[o + 1]; k++ )
-				s_DirSure[k] = SweepDirSideSure( o, k, bi ) ? 1 : 0;
+			{
+				bool c;
+				s_DirSure[k] = (unsigned char)SweepDirSideSure( o, k, bi, trees[k], &tests[k], &c );
+				cut[k] = c;
+			}
 		}
 	};
 	std::vector<std::thread> pool;
@@ -3843,36 +4187,64 @@ static void SweepDirSureSides()
 	work();
 	for ( size_t h = 0; h < pool.size(); h++ )
 		pool[h].join();
+	// the tables, in plane order
+	SweepDirTally tally;
+	s_DirPacked.resize( 4 * np );
+	s_DirCellOfs.assign( np, 0 );
+	s_DirCells.clear();
+	for ( size_t k = 0; k < np; k++ )
+	{
+		s_DirPacked[4 * k] = s_DirPlanes[k].n.x;
+		s_DirPacked[4 * k + 1] = s_DirPlanes[k].n.y;
+		s_DirPacked[4 * k + 2] = s_DirPlanes[k].n.z;
+		s_DirPacked[4 * k + 3] = s_DirPlanes[k].d;
+		tally.drawn += s_DirDrawn[k] != 0;
+		tally.tests += tests[k];
+		tally.cut += cut[k];
+		if ( s_DirSure[k] == BW_SWEEPDIR_SURE_SIDE )
+			tally.sides++;
+		if ( s_DirSure[k] != BW_SWEEPDIR_SURE_CELLS )
+			continue;
+		s_DirCellOfs[k] = (unsigned int)s_DirCells.size();
+		s_DirCells.insert( s_DirCells.end(), trees[k].begin(), trees[k].end() );
+		tally.cellSides++;
+		for ( size_t q = 6; q + BW_SWEEPDIR_CELL_DOUBLES <= trees[k].size(); q += BW_SWEEPDIR_CELL_DOUBLES )
+		{
+			tally.nodes++;
+			tally.cells += trees[k][q + 4] == 0.0 && trees[k][q + 5] > 0.5;
+		}
+	}
+	s_DirAnySure.assign( MAX( numDir, 0 ), 0 );
+	for ( int o = 0; o < numDir; o++ )
+	{
+		for ( int k = s_DirOfs[o]; k < s_DirOfs[o + 1]; k++ )
+			s_DirAnySure[o] |= s_DirSure[k] != 0;
+	}
+	if ( pTally )
+		*pTally = tally;
 }
 
-// The filter's data in the layout the kernel reads (BwSweepOneWay), from s_DirPlanes and s_DirSure;
-// returns the occluders on the device (those with a sure side), with the drawn and the sure sides.
-static int SweepDirPack( BwSweepOneWay &dir, int *pDrawn, int *pSure )
+// The filter's data in the layout the kernel reads (BwSweepOneWay), from the host tables;
+// returns the occluders on the device (those with a sure side or cell).
+static int SweepDirPack( BwSweepOneWay &dir )
 {
 	ConvexShape cs;
 	std::vector<DPlane> planes;
 	const int numDir = (int)s_DirOfs.size() - 1;
-	int drawn = 0, sure = 0, hulls = 0;
-	dir.ofs.push_back( 0 );
+	int hulls = 0;
+	dir.planes = s_DirPacked;
+	dir.sure = s_DirSure;
+	dir.cellOfs = s_DirCellOfs;
+	dir.cells = s_DirCells;
+	dir.ofs.assign( s_DirOfs.begin(), s_DirOfs.end() );
 	for ( int o = 0; o < numDir; o++ )
 	{
-		bool any = false;
+		if ( !s_DirAnySure[o] )
+			continue;
 		planes.assign( s_DirPlanes.begin() + s_DirOfs[o], s_DirPlanes.begin() + s_DirOfs[o + 1] );
-		for ( int k = s_DirOfs[o]; k < s_DirOfs[o + 1]; k++ )
-		{
-			const DPlane &pl = s_DirPlanes[k];
-			dir.planes.push_back( pl.n.x );
-			dir.planes.push_back( pl.n.y );
-			dir.planes.push_back( pl.n.z );
-			dir.planes.push_back( pl.d );
-			dir.sure.push_back( s_DirSure[k] );
-			drawn += s_DirDrawn[k] != 0;
-			sure += s_DirSure[k] != 0;
-			any = any || s_DirSure[k];
-			planes[k - s_DirOfs[o]].d += OCC_SHRINK;	// the real hull: a pair the filter can drop runs well inside it
-		}
-		dir.ofs.push_back( (unsigned int)dir.sure.size() );
-		if ( !any || !ConvexFromPlanes( planes.data(), (int)planes.size(), cs ) )
+		for ( size_t k = 0; k < planes.size(); k++ )
+			planes[k].d += OCC_SHRINK;	// the real hull: a pair the filter can drop runs well inside it
+		if ( !ConvexFromPlanes( planes.data(), (int)planes.size(), cs ) )
 			continue;
 		hulls++;
 		const size_t first = dir.tris.size();
@@ -3880,40 +4252,54 @@ static int SweepDirPack( BwSweepOneWay &dir, int *pDrawn, int *pSure )
 		for ( size_t q = first; q < dir.tris.size(); q += 3 )
 			dir.prim.push_back( (unsigned int)o );
 	}
-	*pDrawn = drawn;
-	*pSure = sure;
 	return hulls;
 }
 
-// Works out the sure sides and uploads the filter (BwOptix_SweepOneWay): every occluder with one,
-// its real hull a mesh on the device. Without it the kernel lists every clear pair, as before.
-static void SweepDirSetup()
+// Works out the sure sides and cells (the host tables, which DirBlocked's fast path reads on every
+// path) and, for the sweep kernel ('upload'), uploads the filter (BwOptix_SweepOneWay): every
+// occluder with a sure side or cell, its real hull a mesh on the device. Without it the kernel lists
+// every clear pair, as before.
+static void SweepDirSetup( bool upload )
 {
 	if ( BW_SWEEPDIR_SHRINK != OCC_SHRINK )
 		Error( "bspwalk: bw_sweepdir.h BW_SWEEPDIR_SHRINK differs from OCC_SHRINK\n" );
 	const double t0 = Plat_FloatTime();
-	SweepDirSureSides();
-	BwSweepOneWay dir;
-	int drawn, sure;
-	const int hulls = SweepDirPack( dir, &drawn, &sure );
-	bool up;
+	SweepDirTally tally;
+	SweepDirSureSides( &tally );
+	int hulls = 0;
+	bool up = false;
+	if ( upload )
 	{
+		BwSweepOneWay dir;
+		hulls = SweepDirPack( dir );
 		std::lock_guard<std::mutex> lock( s_GpuMutex );
 		up = hulls > 0 && BwOptix_SweepOneWay( dir );
 	}
-	Msg( "vis: candidate sweep one-way filter (#141): %d of %d drawn one-way occluder sides sure, %d occluders on the device%s "
-		 "(%.2f s)\n", sure, drawn, up ? hulls : 0, ( hulls > 0 && !up ) ? " (the upload failed: no filter)" : "",
+	Msg( "vis: candidate sweep one-way filter (#141, #176): %d of %d drawn one-way occluder sides sure, %d more sure in part "
+		 "(%d sure cells, %d tree nodes, %lld cell tests, %d sides cut short at %d tests), %d occluders on the device%s (%.2f s)\n",
+		 tally.sides, tally.drawn, tally.cellSides, tally.cells, tally.nodes, tally.tests, tally.cut, SWEEPDIR_CELL_TESTS,
+		 up ? hulls : 0, ( hulls > 0 && upload && !up ) ? " (the upload failed: no filter)" : upload ? "" : " (no sweep kernel)",
 		 Plat_FloatTime() - t0 );
 }
 
 // The #141 selftest's hooks (bw_vis.h): the tables from the caller's BSP lumps by the production
 // builders (AddDirOccluder from BuildBrushShape, as BwVis_OccluderSolids' brush shapes; AddBrushRow;
 // SweepDirSureSides; SweepDirPack), and the real rule on them.
+// The filter's host tables (SweepDirSureSides), released: DirBlocked's fast path is off.
+static void SweepDirTablesRelease()
+{
+	std::vector<double>().swap( s_DirPacked );
+	std::vector<unsigned char>().swap( s_DirSure );
+	std::vector<unsigned int>().swap( s_DirCellOfs );
+	std::vector<double>().swap( s_DirCells );
+	std::vector<unsigned char>().swap( s_DirAnySure );
+}
+
 static void SweepDirTestRelease()
 {
 	std::vector<DPlane>().swap( s_DirPlanes );
 	std::vector<unsigned char>().swap( s_DirDrawn );
-	std::vector<unsigned char>().swap( s_DirSure );
+	SweepDirTablesRelease();
 	std::vector<int>().swap( s_DirSrc );
 	std::vector<double>().swap( s_DirMargin );
 	s_DirOfs.assign( 1, 0 );
@@ -3946,8 +4332,7 @@ bool BwVis_SweepDirTestBegin( const std::vector<int> &brushes, const std::vector
 	s_DirBvh.Build( dirMins, dirMaxs );
 	s_BrushBvh.Build( bMins, bMaxs );
 	SweepDirSureSides();
-	int drawn, sure;
-	SweepDirPack( dir, &drawn, &sure );
+	SweepDirPack( dir );
 	return true;
 }
 
@@ -3956,9 +4341,9 @@ bool BwVis_SweepDirTestBlocks( const dvec3 &v, const dvec3 &p, int o )
 	return DirSegmentBlocks( v, p, o );
 }
 
-bool BwVis_SweepDirTestBlocked( const dvec3 &v, const dvec3 &p )
+bool BwVis_SweepDirTestBlocked( const dvec3 &v, const dvec3 &p, bool fast )
 {
-	return DirBlocked( v, p );
+	return DirBlocked( v, p, fast );
 }
 
 void BwVis_SweepDirTestEnd()
@@ -8302,6 +8687,12 @@ static const size_t SWEEP_BLOCK_EYES = (size_t)1 << 22;
 // The kernel's listed clear pairs are checked against the one-way occluders this many at a time.
 static const size_t SWEEP_PAIR_WINDOW = 1 << 18;
 static std::vector<PassFace *> s_Pending;
+// #176, BSPWALK_DEBUG with BSPWALK_DROP_AUDIT=N: about one in N of the pairs the sweep filter drops
+// (BwOptix_SweepAudit) re-checked on the CPU without DirBlocked's fast path; one found free is a bug
+// in the filter's proof (bw_sweepdir.h) and is named in a Warning
+static unsigned int s_AuditEvery = 0;
+static std::atomic<long long> s_AuditChecked( 0 ), s_AuditFree( 0 );
+static std::atomic<int> s_AuditWarned( 0 );
 static std::vector<int> s_BlockTiles;		// the block's tiles, ascending (pinned by the main thread)
 static std::vector<size_t> s_BlockOfs;		// ... each one's first sample in the block's upload (+ the total)
 static bool s_BlockGpu;						// the block's eyes are on the device
@@ -8324,6 +8715,41 @@ static void BlockEyeFill( void *, size_t first, size_t count, float *out )
 		count -= take;
 		k++;
 	}
+}
+
+// #176, BSPWALK_DROP_AUDIT: re-checks the dropped pairs the launch of piece 'off' listed
+// (BW_SWEEP_AUDIT_BIT) as SweepChunk re-checks a listed pair, but with the real rule alone (no
+// DirBlocked fast path, which takes the filter's word), and leaves only the other pairs in the list.
+static void SweepAudit( int fi, FaceThread &t, size_t off, int rays, unsigned long long key )
+{
+	size_t w = 0;
+	long long checked = 0, found = 0;
+	for ( size_t q = 0; q < t.sweepPairs.size(); q++ )
+	{
+		const unsigned long long pr = t.sweepPairs[q];
+		if ( !( pr & BW_SWEEP_AUDIT_BIT ) )
+		{
+			t.sweepPairs[w++] = pr;
+			continue;
+		}
+		const unsigned long long pair = pr & ~BW_SWEEP_AUDIT_BIT;
+		const size_t i = off + (size_t)( pair / (unsigned long long)rays );
+		const int r = (int)( pair % (unsigned long long)rays );
+		const size_t k = BwVis_ConfirmSample( key, t.chunkRank[i], r, rays, t.confirm.size() );
+		const float *e = t.chunkEye[i];
+		const dvec3 a = t.samples[t.confirm[k]].p, b( e[0], e[1], e[2] );
+		checked++;
+		if ( !DirBlocked( b, a, false ) && !RealBlocked( a, b ) )
+		{
+			found++;
+			if ( s_AuditWarned.fetch_add( 1 ) < 10 )
+				Warning( "bspwalk: BSPWALK_DROP_AUDIT: face %d: a pair the sweep's one-way filter dropped is free on the CPU: eye "
+						 "(%.6f %.6f %.6f), sample (%.6f %.6f %.6f) (#176)\n", fi, b.x, b.y, b.z, a.x, a.y, a.z );
+		}
+	}
+	t.sweepPairs.resize( w );
+	s_AuditChecked += checked;
+	s_AuditFree += found;
 }
 
 // One chunk of a face's sweep (t.chunkIdx, chunkRank, chunkEye, chunkId: each eye's index in the
@@ -8359,6 +8785,8 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 			}
 			if ( !ok )
 				break;
+			if ( s_AuditEvery && !t.sweepPairs.empty() )
+				SweepAudit( fi, t, off, rays, key );
 			// a clear pair to re-check and an overflowing list: the chunk goes through ConfirmPairs
 			// below, whose GPU groups GpuAnyFree re-checks (ClearRecheckBlocked). Not reached since the
 			// pieces (#141): a piece lists at most BW_SWEEP_OUT_CAP - 1 pairs, so it cannot follow one;
@@ -10234,8 +10662,35 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 			std::lock_guard<std::mutex> lock( s_GpuMutex );
 			BwOptix_SweepOneWayFree();
 		}
-		if ( s_bVisGpu && !s_bVisSim && !s_bVisCheck && HasDirOccluders() )
-			SweepDirSetup();
+		// #176: the host tables on every path (DirBlocked's fast path reads them), the upload only for
+		// the sweep kernel
+		SweepDirTablesRelease();
+		s_DirFast = true;
+		s_AuditEvery = 0;
+		s_AuditChecked = 0;
+		s_AuditFree = 0;
+		s_AuditWarned = 0;
+		{
+			const char *fast = getenv( "BSPWALK_DIR_FAST" ), *audit = getenv( "BSPWALK_DROP_AUDIT" );
+			const bool debug = getenv( "BSPWALK_DEBUG" ) && *getenv( "BSPWALK_DEBUG" );
+			if ( ( ( fast && *fast ) || ( audit && *audit ) ) && !debug )
+				Warning( "bspwalk: BSPWALK_DIR_FAST and BSPWALK_DROP_AUDIT are measuring aids, ignored without BSPWALK_DEBUG=1\n" );
+			else if ( debug )
+			{
+				s_DirFast = !( fast && *fast && atoi( fast ) == 0 );
+				s_AuditEvery = audit && atoi( audit ) > 0 ? (unsigned int)atoi( audit ) : 0;
+			}
+		}
+		if ( HasDirOccluders() )
+			SweepDirSetup( s_bVisGpu && !s_bVisSim && !s_bVisCheck );
+		if ( s_bVisGpu )
+		{
+			std::lock_guard<std::mutex> lock( s_GpuMutex );
+			BwOptix_SweepAudit( s_AuditEvery );
+		}
+		if ( !s_DirFast || s_AuditEvery )
+			Msg( "vis: BSPWALK_DEBUG: DirBlocked's fast path %s; %s (#176)\n", s_DirFast ? "on" : "off (BSPWALK_DIR_FAST=0)",
+				 s_AuditEvery ? "the sweep filter's dropped pairs are re-checked on the CPU (BSPWALK_DROP_AUDIT)" : "no dropped-pair re-check" );
 		st.path = s_bVisSim ? "gpusim" : s_bVisGpu ? "gpu" : canaryFailed ? "cpu-fallback" : "cpu";
 		st.rayUnit = s_bVisGpu ? "segments_launched" : "pairs_tested";
 		for ( int t = 0; t <= MAX_TOOL_THREADS; t++ )
@@ -10729,6 +11184,14 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 		if ( st.sweepListed || st.sweepDropped )
 			Msg( "vis: candidate sweep kernel: %lld clear pairs listed for the CPU re-check, %lld more dropped on the device as "
 				 "surely blocked by a one-way occluder (#141)\n", st.sweepListed, st.sweepDropped );
+		if ( s_AuditEvery )
+		{
+			Msg( "vis: BSPWALK_DROP_AUDIT (#176): %lld of the pairs the sweep filter dropped re-checked on the CPU (about one in %u, "
+				 "by hash), %lld free\n", s_AuditChecked.load(), s_AuditEvery, s_AuditFree.load() );
+			if ( s_AuditFree.load() )
+				Warning( "bspwalk: BSPWALK_DROP_AUDIT: %lld dropped pairs are free on the CPU: the sweep filter's proof is wrong "
+						 "(bw_sweepdir.h, #176)\n", s_AuditFree.load() );
+		}
 	}
 	Msg( "vis timings (s): face clusters %.4f (leaf-less faces %.4f), eye tiles %.3f, tier A %.3f, occluders %.3f, fan %.3f "
 		 "(GPU setup %.3f), mirror setup %.3f, face pass %.3f, total %.3f\n", st.tFaceClusters, st.tFaceBounds, st.tEyeTiles,
@@ -10746,7 +11209,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 	std::vector<DPlane>().swap( s_DirPlanes );
 	std::vector<unsigned char>().swap( s_DirDrawn );
 	std::vector<unsigned char>().swap( s_DirFanDrawn );
-	std::vector<unsigned char>().swap( s_DirSure );
+	SweepDirTablesRelease();
 	std::vector<int>().swap( s_DirOfs );
 	std::vector<int>().swap( s_DirSrc );
 	std::vector<double>().swap( s_DirMargin );

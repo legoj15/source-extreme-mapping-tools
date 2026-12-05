@@ -1669,6 +1669,15 @@ static void TestVis()
 //      (which the real rule does not block), and the bounds of the cosine, the eye distance and
 //      the depth. Near the origin, near 16384u, and turned 0.3 rad about z; the planes are float,
 //      as a BSP's (normals not of unit length off the axes).
+//      #176, per cell: +y of the first box and +x (the sheet) and +z of the second (a block resting
+//      on it) must be sure in part (cells of 0.98u here). The sheet's edges lie 0.0122u inside a
+//      cell boundary (between SWEEPDIR_GROW and 1/64u from it): no entry within 1/64u of the sheet
+//      may be sure, which fails when the covered test's cell planes are not moved out. The block's
+//      +x edge lies 0.1u inside a cell boundary: no entry within 0.5u of it may be sure, and shallow
+//      pairs from over the block entering there (probe in the block: not blocked by the real rule)
+//      fail when the probe region's cell planes are not moved out. An entry 0.5e-6u inside a sure
+//      cell of a hand-made tree must not be sure (BW_SWEEPDIR_EPS), 2e-6u inside must. DirBlocked's
+//      fast path (BwSweepDirSure first) must answer as the real rule on every random pair.
 //-----------------------------------------------------------------------------
 struct SweepDirTestBox
 {
@@ -1681,7 +1690,7 @@ static void TestSweepDir()
 {
 	Msg( "(i2) visibility: the candidate sweep's one-way filter (#141) against the real rule\n" );
 	// the lump entries this test writes, put back at the end (the selftest runs without a map)
-	const int NB = 6, NP = NB * 6 + 1;
+	const int NB = 7, NP = NB * 6 + 1;
 	std::vector<dplane_t> keepPlanes( dplanes, dplanes + NP );
 	std::vector<dbrush_t> keepBrushes( dbrushes, dbrushes + NB );
 	std::vector<dbrushside_t> keepSides( dbrushsides, dbrushsides + NB * 6 );
@@ -1700,6 +1709,10 @@ static void TestSweepDir()
 	{
 		const dvec3 c = at == 1 ? dvec3( 15000.5, -14000.25, 9000.125 ) : at == 2 ? dvec3( -6100.75, 5200.5, 300.25 ) : dvec3( 100, -50, 20 );
 		const dvec3 h( 64, 32, 48 );
+		// #176: the second box's cells are 62.752u / 64 = 0.9805u (the entry points' bounds,
+		// +-31.375u, with 1e-3u of room); boundaries at -31.376 + 0.9805 k along +x's y and z, and at
+		// 368.624 + 0.9805 k along +z's x
+		const double SHEET_E = 15.688 - 0.0122, BLOCK_E = 399.9;
 		const char *where = at == 1 ? "near 16384u" : at == 2 ? "turned 0.3 rad about z" : "near the origin";
 		const double ang = at == 2 ? 0.3 : 0.0;
 		const dvec3 axes[3] = { dvec3( (float)cos( ang ), (float)sin( ang ), 0 ), dvec3( (float)-sin( ang ), (float)cos( ang ), 0 ), dvec3( 0, 0, 1 ) };
@@ -1710,7 +1723,10 @@ static void TestSweepDir()
 			{ dvec3( h.x + 0.2, -h.y * 0.5, -h.z * 0.5 ), dvec3( h.x + 0.6, h.y * 0.5, 0 ), CONTENTS_SOLID, 0 },		// the slab
 			{ dvec3( -h.x * 0.5, h.y, -h.z * 0.5 ), dvec3( h.x * 0.5, h.y + 4, h.z * 0.5 ), CONTENTS_SOLID | CONTENTS_WINDOW, 0 },	// the window
 			{ dvec3( 368, -32, -32 ), dvec3( 432, 32, 32 ), CONTENTS_SOLID, 1 << 5 },								// the second one-way box
-			{ dvec3( 432, -16, -16 ), dvec3( 432.004, 16, 16 ), CONTENTS_SOLID, 1 << 0 },							// the sheet on its +x side
+			// the sheet on its +x side: its edges 0.0122u inside the cell boundaries at +-15.688 (see above)
+			{ dvec3( 432, -SHEET_E, -SHEET_E ), dvec3( 432.004, SHEET_E, SHEET_E ), CONTENTS_SOLID, 1 << 0 },
+			// the block resting on its +z side: its +x edge 0.1u inside the cell boundary at x = 400
+			{ dvec3( 372, -20, 32 ), dvec3( BLOCK_E, 20, 40 ), CONTENTS_SOLID, 0 },
 		};
 		// the plane sgn * axes[a] . x = sgn * axes[a] . c + off, float as a BSP's
 		auto setPlane = [&]( int i, int a, double sgn, double off ) {
@@ -1762,23 +1778,28 @@ static void TestSweepDir()
 		std::vector<int> oneWay( 1, 0 );
 		oneWay.push_back( 4 );
 		const bool built = BwVis_SweepDirTestBegin( all, oneWay, dir );
-		const bool six = dir.ofs.size() == 3 && dir.ofs[1] == 6 && dir.ofs[2] == 12;
+		const bool six = dir.ofs.size() == 3 && dir.ofs[1] == 6 && dir.ofs[2] == 12 && dir.sure.size() == 12 && dir.cellOfs.size() == 12;
 		int sureSide[2][6] = { { -1, -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1, -1 } };
+		int planeOf[2][6] = { { -1, -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1, -1 } };
 		for ( unsigned int q = 0; six && q < 12; q++ )
 		{
 			const dvec3 n( dir.planes[4 * q], dir.planes[4 * q + 1], dir.planes[4 * q + 2] );
 			for ( int k = 0; k < 6; k++ )
 			{
 				if ( DDot( n, axes[k / 2] * ( ( k & 1 ) ? -1.0 : 1.0 ) ) > 0.999 )
+				{
 					sureSide[q / 6][k] = dir.sure[q];
+					planeOf[q / 6][k] = (int)q;
+				}
 			}
 		}
 		const int *s0 = sureSide[0], *s1 = sureSide[1];
-		Check( built && six && s0[0] == 1 && s0[1] == 0 && s0[2] == 0 && s0[3] == 1 && s0[4] == 0 && s0[5] == 0 && s1[0] == 0 && s1[1] == 1 &&
-				   s1[2] == 1 && s1[3] == 1 && s1[4] == 1 && s1[5] == 0,
-			   "%s: the host proves +x (clear but for the lid's overhang and the slab) and -y of the box sure, not -x (void), +y "
-			   "(window), +z (lid) or -z (nodraw): %d %d %d %d %d %d; of the second box every side but +x (the sheet) and -z: %d %d %d "
-			   "%d %d %d",
+		const int A = BW_SWEEPDIR_SURE_SIDE, P = BW_SWEEPDIR_SURE_CELLS;
+		Check( built && six && s0[0] == A && s0[1] == 0 && s0[2] == P && s0[3] == A && s0[4] == 0 && s0[5] == 0 && s1[0] == P && s1[1] == A &&
+				   s1[2] == A && s1[3] == A && s1[4] == P && s1[5] == 0,
+			   "%s: the host proves +x (clear but for the lid's overhang and the slab) and -y of the box sure (1), +y (window) in "
+			   "part (2), not -x (void), +z (lid) or -z (nodraw): %d %d %d %d %d %d; of the second box -x, +y and -y sure, +x (the "
+			   "sheet) and +z (the block) in part, not -z: %d %d %d %d %d %d",
 			   where, s0[0], s0[1], s0[2], s0[3], s0[4], s0[5], s1[0], s1[1], s1[2], s1[3], s1[4], s1[5] );
 		if ( !built || !six )
 		{
@@ -1788,7 +1809,7 @@ static void TestSweepDir()
 		// one-way occluder o (0: the box, 1: the second box)
 		auto isSure = [&]( const dvec3 &v, const dvec3 &p, int o ) {
 			return BwSweepDirSure( v.x, v.y, v.z, p.x, p.y, p.z, dir.planes.data() + 4 * dir.ofs[o], dir.sure.data() + dir.ofs[o],
-								   dir.ofs[o + 1] - dir.ofs[o] );
+								   dir.cellOfs.data() + dir.ofs[o], dir.cells.data(), dir.ofs[o + 1] - dir.ofs[o] );
 		};
 		// the CPU's verdict on the pair, the eye v the viewer
 		auto blocks = [&]( const dvec3 &v, const dvec3 &p, int o ) {
@@ -1799,8 +1820,9 @@ static void TestSweepDir()
 			seed = seed * 1664525u + 1013904223u;
 			return ( seed >> 8 ) * ( 1.0 / 16777216.0 );
 		};
-		// random pairs: eyes around a box, samples in and around it, each pair tried on both occluders
-		int nSure[2] = { 0, 0 }, nBad[2] = { 0, 0 };
+		// random pairs: eyes around a box, samples in and around it, each pair tried on both occluders;
+		// every fourth also through DirBlocked with and without its fast path
+		int nSure[2] = { 0, 0 }, nBad[2] = { 0, 0 }, fastTried = 0, fastDiff = 0;
 		for ( int i = 0; i < 500000; i++ )
 		{
 			const int around = i < 400000 ? 0 : 1;
@@ -1808,6 +1830,11 @@ static void TestSweepDir()
 			dvec3 v = W( o + dvec3( ( frand() - 0.5 ) * 8 * e.x, ( frand() - 0.5 ) * 8 * e.y, ( frand() - 0.5 ) * 8 * e.z ) );
 			const dvec3 p = W( o + dvec3( ( frand() - 0.5 ) * 3 * e.x, ( frand() - 0.5 ) * 3 * e.y, ( frand() - 0.5 ) * 3 * e.z ) );
 			v = dvec3( (float)v.x, (float)v.y, (float)v.z );	// an eye is a float sample
+			if ( ( i & 3 ) == 0 )
+			{
+				fastTried++;
+				fastDiff += BwVis_SweepDirTestBlocked( v, p, true ) != BwVis_SweepDirTestBlocked( v, p, false );
+			}
 			for ( int q = 0; q < 2; q++ )
 			{
 				if ( isSure( v, p, q ) )
@@ -1820,6 +1847,8 @@ static void TestSweepDir()
 		Check( nBad[0] == 0 && nBad[1] == 0 && nSure[0] > 10000 && nSure[1] > 10000, "%s: %d and %d random pairs called sure on the box "
 			   "and the second box, every one blocked by DirSegmentBlocks and DirBlocked (%d and %d are not)", where, nSure[0], nSure[1],
 			   nBad[0], nBad[1] );
+		Check( fastDiff == 0 && fastTried > 100000, "%s: DirBlocked with its fast path answers as without it on %d random pairs (%d differ)",
+			   where, fastTried, fastDiff );
 
 		// 'shoot' enters side k (box-local) at y with cosine cs, the lateral part along 'lat', from
 		// 'back' units away (the eye, float), ending 'deep' past y
@@ -1899,6 +1928,78 @@ static void TestSweepDir()
 		}
 		Check( sheetSure == 0 && sheetBlocked == 0, "%s: 2000 pairs entering the second box through the sheet: none blocked by the "
 			   "real rule (%d are), none sure (%d are)", where, sheetBlocked, sheetSure );
+		// #176: the second box's +x in part. Entries within 1/64u outside the sheet's +y and -z edges
+		// (the covered test's margin), at any slope: none sure. Entries 2u and more out: some sure,
+		// every one blocked.
+		int marginSure = 0, farSure = 0, farBad = 0;
+		for ( int i = 0; i < 4000; i++ )
+		{
+			const double a = 6.283185307179586 * frand();
+			const double d = ( 1.0 / 64.0 ) * frand();
+			const double t = ( frand() - 0.5 ) * 2 * ( SHEET_E - 1 );
+			const double cs = 0.1 + 0.9 * frand(), back = 10 + 50 * frand();
+			dvec3 v, p;
+			shoot( 0, ( i & 1 ) ? dvec3( 432, SHEET_E + d, t ) : dvec3( 432, t, -SHEET_E - d ), dvec3( 0, cos( a ), sin( a ) ), cs, back, 20, v, p );
+			marginSure += isSure( v, p, 1 );
+			const double f = SHEET_E + 2 + ( 31 - SHEET_E - 2 ) * frand();
+			shoot( 0, ( i & 1 ) ? dvec3( 432, f, t ) : dvec3( 432, t, -f ), dvec3( 0, cos( a ), sin( a ) ), cs, back, 20, v, p );
+			if ( isSure( v, p, 1 ) )
+				farSure++, farBad += !blocks( v, p, 1 );
+		}
+		Check( marginSure == 0 && farSure > 1000 && farBad == 0, "%s: the second box's +x in part: of 4000 pairs entering within 1/64u "
+			   "outside the sheet none sure (%d are); of 4000 entering 2u and more out %d sure, every one blocked (%d are not)", where,
+			   marginSure, farSure, farBad );
+		// #176: the second box's +z in part. Shallow pairs from over the block (cosine just over
+		// BW_SWEEPDIR_MIN_COS .. 0.3, heading +x) entering 0.1 .. 0.45u past its +x edge: for many the
+		// probe lands in the block (the real rule does not block them); none may be sure. Entries 1.5u
+		// and more past it: some sure, every one blocked.
+		int probeSure = 0, probeOpen = 0, blockFar = 0, blockBad = 0;
+		for ( int i = 0; i < 4000; i++ )
+		{
+			const double d = 0.1 + 0.35 * frand();
+			const double cs = BW_SWEEPDIR_MIN_COS * 1.05 + ( 0.3 - BW_SWEEPDIR_MIN_COS * 1.05 ) * frand();
+			const double yy = ( frand() - 0.5 ) * 36;
+			dvec3 v, p;
+			shoot( 4, dvec3( BLOCK_E + d, yy, 32 ), dvec3( 1, 0, 0 ), cs, 10 + 50 * frand(), 20, v, p );
+			probeSure += isSure( v, p, 1 );
+			probeOpen += !blocks( v, p, 1 );
+			const double a = 6.283185307179586 * frand();
+			shoot( 4, dvec3( BLOCK_E + 1.5 + ( 431 - BLOCK_E - 1.5 ) * frand(), ( frand() - 0.5 ) * 60, 32 ), dvec3( cos( a ), sin( a ), 0 ),
+				   0.1 + 0.9 * frand(), 10 + 50 * frand(), 20, v, p );
+			if ( isSure( v, p, 1 ) )
+				blockFar++, blockBad += !blocks( v, p, 1 );
+		}
+		Check( probeSure == 0 && probeOpen > 500 && blockFar > 1000 && blockBad == 0, "%s: the second box's +z in part: of 4000 shallow "
+			   "pairs entering 0.1 .. 0.45u past the block %d not blocked by the real rule, none sure (%d are); of 4000 entering 1.5u and "
+			   "more past it %d sure, every one blocked (%d are not)", where, probeOpen, probeSure, blockFar, blockBad );
+		// #176: BW_SWEEPDIR_EPS on the cells: +x of the box through a hand-made tree, two cells cut along
+		// U just below the entry point, the upper one sure
+		{
+			dvec3 v, p;
+			shoot( 0, dvec3( h.x, 0, 0 ), latZ, 0.8, 20, 20, v, p );
+			const int kx = planeOf[0][0];
+			const double *pl = &dir.planes[4 * kx];
+			const dvec3 d = p - v;
+			const double tE = ( pl[3] + BW_SWEEPDIR_SHRINK - ( pl[0] * v.x + pl[1] * v.y + pl[2] * v.z ) ) / ( pl[0] * d.x + pl[1] * d.y + pl[2] * d.z );
+			const dvec3 y( v.x + d.x * tE, v.y + d.y * tE, v.z + d.z * tE );	// the entry as BwSweepDirSure has it
+			const dvec3 U = axes[2], V = axes[1] * -1.0;
+			const double a0 = U.x * y.x + U.y * y.y + U.z * y.z, b0 = V.x * y.x + V.y * y.y + V.z * y.z;
+			auto throughCut = [&]( double below ) {
+				BwSweepOneWay cut = dir;
+				const double s = a0 - below;
+				const double t[24] = { U.x, U.y, U.z, V.x, V.y, V.z, a0 - 10, a0 + 10, b0 - 10, b0 + 10, 2, 1,
+									   a0 - 10, s, b0 - 10, b0 + 10, 0, 0, s, a0 + 10, b0 - 10, b0 + 10, 0, 1 };
+				cut.sure[kx] = BW_SWEEPDIR_SURE_CELLS;
+				cut.cellOfs[kx] = (unsigned int)cut.cells.size();
+				cut.cells.insert( cut.cells.end(), t, t + 24 );
+				return BwSweepDirSure( v.x, v.y, v.z, p.x, p.y, p.z, cut.planes.data() + 4 * cut.ofs[0], cut.sure.data() + cut.ofs[0],
+									   cut.cellOfs.data() + cut.ofs[0], cut.cells.data(), cut.ofs[1] - cut.ofs[0] );
+			};
+			const bool whole = kx >= 0 && isSure( v, p, 0 );
+			const bool inEps = kx >= 0 && !throughCut( 0.5e-6 ), past = kx >= 0 && throughCut( 2e-6 );
+			Check( whole && inEps && past, "%s: an entry of +x (sure as a whole: %d) 0.5e-6u inside a hand-made sure cell is not sure "
+				   "(%d), 2e-6u inside is (%d)", where, (int)whole, (int)inEps, (int)past );
+		}
 		// the bounds, at the centre of +x and of -y
 		const dvec3 side0( h.x, 0, 0 );
 		dvec3 v, p;

@@ -165,6 +165,15 @@ extern "C" __global__ void __raygen__sweep()
 		if ( sure )
 		{
 			atomicAdd( params.sweepDropped, 1ull );
+			// #176, BSPWALK_DEBUG: a sample of the dropped pairs goes to the list too, marked, for the CPU
+			// to re-check (a piece's eyes x rays stay under the cap, so it fits)
+			const unsigned long long pair = (unsigned long long)i * params.sweepRays + r;
+			if ( params.sweepAudit && Mix64( params.sweepKey ^ pair ) % params.sweepAudit == 0 )
+			{
+				const unsigned int slot = atomicAdd( params.sweepOutCount, 1u );
+				if ( slot < params.sweepOutCap )
+					params.sweepOut[slot] = pair | BW_SWEEP_AUDIT_BIT;
+			}
 			return;
 		}
 	}
@@ -188,7 +197,8 @@ extern "C" __global__ void __anyhit__sweepdir()
 	const unsigned int ob = params.sweepDirPrim[optixGetPrimitiveIndex()];
 	const unsigned int a = params.sweepDirOfs[ob], b = params.sweepDirOfs[ob + 1];
 	if ( BwSweepDirSure( (double)params.eyes[e3], (double)params.eyes[e3 + 1], (double)params.eyes[e3 + 2], s[0], s[1], s[2],
-						 params.sweepDirPlanes + 4 * a, params.sweepDirSure + a, b - a ) )
+						 params.sweepDirPlanes + 4 * a, params.sweepDirSure + a, params.sweepDirCellOfs + a, params.sweepDirCells,
+						 b - a ) )
 	{
 		optixSetPayload_0( 1u );
 		optixTerminateRay();
