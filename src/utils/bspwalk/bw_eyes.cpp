@@ -44,6 +44,13 @@ static const double EYE_TOUCH = 1e-6;
 static const double EYE_SPLIT_EPS = 1e-4;
 static const double EYE_PI = 3.14159265358979323846;
 
+// #160 item 4: how many dropped bounding planes EyePolyFromPlanes put back (a plane
+// whose own winding was degenerate but that bounds the vertex hull) and how often the
+// callers' sliver backstops fired (EyePolyClipWithin refusals, FeetColumn re-bounds
+// and drops). Those paths run on the piece pass's worker threads, so these are
+// atomics (relaxed: counts only), reset and printed per eye volume built.
+static std::atomic<long long> s_EyePolyKept, s_EyeClipRefused, s_EyeFeetRebound, s_EyeFeetDropped;
+
 const char *EyeSourceName( int source )
 {
 	static const char *s_Names[EYESRC_COUNT] = { "node", "water", "ladder", "arc", "ride", "teleport", "cubemap",
@@ -73,11 +80,81 @@ static void AddWelded( std::vector<dvec3> &verts, const dvec3 &v )
 	verts.push_back( v );
 }
 
+// A plane whose own winding came back degenerate is dropped by EyePolyFromPlanes even
+// when it bounds the piece's vertex hull, and without it the plane set can describe a
+// larger shape than the vertices, so a later clip of the piece (EyePolyClip rebuilds
+// from the planes alone) runs out far past them (#137: 44,000u; #187: 4,300u). A
+// dropped plane that some welded vertex lies on (within EYE_WELD) and that holds every
+// vertex on its inner side supports the hull, so it is one of its bounds: it goes back
+// into 'kept' unless a plane already there is its twin. Keeping an input plane is
+// always safe (the piece is the intersection of the input planes); it only takes the
+// described shape back toward that intersection, whose corners the vertices are, and
+// keeping one that was not needed costs a plane, nothing else.
+// Twins are judged where it matters, at the vertices: the same facing (the cosine
+// between the normals over 1 - 1e-9; the planes come from the BSP with normals a little
+// off unit length, so the dot is divided by both lengths, and so are the distances) and
+// the two planes within EYE_CHOP_EPS of each other at every vertex. Raw plane distances are not comparable between normals of different lengths
+// (hence the division) nor between directions up to 4.5e-5 radians apart (hence the
+// vertices), and a twin that is looser than the dropped plane must not stand in for it:
+// of two twins the tighter (the one whose largest vertex distance is greater) is the
+// one that stays, so candidates go tightest first and a candidate is passed over only
+// for a twin at least as tight. Returns how many planes it added.
+// This closes the sets whose bound was dropped in this call, not every loose set: a
+// bound that an earlier call of a clip chain dropped is no longer among the planes, and
+// the callers' backstops (EyePolyClipWithin's box check, FeetColumn's re-bound) still
+// catch the runaway clip of such a set.
+static int KeepSupportingPlanes( const std::vector<DPlane> &dropped, const std::vector<dvec3> &verts, std::vector<DPlane> &kept )
+{
+	std::vector<std::pair<double, size_t> > support;	// largest vertex distance over the normal's length, index in 'dropped'
+	for ( size_t k = 0; k < dropped.size(); k++ )
+	{
+		const DPlane &p = dropped[k];
+		double gap = -1e300;
+		for ( size_t v = 0; v < verts.size() && gap <= EYE_WELD; v++ )
+			gap = MAX( gap, DDot( p.n, verts[v] ) - p.d );
+		const double lp = DLength( p.n );
+		if ( gap <= EYE_WELD && gap >= -EYE_WELD && lp > 1e-12 )
+			support.push_back( std::make_pair( gap / lp, k ) );
+	}
+	if ( support.size() > 1 )
+		std::stable_sort( support.begin(), support.end(),
+						  []( const std::pair<double, size_t> &a, const std::pair<double, size_t> &b ) { return a.first > b.first; } );
+	int added = 0;
+	for ( size_t s = 0; s < support.size(); s++ )
+	{
+		const DPlane &p = dropped[support[s].second];
+		const double lp = DLength( p.n );
+		const double gap = support[s].first;
+		bool twin = false;
+		for ( size_t q = 0; q < kept.size() && !twin; q++ )
+		{
+			const double lq = DLength( kept[q].n );
+			if ( DDot( p.n, kept[q].n ) <= ( 1.0 - 1e-9 ) * lp * lq )
+				continue;
+			bool close = true;
+			double qgap = -1e300;
+			for ( size_t v = 0; v < verts.size() && close; v++ )
+			{
+				const double dp = ( DDot( p.n, verts[v] ) - p.d ) / lp, dq = ( DDot( kept[q].n, verts[v] ) - kept[q].d ) / lq;
+				close = fabs( dp - dq ) <= EYE_CHOP_EPS;
+				qgap = MAX( qgap, dq );
+			}
+			twin = close && gap <= qgap;
+		}
+		if ( !twin )
+		{
+			kept.push_back( p );
+			added++;
+		}
+	}
+	return added;
+}
+
 bool EyePolyFromPlanes( std::vector<DPlane> &planes, EyePiece &out )
 {
 	out.kind = EYE_POLY;
 	out.verts.clear();
-	std::vector<DPlane> kept;
+	std::vector<DPlane> kept, degenerate;
 	kept.reserve( planes.size() );
 	DWinding w;
 	int n = (int)planes.size();
@@ -108,7 +185,12 @@ bool EyePolyFromPlanes( std::vector<DPlane> &planes, EyePiece &out )
 		// a plane that bounds anything stays, however small its face: dropping
 		// the sides of a sliver would leave an unbounded slab
 		if ( w.size() < 3 )
+		{
+			// its own face winding is degenerate; it may still bound the vertex
+			// hull (a sliver's side), which KeepSupportingPlanes decides below
+			degenerate.push_back( planes[i] );
 			continue;
+		}
 		kept.push_back( planes[i] );
 		faces += DWindingArea( w ) >= 1e-9;
 		for ( size_t k = 0; k < w.size(); k++ )
@@ -125,6 +207,13 @@ bool EyePolyFromPlanes( std::vector<DPlane> &planes, EyePiece &out )
 		out.planes.clear();
 		return false;
 	}
+	// each winding above was chopped by every input plane, so the vertices lie inside
+	// them (but for a split point the chop moved off its own face, #198); the planes of dropped windings that the vertices agree with within EYE_WELD
+	// go back in (KeepSupportingPlanes). Other loose sets are left to the callers'
+	// backstops (EyePolyClipWithin, FeetColumn). Counted per call, speculative calls too.
+	const int nKept = KeepSupportingPlanes( degenerate, out.verts, kept );
+	if ( nKept )
+		s_EyePolyKept.fetch_add( nKept, std::memory_order_relaxed );
 	out.planes.swap( kept );
 	return true;
 }
@@ -169,7 +258,10 @@ bool EyePolyClipWithin( const EyePiece &in, const dvec3 &n, double d, EyePiece &
 	for ( int a = 0; a < 3; a++ )
 	{
 		if ( out.mins[a] < in.mins[a] - tol || out.maxs[a] > in.maxs[a] + tol )
+		{
+			s_EyeClipRefused.fetch_add( 1, std::memory_order_relaxed );
 			return false;
+		}
 	}
 	return true;
 }
@@ -363,11 +455,15 @@ int FeetColumn( const DWinding &poly, const DPlane &plane, double rise,
 		{
 			if ( !InsideBox( next[p], prism, PRISM_BOX_TOL ) )
 			{
+				s_EyeFeetRebound.fetch_add( 1, std::memory_order_relaxed );
 				both = next[p].planes;
 				both.insert( both.end(), prism.planes.begin(), prism.planes.end() );
 				EyePiece bounded;
 				if ( !EyePolyFromPlanes( both, bounded ) || !InsideBox( bounded, prism, PRISM_BOX_TOL ) )
+				{
+					s_EyeFeetDropped.fetch_add( 1, std::memory_order_relaxed );
 					continue;
+				}
 				bounded.source = next[p].source;
 				next[p] = bounded;
 			}
@@ -4791,6 +4887,10 @@ void BuildEyeVolume( const CollisionWorld &world, const PlayerProfile &profile, 
 	s_pEyeGraph = &graph;
 	s_pEyeOpts = &opts;
 	s_pEyeVol = &eyes;
+	s_EyePolyKept.store( 0, std::memory_order_relaxed );
+	s_EyeClipRefused.store( 0, std::memory_order_relaxed );
+	s_EyeFeetRebound.store( 0, std::memory_order_relaxed );
+	s_EyeFeetDropped.store( 0, std::memory_order_relaxed );
 	s_EyeCrouchObs.Build( world, world.crouch );
 	// a standing eye is a crouch eye of the crouch column only while
 	// eye_stand - eye_crouch <= stand_height - crouch_height (NodeEyesOne);
@@ -5369,9 +5469,23 @@ void BuildEyeVolume( const CollisionWorld &world, const PlayerProfile &profile, 
 	Msg( "eyes:" );
 	for ( int s = 0; s < EYESRC_COUNT; s++ )
 		Msg( " %s %d", EyeSourceName( s ), eyes.pieces[s] );
-	Msg( " pieces%s; %d of %d clusters; %d viewpoints; samples at %gu, made per tile on demand; %.2f s\n",
+	// the dropped planes put back and the sliver backstop counts (#160 item 4), only when
+	// one fired: a run none fired in prints the line exactly as it did before
+	const long long nKept = s_EyePolyKept.load( std::memory_order_relaxed );
+	const long long nRefused = s_EyeClipRefused.load( std::memory_order_relaxed );
+	const long long nRebound = s_EyeFeetRebound.load( std::memory_order_relaxed );
+	const long long nFeetDropped = s_EyeFeetDropped.load( std::memory_order_relaxed );
+	char slivers[256];
+	if ( nKept || nRefused || nRebound || nFeetDropped )
+		Q_snprintf( slivers, sizeof( slivers ),
+					"; %lld dropped bounding plane(s) kept, %lld clip part(s) refused, %lld feet piece(s) re-bound, %lld of "
+					"them dropped",
+					nKept, nRefused, nRebound, nFeetDropped );
+	else
+		slivers[0] = 0;
+	Msg( " pieces%s; %d of %d clusters; %d viewpoints; samples at %gu, made per tile on demand; %.2f s%s\n",
 		 eyes.sky ? " (and each mapped into the 3D skybox)" : "", eyes.eyeClusters, nClusters, eyes.viewpoints, s_EyeSpacing,
-		 eyes.tBuild );
+		 eyes.tBuild, slivers );
 	Msg( "eyes: path chords %lld (%.0fu), %lld parts kept outside the poly pieces (%.0fu); shell %s (%d occluder solids for its "
 		 "keep rule, %.2f s); %d tiles, %lld cluster-tile pairs (%lld from the pieces alone; the lists take %.2f s), a %.0f MB "
 		 "cache (%.2f s)\n",

@@ -79,7 +79,12 @@ struct EyePiece
 };
 
 // A convex polyhedron from half-spaces (n . x <= d): its vertices and bounds.
-// Drops planes that bound nothing. False when the set is empty or flat.
+// Drops planes that bound nothing. A plane whose own face winding is degenerate is
+// still kept when it bounds the vertices' hull and no kept plane is its twin (#160 item 4), which keeps the set from
+// describing a larger shape than the vertices where that plane is the bound (a clip
+// of the piece, EyePolyClip, rebuilds from the planes alone); a bound an earlier call
+// dropped is not recovered, the callers' backstops catch that. False when the set is
+// empty or flat.
 bool EyePolyFromPlanes( std::vector<DPlane> &planes, EyePiece &out );
 // The convex hull of points as an EYE_POLY. False when the points are flat.
 bool EyePolyFromPoints( const std::vector<dvec3> &pts, EyePiece &out );

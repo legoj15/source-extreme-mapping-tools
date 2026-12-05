@@ -1082,6 +1082,54 @@ static bool PiecesPlaneConsistent( const std::vector<EyePiece> &pieces, double e
 	return true;
 }
 
+// #160 item 4, the other direction: no point that satisfies a piece's planes may lie
+// beyond its vertices' box. A clip of the piece (EyePolyClip) rebuilds from the planes
+// alone, so a plane set looser than the vertices -- a sliver's dropped side plane,
+// #137/#187 -- runs such a clip thousands of units past them. The corners of the region the
+// planes describe are found here by solving every three of them in double, with
+// nothing shared with EyePolyFromPlanes; a box of half size 1e6 is added so that a region
+// the planes leave open shows corners far out. Returns how far the farthest corner lies
+// beyond the box of the piece's vertices (0: none does).
+static double PlaneSetOvershoot( const EyePiece &p )
+{
+	std::vector<DPlane> P( p.planes );
+	for ( int a = 0; a < 3; a++ )
+	{
+		for ( int sgn = -1; sgn <= 1; sgn += 2 )
+		{
+			DPlane b;
+			b.n = dvec3( 0, 0, 0 );
+			b.n[a] = sgn;
+			b.d = 1e6;
+			P.push_back( b );
+		}
+	}
+	double worst = 0;
+	const size_t n = P.size();
+	for ( size_t i = 0; i < n; i++ )
+	{
+		for ( size_t j = i + 1; j < n; j++ )
+		{
+			for ( size_t k = j + 1; k < n; k++ )
+			{
+				const dvec3 bc = DCross( P[j].n, P[k].n );
+				const double det = DDot( P[i].n, bc );
+				if ( fabs( det ) < 1e-14 )
+					continue;
+				const dvec3 x = ( bc * P[i].d + DCross( P[k].n, P[i].n ) * P[j].d + DCross( P[i].n, P[j].n ) * P[k].d ) * ( 1.0 / det );
+				bool corner = true;
+				for ( size_t m = 0; m < n && corner; m++ )
+					corner = DDot( P[m].n, x ) - P[m].d <= 1e-7 + 1e-12 * DLength( x );
+				if ( !corner )
+					continue;
+				for ( int a = 0; a < 3; a++ )
+					worst = MAX( worst, MAX( x[a] - p.maxs[a], p.mins[a] - x[a] ) );
+			}
+		}
+	}
+	return worst;
+}
+
 // h7b/h7c: the leaves for the viewpoint-in-solid checks (BwVis_SolidEntryBlocks). The
 // occluder is the box 0..10 on every axis; ctx picks what else is solid:
 // 0: x < 0 (a solid slab touching the box's -x side)
@@ -1324,6 +1372,69 @@ static void TestVis()
 		const bool refused = !EyePolyClipWithin( sheet, dvec3( 0, 0, -1 ), -111.9999, sheetPart );
 		Check( refused, "the 6u sheet clipped at z 111.9999: the part %.2f..%.2fu in x is outside the piece's box (%.2f..%.2f), so it is refused",
 			   sheetPart.mins.x, sheetPart.maxs.x, sheet.mins.x, sheet.maxs.x );
+	}
+
+	// h5e (#160 item 4): a piece whose bounding plane is lost with its winding.
+	// The half-space x >= 0 (given twice, as two obstacle faces in one plane
+	// arrive) bounds the piece; a third plane sits 1e-4 behind it, tilted 1e-9 in
+	// y. The chop by that plane puts a split point of the x >= 0 winding at
+	// x -1e-4 (DChopWindingInPlace sets the coordinate to the plane distance for
+	// a normal component of exactly 1, #198), the other copy of x >= 0 then
+	// clears the winding, so EyePolyFromPlanes dropped both copies and handed back a
+	// plane set whose only -x bound was the slanted side: a rebuild from the
+	// planes alone (what EyePolyClip does) reached x -11.67 with every vertex at
+	// x >= 0 (#137: 44,000u, #187: 4,300u on maps). The returned planes must hold
+	// the region inside the vertices' box, and still hold a point of the input
+	// region. This case rests on the #198 chop behaviour; h5f does not.
+	{
+		static const double h5e[8][4] = { { -1, 0, 0, 0 },	   { -1, 1e-9, 0, 0.0001 }, { -0.6, 0.8, 0, 7 }, { 1, 0, 0, 100 },
+										  { -1, 0, 0, 0 },	   { 0, -1, 0, 0 },			{ 0, 0, 1, 100 },	 { 0, 0, -1, 0 } };
+		std::vector<DPlane> planes;
+		for ( int k = 0; k < 8; k++ )
+		{
+			DPlane pl;
+			pl.n = dvec3( h5e[k][0], h5e[k][1], h5e[k][2] );
+			pl.d = h5e[k][3];
+			planes.push_back( pl );
+		}
+		EyePiece lost;
+		ok = EyePolyFromPlanes( planes, lost );
+		const double over = ok ? PlaneSetOvershoot( lost ) : 1e300;
+		bool in = ok;
+		for ( size_t k = 0; in && k < lost.planes.size(); k++ )
+			in = DDot( lost.planes[k].n, dvec3( 50, 40, 50 ) ) <= lost.planes[k].d;
+		Check( ok && in && PiecesPlaneConsistent( std::vector<EyePiece>( 1, lost ) ) && over <= 1e-6,
+			   "a bound lost with its winding: no corner of the returned planes lies beyond the vertices' box (%.3g beyond, %d planes), "
+			   "the input region's point (50, 40, 50) is inside them (%d)", over, (int)lost.planes.size(), (int)in );
+	}
+	// h5f (#160 item 4): the same loss with axial planes only, from coincident and nearly
+	// coincident faces whose offsets differ by exactly the chop's epsilon (1e-9): y <= -1e-4 and y <= 1e-4 (twice),
+	// z >= 0, z >= -1e-9 and z >= 1e-9 inside a 200u box. The tightest of those, z >= 1e-9,
+	// must be the one that stays: (0, -50, 0) is outside the piece.
+	{
+		static const double h5f[14][4] = { { 0, 1, 0, 0.0001 }, { 0, 0, -1, 1e-9 }, { 0, 0, -1, 0 },  { 0, 1, 0, 0.0001 }, { -1, 0, 0, 100 },
+										   { 0, 0, -1, -1e-9 }, { 0, 1, 0, -0.0001 }, { 0, 1, 0, 100 }, { -1, 0, 0, 100 },  { 1, 0, 0, 100 },
+										   { 0, -1, 0, 100 },   { 0, 1, 0, 100 },		 { 0, 0, -1, 100 }, { 0, 0, 1, 100 } };
+		std::vector<DPlane> planes;
+		for ( int k = 0; k < 14; k++ )
+		{
+			DPlane pl;
+			pl.n = dvec3( h5f[k][0], h5f[k][1], h5f[k][2] );
+			pl.d = h5f[k][3];
+			planes.push_back( pl );
+		}
+		EyePiece lost;
+		ok = EyePolyFromPlanes( planes, lost );
+		const double over = ok ? PlaneSetOvershoot( lost ) : 1e300;
+		bool in = ok;
+		for ( size_t k = 0; in && k < lost.planes.size(); k++ )
+			in = DDot( lost.planes[k].n, dvec3( 0, -50, 50 ) ) <= lost.planes[k].d;
+		bool below = false;
+		for ( size_t k = 0; ok && !below && k < lost.planes.size(); k++ )
+			below = DDot( lost.planes[k].n, dvec3( 0, -50, 0 ) ) > lost.planes[k].d;
+		Check( ok && in && below && PiecesPlaneConsistent( std::vector<EyePiece>( 1, lost ) ) && over <= 1e-6, "a bound lost among coincident axial planes: no corner of the returned planes lies beyond the "
+			   "vertices' box (%.3g beyond, %d planes), the input region's point (0, -50, 50) is inside them (%d), (0, -50, 0) outside (%d)", over,
+			   (int)lost.planes.size(), (int)in, (int)below );
 	}
 
 	// h5c: the same through FeetColumn: two slabs with flush undersides at z 40
