@@ -124,7 +124,8 @@ def strip_hints(text):
     still split like one. Solids under a `hidden` block are not compiled and
     are left alone. A brush entity that loses all its solids is dropped with
     them ("entities"), so no empty brush entity reaches VBSP. Same tokenizer
-    and refusals as strip_visclusters.
+    and quote refusal as strip_visclusters; unlike it, this also refuses an
+    unmatched brace and a block still open at the end of the file.
     """
     if text.count('"') % 2:
         raise ValueError("the VMF has an odd number of quote characters (one is not closed)")
