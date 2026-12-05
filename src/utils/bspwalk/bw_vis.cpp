@@ -5522,12 +5522,13 @@ struct FaceThread
 	std::vector<int> confirm;			// ConfirmPairs: the samples that can take part (ConfirmSamples)
 	std::vector<int> order;				// ... the confirmation order over them (BwVis_ConfirmOrder: places in confirm)
 	size_t orderFirst = 0;				// ... and the length of its first part
+	bool checkOff = false;				// -vischeck: GpuAnyFree traces as without it (the confirmation past its first part)
 	int trace = -1;						// -traceface: the face being traced, else -1
 	const char *phase = "";				// -traceface: the step TestPair runs for (tiles, confirm, sweep)
 	bool cpuReplay = false;				// -traceface: TestPair traces on the CPU, for the log only (#85)
 	// #149: the search for a player eye. TestPair passes over the eyes in cubeIds (sorted: the
 	// env_cubemap samples among the list's eyes), so the search makes exactly the pairs the all-eye
-	// search makes less the cubemap eyes' (the bins and the confirmation hash pick eyes by place, not by
+	// search makes less the cubemap eyes' (the bins and the confirmation order pick eyes by place, not by
 	// result): it finds a clear pair whenever the all-eye search's first clear pair was a player's,
 	// and goes on past one that was a cubemap's. Only the ray counters count its work.
 	bool playerPass = false;
@@ -5784,9 +5785,11 @@ static bool DirFreeGroups( int iThread, FaceThread &t, int per )
 // GPU: is some path of t.arcs (groups of 'per' consecutive segments, all of a
 // group clear) free? With -vischeck the CPU traces the same segments in double,
 // the answer follows it, and the disagreements are counted and, beyond float
-// rounding, reported.
+// rounding, reported; not for a queue of the confirmation past its first part
+// (t.checkOff, ConfirmPairs), which is traced as without -vischeck.
 static bool GpuAnyFree( int iThread, FaceThread &t, int per )
 {
+	const bool check = s_bVisCheck && !t.checkOff;
 	size_t n = t.arcs.size();
 	bool launched = false;
 	if ( !s_bVisSim && !s_bVisGpuOff.load( std::memory_order_relaxed ) )
@@ -5824,9 +5827,9 @@ static bool GpuAnyFree( int iThread, FaceThread &t, int per )
 	// one-way occluders and the real brushes at their margin (#134), on the CPU
 	// (ClearRecheckBlocked; viewer at each segment's end, as SegmentBlocked)
 	bool gpuFree = false, cpuFree = false;
-	if ( !s_bVisCheck && HasClearRecheck() )
+	if ( !check && HasClearRecheck() )
 		return DirFreeGroups( iThread, t, per );
-	for ( size_t g = 0; g + per <= n && !( gpuFree && !s_bVisCheck ); g += per )
+	for ( size_t g = 0; g + per <= n && !( gpuFree && !check ); g += per )
 	{
 		bool f = true;
 		for ( int k = 0; k < per; k++ )
@@ -5835,7 +5838,7 @@ static bool GpuAnyFree( int iThread, FaceThread &t, int per )
 			f = !ClearRecheckBlocked( t.segs[g + k].a, t.segs[g + k].b );
 		gpuFree = gpuFree || f;
 	}
-	if ( !s_bVisCheck )
+	if ( !check )
 		return gpuFree;
 	for ( size_t g = 0; g + per <= n; g += per )
 	{
@@ -6151,14 +6154,20 @@ static void ConfirmSamples( FaceThread &t, int mirror )
 // pairs go in the confirmation order (BwVis_ConfirmEach: the first
 // VIS_CONFIRM_FIRST samples with every eye, then the rest), which decides only
 // where a seen face stops. True at the first clear ray.
-static bool ConfirmPairs( int iThread, FaceThread &t, int mirror, int fi )
+// -vischeck compares the two paths on the first part only (the volume the confirmation had before
+// #196: every pair past it would have it trace the whole confirmation on the CPU as well, as slow as
+// -cpuvis); the rest is traced as without -vischeck (t.checkOff). 'firstOnly' (SweepChunk with
+// -vischeck, whose kernel takes the rest): the first part alone, its pairs added to *pTraced and not
+// counted here.
+static bool ConfirmPairs( int iThread, FaceThread &t, int mirror, int fi, bool firstOnly = false, long long *pTraced = NULL )
 {
 	const VisFace *pR = mirror >= 0 ? &s_MirrorFace[mirror] : NULL;
-	const size_t nS = t.confirm.size();
-	if ( nS == 0 || t.pts.empty() )
+	const size_t nAll = t.confirm.size();
+	if ( nAll == 0 || t.pts.empty() )
 		return false;
-	if ( t.order.size() != nS )
-		Error( "bspwalk: the confirmation order has %d samples, the confirmation %d\n", (int)t.order.size(), (int)nS );
+	if ( t.order.size() != nAll )
+		Error( "bspwalk: the confirmation order has %d samples, the confirmation %d\n", (int)t.order.size(), (int)nAll );
+	const size_t nS = firstOnly ? t.orderFirst : nAll;	// the walk's places: [0, orderFirst) is its first part either way
 	// early exits between flushes; GpuAnyFree slices each flush to VIS_GPU_BATCH
 	const size_t FLUSH = 1 << 18;
 	if ( pR )
@@ -6176,12 +6185,20 @@ static bool ConfirmPairs( int iThread, FaceThread &t, int mirror, int fi )
 			// a pair's segments are queued in one call: a flush never splits one
 			return t.arcs.size() >= FLUSH && FlushPairs( iThread, t, pR != NULL );
 		},
-		// the end of a part: what is queued is traced before the next part's pairs
-		[&]() -> bool { return FlushPairs( iThread, t, pR != NULL ); } );
+		// the end of a part: what is queued is traced before the next part's pairs; -vischeck compares
+		// the first part's only
+		[&]() -> bool {
+			const bool any = FlushPairs( iThread, t, pR != NULL );
+			t.checkOff = true;
+			return any;
+		} );
+	t.checkOff = false;
 	t.arcs.clear();
 	t.segs.clear();
+	if ( pTraced )
+		*pTraced += traced;
 	// #196: every pair made and none clear: the pairs counted against every eye with every sample
-	if ( !seen && !t.cpuReplay )
+	if ( !seen && !t.cpuReplay && !firstOnly )
 		PairStatsAdd( fi, mirror, (long long)t.pts.size(), (long long)nS, traced );
 	return seen;
 }
@@ -8895,7 +8912,21 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 		// order, up to the first one seen, give the chunk's, however the chunk is cut.
 		bool ok = true, fallback = false, seen = false;
 		long long traced = 0;
-		for ( int part = 0; part < 2 && ok && !fallback && !seen; part++ )
+		int partFrom = 0;
+		if ( s_bVisCheck )
+		{
+			// -vischeck compares the two paths on the first part (ConfirmPairs, through the arc kernel and
+			// the CPU); the kernel takes the rest
+			t.pts.resize( n );
+			t.ids.assign( t.chunkId.begin(), t.chunkId.end() );
+			for ( size_t i = 0; i < n; i++ )
+				t.pts[i] = dvec3( t.chunkEye[i][0], t.chunkEye[i][1], t.chunkEye[i][2] );
+			s_Counters[iThread].sweepEyes += (long long)n;
+			if ( ConfirmPairs( iThread, t, -1, fi, true, &traced ) )
+				return true;
+			partFrom = 1;
+		}
+		for ( int part = partFrom; part < 2 && ok && !fallback && !seen; part++ )
 		{
 			const size_t j0 = part ? t.orderFirst : 0, j1 = part ? nS : t.orderFirst;
 			for ( size_t r0 = j0; r0 < j1 && ok && !fallback && !seen; r0 += SWEEP_LAUNCH_PAIRS )
@@ -8932,7 +8963,7 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 					traced += pairs;
 					s_Counters[iThread].rays[1] += pairs;
 					if ( part == 0 && r0 == j0 )
-						s_Counters[iThread].sweepEyes += (long long)cnt;	// each eye once per chunk
+						s_Counters[iThread].sweepEyes += (long long)cnt;	// each eye once per chunk (above with -vischeck)
 					s_Counters[iThread].sweepDropped += (long long)dropped;
 					LiveAdd( Live( iThread ).sweepPairs, pairs );
 					LiveAdd( Live( iThread ).sweepDropped, (long long)dropped );
@@ -9120,9 +9151,10 @@ static void RunSweep()
 		if ( atoll( env ) > 0 )
 			blockEyes = (size_t)atoll( env );
 	}
-	// the sweep kernel is the arc kernel's segments paired on the device: not with -vischeck or
-	// -visgpusim, which compare or simulate the arc kernel's segments
-	const bool kernel = s_bVisGpu && !s_bVisSim && !s_bVisCheck && !s_bVisGpuOff.load();
+	// the sweep kernel is the arc kernel's segments paired on the device: not with -visgpusim, which
+	// simulates the arc kernel's segments. With -vischeck it takes the confirmation past its first part,
+	// which -vischeck does not compare (#196); SweepChunk sends the first part through ConfirmPairs.
+	const bool kernel = s_bVisGpu && !s_bVisSim && !s_bVisGpuOff.load();
 	std::vector<int> tiles;
 	std::vector<double> host;
 	std::vector<int> order;
@@ -10813,11 +10845,11 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 			{
 				s_DirFast = !( fast && *fast && atoi( fast ) == 0 );
 				// the audit re-checks what the sweep kernel dropped: nothing to audit without it
-				s_AuditEvery = audit && atoi( audit ) > 0 && s_bVisGpu && !s_bVisSim && !s_bVisCheck ? (unsigned int)atoi( audit ) : 0;
+				s_AuditEvery = audit && atoi( audit ) > 0 && s_bVisGpu && !s_bVisSim ? (unsigned int)atoi( audit ) : 0;
 			}
 		}
 		if ( HasDirOccluders() )
-			SweepDirSetup( s_bVisGpu && !s_bVisSim && !s_bVisCheck );
+			SweepDirSetup( s_bVisGpu && !s_bVisSim );
 		if ( s_bVisGpu )
 		{
 			std::lock_guard<std::mutex> lock( s_GpuMutex );
