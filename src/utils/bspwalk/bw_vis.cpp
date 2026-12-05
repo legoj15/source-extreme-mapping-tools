@@ -4008,6 +4008,9 @@ static int SweepDirCellTest( int o, int k, int bi, const SweepDirCell *cell, int
 // BW_SWEEPDIR_SURE_CELLS when they pass for some cells of it (#176; 'tree' gets its cell tree in
 // bw_sweepdir.h's layout), else 0. *pTests: the cell tests run; *pCut: true when the
 // SWEEPDIR_CELL_TESTS budget left cells untested.
+// s_DirCutCells: off on a run without the sweep kernel (SweepDirSetup), where only the whole-side
+// proof is worth its cost: the host fast path then has the sides sure as a whole, as before #176.
+static bool s_DirCutCells = true;
 static int SweepDirSideSure( int o, int k, int bi, std::vector<double> &tree, int *pTests, bool *pCut )
 {
 	tree.clear();
@@ -4076,7 +4079,7 @@ static int SweepDirSideSure( int o, int k, int bi, std::vector<double> &tree, in
 			nodes[i].sure = anySure = true;
 			continue;
 		}
-		if ( r == SWEEPDIR_CELL_EMPTY || r == SWEEPDIR_CELL_DEAD )
+		if ( r == SWEEPDIR_CELL_EMPTY || r == SWEEPDIR_CELL_DEAD || !s_DirCutCells )
 			continue;
 		// cut it in two along each axis it spans more than SWEEPDIR_CELL_MIN of
 		const bool cu = b[1] - b[0] > SWEEPDIR_CELL_MIN, cv = b[3] - b[2] > SWEEPDIR_CELL_MIN;
@@ -4260,8 +4263,8 @@ static int SweepDirPack( BwSweepOneWay &dir )
 	return hulls;
 }
 
-// Works out the sure sides and cells (the host tables, which DirBlocked's fast path reads on every
-// path) and, for the sweep kernel ('upload'), uploads the filter (BwOptix_SweepOneWay): every
+// Works out the sure sides and, with the sweep kernel, the sure cells (the host tables, which
+// DirBlocked's fast path reads on every path) and, for the sweep kernel ('upload'), uploads the filter (BwOptix_SweepOneWay): every
 // occluder with a sure side or cell, its real hull a mesh on the device. Without it the kernel lists
 // every clear pair, as before.
 static void SweepDirSetup( bool upload )
@@ -4270,7 +4273,9 @@ static void SweepDirSetup( bool upload )
 		Error( "bspwalk: bw_sweepdir.h BW_SWEEPDIR_SHRINK differs from OCC_SHRINK\n" );
 	const double t0 = Plat_FloatTime();
 	SweepDirTally tally;
+	s_DirCutCells = upload;
 	SweepDirSureSides( &tally );
+	s_DirCutCells = true;
 	int hulls = 0;
 	bool up = false;
 	if ( upload )
@@ -4283,7 +4288,7 @@ static void SweepDirSetup( bool upload )
 	Msg( "vis: candidate sweep one-way filter (#141, #176): %d of %d drawn one-way occluder sides sure, %d more sure in part "
 		 "(%d sure cells, %d tree nodes, %lld cell tests, %d sides cut short at %d tests), %d occluders on the device%s (%.2f s)\n",
 		 tally.sides, tally.drawn, tally.cellSides, tally.cells, tally.nodes, tally.tests, tally.cut, SWEEPDIR_CELL_TESTS,
-		 up ? hulls : 0, ( hulls > 0 && upload && !up ) ? " (the upload failed: no filter)" : upload ? "" : " (no sweep kernel)",
+		 up ? hulls : 0, ( hulls > 0 && upload && !up ) ? " (the upload failed: no filter)" : upload ? "" : " (no sweep kernel: sides not cut into cells)",
 		 Plat_FloatTime() - t0 );
 }
 
@@ -8799,7 +8804,7 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 			// would not change). The one-way filter (SweepDirSetup) leaves out of the list, and out of
 			// 'clear', only pairs the re-check below surely blocks, and the answer is an OR over the
 			// pairs: the same with or without them, in any order.
-			if ( clear && HasClearRecheck() && overflow )
+			if ( HasClearRecheck() && overflow )
 			{
 				fallback = true;
 				break;
