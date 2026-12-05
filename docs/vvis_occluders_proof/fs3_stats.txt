@@ -1,0 +1,12 @@
+C:\Users\legoj\AppData\Local\Temp\claude\s\588920680145\scratchpad\d192\comp_stats2.py:162: DeprecationWarning: Arrays of 2-dimensional vectors are deprecated. Use arrays of 3-dimensional vectors instead. (deprecated in NumPy 2.0)
+  if np.sum(np.cross(np.roll(P, -1, 0) - P, np.roll(P, -2, 0) - np.roll(P, -1, 0))) < 0:
+eps_prt axial: 10382 portal-vertex/leaf-plane pairs within 1e-3 of the wall; outside by max 1.250e-07, >1e-9: 14, >1e-6: 0, >1e-4: 0
+eps_prt non-axial: 130 portal-vertex/leaf-plane pairs within 1e-3 of the wall; outside by max 4.704e-04, >1e-9: 86, >1e-6: 86, >1e-4: 72
+31656 face instances in 12341 components; single-face components 8768; faces in multi-face components 22888 (72.3%); area in multi-face components 91.8%; largest 597 faces
+  components of <= 1 faces: 8768  area share 8.2%
+  components of <= 2 faces: 10686  area share 15.3%
+  components of <= 4 faces: 11457  area share 24.5%
+  components of <= 8 faces: 12012  area share 35.9%
+  components of <= 16 faces: 12191  area share 46.4%
+  components of <= 64 faces: 12293  area share 67.1%
+single-leaf clusters: 9243 outline edges listed; 7581 lie on or outside a leaf wall (skipped by the cover test); of those within 0.02 of the wall plane (on it): axial 3512, non-axial 0; of those, within 0.02 of a portal of that leaf on that plane: axial 1130, non-axial 0
