@@ -48,6 +48,10 @@ to the device later (it is exact there); (b)'s form factors cannot.
   Creating them costs about 10 ms a slot.
 - `VRAD_VIS_SLOTS=N` (environment) allows at most N slots; 0 makes the rays on the host and traces them with
   `TraceBatch`, which is also the fallback when memory is short. The digest must not depend on it.
+- The slots' kernel stops at the first hit; `TraceBatch` finds the nearest and calls a hit at exactly the ray's end
+  visible. Only such a hit could tell them apart: none in the rays of d1_trainstation_02_hrcs, d2_coast_11 and
+  supersampling_indoors (counted once with a temporary counter).
+- A CUDA or OptiX failure on either path stops the compile.
 - A worker takes 32 patches of a cluster at a time. With whole clusters a map with a few heavy ones ended with most
   workers idle.
 

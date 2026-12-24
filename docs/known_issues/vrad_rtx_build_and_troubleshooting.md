@@ -32,11 +32,6 @@ Common issues encountered when compiling and testing the VRAD-RTX toolchain.
 - **Cause**: The number of records specified in `OptixBuildInputTriangleArray` does not match the size or layout of the Shader Binding Table (SBT) initialized on the host.
 - **Fix**: Ensure `numSbtRecords` precisely tracks the material hitgroups pushed onto the BVH builder.
 
-### Visibility Buffer Overflow (Heap Corruption)
-- **Symptom**: `CRITICAL ERROR: vrad_rtx.exe failed with exit code UNKNOWN (NULL)` at the end of execution during array teardown, usually following massive transfer counts.
-- **Cause**: The leaf-based visibility kernel returned more visible pairs than the `s_maxVisibilityPairs` allocated on the GPU. Writing past the end of the CUDA buffer causes hidden heap corruption that crashes during `cudaFree`.
-- **Fix**: Scale up `s_maxVisibilityPairs` in `raytrace_optix.cpp` based on the map density (currently safe at 100,000,000 pairs).
-
 ### Powershell Process `$null` Exit Codes
 - **Symptom**: CI script thinks the build failed with `Exit code UNKNOWN`, yet the log says the build succeeded and the BSP timestamp updated.
 - **Cause**: PowerShell 5.1's `Start-Process -PassThru` contains bugs retrieving the exit code of native C++ apps once process handles are torn down.

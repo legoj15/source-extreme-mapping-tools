@@ -310,7 +310,9 @@ const unsigned char *CTransferMaker::TraceOnHostRays() {
   m_hostResults.SetCount(VIS_BATCH_PAIRS);
   m_hostVisible.SetCount(VIS_BATCH_PAIRS);
   MakeHostRays(m_pPairs, m_nPairs, m_hostRays.Base());
-  RayTraceOptiX::TraceBatch(m_hostRays.Base(), m_hostResults.Base(), m_nPairs);
+  if (!RayTraceOptiX::TraceBatch(m_hostRays.Base(), m_hostResults.Base(),
+                                 m_nPairs))
+    Error("Visibility matrix: the GPU trace failed\n");
   // Visible if: no hit found, or hit is at/beyond endpoint
   for (int i = 0; i < m_nPairs; i++)
     m_hostVisible[i] = m_hostResults[i].hit_id == -1 ||
@@ -727,6 +729,8 @@ void BuildVisMatrix(void) {
 #ifdef VRAD_RTX_CUDA_SUPPORT
   if (g_bUseGPU)
     RayTraceOptiX::FreeVisSlots();
+  s_nVisSlots = 0;
+  s_freeVisSlots.Purge();
 #endif
   s_visPatches.Purge();
   s_pVisPatches = NULL;

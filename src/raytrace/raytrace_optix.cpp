@@ -714,10 +714,12 @@ void RayTraceOptiX::BuildScene(
 // independent buffer sets.  While stream A traces batch N, stream B can
 // upload batch N+1 and the CPU can copy out batch N-1's results.
 //-----------------------------------------------------------------------------
-void RayTraceOptiX::TraceBatch(const RayBatch *rays, RayResult *results,
+bool RayTraceOptiX::TraceBatch(const RayBatch *rays, RayResult *results,
                                int num_rays) {
-  if (!s_bInitialized || num_rays <= 0)
-    return;
+  if (num_rays <= 0)
+    return true;
+  if (!s_bInitialized || !s_d_sbt_buffer)
+    return false;
 
   AUTO_LOCK(s_Mutex);
 
@@ -748,9 +750,9 @@ void RayTraceOptiX::TraceBatch(const RayBatch *rays, RayResult *results,
            batchSize * sizeof(RayBatch));
 
     // --- Async upload rays to this slot's device buffer ---
-    CUDA_CHECK_VOID(cudaMemcpyAsync(s_d_rays[bufIdx], s_h_rays_pinned[bufIdx],
-                                    batchSize * sizeof(RayBatch),
-                                    cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(s_d_rays[bufIdx], s_h_rays_pinned[bufIdx],
+                               batchSize * sizeof(RayBatch),
+                               cudaMemcpyHostToDevice, stream));
 
     // --- Set up and upload launch params for this slot ---
     OptixLaunchParams launchParams;
@@ -768,25 +770,23 @@ void RayTraceOptiX::TraceBatch(const RayBatch *rays, RayResult *results,
     launchParams.backfaceWTShadowCull = s_backfaceWTShadowCull ? 1 : 0;
     launchParams.frontfaceWTShadowCull = s_frontfaceWTShadowCull ? 1 : 0;
 
-    CUDA_CHECK_VOID(cudaMemcpyAsync(s_d_launchParams[bufIdx], &launchParams,
-                                    sizeof(OptixLaunchParams),
-                                    cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(s_d_launchParams[bufIdx], &launchParams,
+                               sizeof(OptixLaunchParams),
+                               cudaMemcpyHostToDevice, stream));
 
     // --- Launch trace on this stream (waits for its own uploads) ---
-    OPTIX_CHECK_VOID(optixLaunch((OptixPipeline)s_pipeline, stream,
-                                 (CUdeviceptr)s_d_launchParams[bufIdx],
-                                 sizeof(OptixLaunchParams), &sbt, batchSize, 1,
-                                 1));
+    OPTIX_CHECK(optixLaunch((OptixPipeline)s_pipeline, stream,
+                            (CUdeviceptr)s_d_launchParams[bufIdx],
+                            sizeof(OptixLaunchParams), &sbt, batchSize, 1, 1));
 
     // --- Async download results into this slot's pinned host buffer ---
-    CUDA_CHECK_VOID(cudaMemcpyAsync(
+    CUDA_CHECK(cudaMemcpyAsync(
         s_h_results_pinned[bufIdx], s_d_results[bufIdx],
         batchSize * sizeof(RayResult), cudaMemcpyDeviceToHost, stream));
 
     // --- While this batch traces, collect the *previous* batch's results ---
     if (prevBufIdx >= 0) {
-      CUDA_CHECK_VOID(
-          cudaStreamSynchronize((cudaStream_t)s_streams[prevBufIdx]));
+      CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)s_streams[prevBufIdx]));
       memcpy(results + prevRaysProcessed, s_h_results_pinned[prevBufIdx],
              prevBatchSize * sizeof(RayResult));
     }
@@ -799,10 +799,11 @@ void RayTraceOptiX::TraceBatch(const RayBatch *rays, RayResult *results,
 
   // --- Sync and copy the final batch ---
   if (prevBufIdx >= 0) {
-    CUDA_CHECK_VOID(cudaStreamSynchronize((cudaStream_t)s_streams[prevBufIdx]));
+    CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)s_streams[prevBufIdx]));
     memcpy(results + prevRaysProcessed, s_h_results_pinned[prevBufIdx],
            prevBatchSize * sizeof(RayResult));
   }
+  return true;
 }
 
 //-----------------------------------------------------------------------------
