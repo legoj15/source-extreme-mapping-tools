@@ -4983,30 +4983,34 @@ void BuildStaticPropPatchlights(int iThread, int nPatch) {
   }
   CPatch &patch = g_Patches[nPatch];
 
-  // Random sample locations across the triangle
+  // Sample at the centres of an n x n split of the triangle into equal smaller
+  // ones. The points depend on the triangle alone: they were random, drawn by
+  // the worker threads from one shared stream, so no two compiles matched
+  // (#202). The split rounds the sample count up, never down.
   Vector vecOrigin = patch.winding->p[0];
   Vector vecU = patch.winding->p[2] - patch.winding->p[0];
   Vector vecV = patch.winding->p[1] - patch.winding->p[0];
   int nSampleCount =
       max(1, int(patch.area / (g_bStaticPropBouncePrecise ? 4.0f : 16.0f)));
-  float flSampleFrac = 1.0f / float(nSampleCount);
+  int nSplit = (int)ceilf(sqrtf((float)nSampleCount));
+  float flSampleFrac = 1.0f / float(nSplit * nSplit);
 
-  for (int i = 0; i < nSampleCount; i++) {
-    // Random barycentric coordinates within the triangle
-    float flU = RandomFloat();
-    float flV = RandomFloat();
-    if (flU + flV > 1.0f) {
-      flU = 1.0f - flU;
-      flV = 1.0f - flV;
-      V_swap(flU, flV);
+  for (int nRow = 0; nRow < nSplit; nRow++) {
+    // Along a row the small triangles alternate: one that points like the whole
+    // triangle, then one upside down.
+    int nInRow = 2 * (nSplit - nRow) - 1;
+    for (int i = 0; i < nInRow; i++) {
+      float flCentre = (i & 1) ? 2.0f / 3.0f : 1.0f / 3.0f;
+      float flU = ((i >> 1) + flCentre) / nSplit;
+      float flV = (nRow + flCentre) / nSplit;
+      Vector samplePos = vecOrigin + flU * vecU + flV * vecV;
+
+      Vector directColor(0.0f, 0.0f, 0.0f);
+      ComputeDirectLightingAtPoint(samplePos, patch.normal, directColor,
+                                   iThread, -1, 0);
+      directColor *= g_flStaticPropBounceBoost;
+      patch.totallight.light[0] += directColor * flSampleFrac;
+      patch.directlight += directColor * flSampleFrac;
     }
-    Vector samplePos = vecOrigin + flU * vecU + flV * vecV;
-
-    Vector directColor(0.0f, 0.0f, 0.0f);
-    ComputeDirectLightingAtPoint(samplePos, patch.normal, directColor, iThread,
-                                 -1, 0);
-    directColor *= g_flStaticPropBounceBoost;
-    patch.totallight.light[0] += directColor * flSampleFrac;
-    patch.directlight += directColor * flSampleFrac;
   }
 }
