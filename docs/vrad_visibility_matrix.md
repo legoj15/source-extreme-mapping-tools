@@ -42,12 +42,22 @@ to the device later (it is exact there); (b)'s form factors cannot.
 
 ## `-both`
 
-The launcher loads the DLL twice, once for LDR and once for HDR, and the second pass repeats the matrix. The digest of
-validation_props is the same with and without `-hdr`. But the two passes are not always equal: `lights.rad` lines can
-start with `ldr:` or `hdr:`, `noshadow` and `forcetextureshadow` among them, which changes the ray scene, and texlights
-steer the patch subdivision. So the second pass takes the first one's lists only when a fingerprint of everything the
-matrix reads is equal, and otherwise builds its own. Free memory may decide whether the lists are kept, which changes
-the time and never the result.
+The launcher loads the DLL twice, once for LDR and once for HDR, and each pass makes its own patches and ray scene.
+The two are not always equal: `lights.rad` lines can start with `ldr:` or `hdr:`, `noshadow` and `forcetextureshadow`
+among them, which changes the ray scene, and texlights steer the patch subdivision (with `-maxchop` over `-chop`). So
+the HDR pass takes the LDR pass's transfer lists only when a fingerprint of everything they are made from is equal,
+and otherwise builds its own.
+
+- **Hand-over.** The lists are in a private Win32 heap, which outlives the DLL. `vrad_rtx.exe` exports a block
+  (`vismat_reuse.h`) through which the LDR pass leaves the heap, a per-patch table in it and the fingerprint. Another
+  host or an older launcher exports none: no reuse.
+- **Fingerprint** (MD5, `vismat_reuse.cpp`). Per patch its position, plane, area, face, cluster, tree links and
+  polygon; per face its patch roots, sky and displacement flags; the vis data and each cluster's leaves and faces; the
+  ray scene (triangles, vertices, materials, kd tree, and with `-textureshadows` the alpha textures and UVs); `-cuda`,
+  `-textureshadows`, the face cull flags and `-StaticPropBounce`. A new input of the matrix belongs in it.
+- **Memory.** The lists are kept only when at least their own size of RAM is free, else freed.
+  `VRAD_NO_VIS_REUSE=1` never keeps them. Either changes the time, never the result. Kept lists stay in RAM through
+  the HDR pass's direct lighting.
 
 ## Checking a change
 

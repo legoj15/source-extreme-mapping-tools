@@ -19,6 +19,7 @@
 #include "physdll.h"
 #include "tier1/strtools.h"
 #include "tools_minidump.h"
+#include "vismat_reuse.h"
 #include "vradproplm.h"
 
 #ifdef MPI
@@ -1225,8 +1226,8 @@ void MakeScales(int ndxPatch, transfer_t *all_transfers) {
 
 //-----------------------------------------------------------------------------
 // FreeTransferLists - Release all per-patch transfer allocations.
-// Called after CSR is built (transfers are now in GPU memory) to reclaim
-// the potentially massive amount of host RAM used by patch->transfers.
+// Called once the bounce needs them no more (after the CSR upload on the GPU)
+// to reclaim the potentially massive amount of host RAM they use.
 //-----------------------------------------------------------------------------
 static void FreeTransferLists(void) {
   double startTime = Plat_FloatTime();
@@ -1252,6 +1253,14 @@ static void FreeTransferLists(void) {
   double freedMB = (double)freedBytes / (1024.0 * 1024.0);
   Msg("  Freed transfer lists: %.1f MB (%.1f GB) in %.2f seconds\n", freedMB,
       freedMB / 1024.0, elapsed);
+}
+
+// The pass is done with the lists: they go to the next pass of -both, or away.
+static void ReleaseTransferLists(void) {
+  if (VisReuse_Keep(g_hTransferHeap))
+    g_hTransferHeap = NULL; // the next pass's now
+  else
+    FreeTransferLists();
 }
 
 // "<map>_dump" next to the BSP, set in VRAD_LoadBSP when -dump or -dumptrace is
@@ -2369,18 +2378,26 @@ static void PrintTransferHash(void) {
 }
 
 void MakeAllScales(void) {
-  // Create a dedicated heap for transfer allocations.  HeapDestroy releases
-  // all memory at once, avoiding the O(N) cost of individually freeing 500K+
-  // allocations totaling several GB under heavy memory pressure.
-  g_hTransferHeap = HeapCreate(0, 0, 0);
-  if (!g_hTransferHeap)
-    Error("Failed to create transfer heap\n");
+  double start = Plat_FloatTime();
 
-  // determine visibility between patches
-  BuildVisMatrix();
+  // The HDR pass of -both takes the LDR pass's lists and their heap when its
+  // own would be the same (#204).
+  if (!VisReuse_Take(&g_hTransferHeap)) {
+    // Create a dedicated heap for transfer allocations.  HeapDestroy releases
+    // all memory at once, avoiding the O(N) cost of individually freeing 500K+
+    // allocations totaling several GB under heavy memory pressure.
+    g_hTransferHeap = HeapCreate(0, 0, 0);
+    if (!g_hTransferHeap)
+      Error("Failed to create transfer heap\n");
 
-  // release visibility matrix
-  FreeVisMatrix();
+    // determine visibility between patches
+    BuildVisMatrix();
+
+    // release visibility matrix
+    FreeVisMatrix();
+  }
+
+  g_flVisMatrixTime = Plat_FloatTime() - start;
 
   if (getenv("VRAD_TRANSFER_HASH"))
     PrintTransferHash();
@@ -2856,13 +2873,18 @@ bool RadWorld_Go() {
       // leaves it on every refusal or failure (early return, or GPU buffers
       // torn down mid-upload), and then this free is skipped.
       if (g_bBounceGPU) {
-        FreeTransferLists();
+        ReleaseTransferLists();
       }
 #endif
 
       // spread light around
       BounceLight();
       HardwareProfile_Snapshot("After Radiosity Bounces");
+
+      // The CPU bounce reads the lists to the end. With no pass following they
+      // stay until the process ends.
+      if (g_hTransferHeap && VisReuse_PassFollows())
+        ReleaseTransferLists();
     }
 
     //
