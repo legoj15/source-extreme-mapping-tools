@@ -29,6 +29,7 @@ Scout notes, evaluations, briefs and results are in the session scratchpad (`%TE
 - #192 design: three Opus designs, three Opus refutations, one synthesis (workflow). Engine-facts audit: impl-opus with REA, one Opus verifier per fact (workflow): the verifiers corrected four facts (F1, F19, F20, F24) and located three functions the audit said were not in the binary (displacement leaf builder, DrawOneMonitor, the leaf box loaders).
 - #192 step 2 (model fixes 2a to 2d, branch `claude/issue-192-step2`): impl-opus from the start, one agent per step in sequence (soundness-critical, iterates against live vvis runs and the checker), Haiku gate after (workflow, in flight).
 - #195 implementation (branch `claude/issue-195-impl`): workflow in flight.
+- #176 item 2 (2026-12-24, branch `claude/musing-dhawan-d04a1d`, 500ed9a5): Hard route, impl (Sonnet) from the start, no escalation; 608 lines against a 400 budget. reviewer (Haiku) pass with nits; review_fast (glm-flash approve, shop26 approve standing in for gemini-fast, out of quota). Orchestrator: comments and docs from the findings, d1 tiers identical at both spacings, three suites pass. d1 vis interleaved: master 353 and 405 s, new 287 and 177 s on a loaded box. Not merged; review_final owed after the merge; the #140 fightspace3 run waits for a free GPU.
 
 # Handoff, 2026-11-26 (issue campaign: organize every open issue and act on it; in progress)
 
