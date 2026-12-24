@@ -17,6 +17,8 @@
 #include "mathlib/bumpvects.h"
 #include "raytrace_optix.h"
 
+#include <unordered_map>
+
 // Overload in lightmap.cpp that accepts float* texture vectors
 extern void GetBumpNormals(const float *sVect, const float *tVect,
                            const Vector &flatNormal, const Vector &phongNormal,
@@ -421,12 +423,13 @@ void BuildGPUSceneData() {
 
   // Build a pointer → index lookup for active lights.
   // The GPULight array is built by iterating activelights in order,
-  // so lightPtrs[i] corresponds to GPULight index i.
-  CUtlVector<directlight_t *> lightPtrs;
+  // so the i-th light of that list is GPULight index i. A map, not a scan: a
+  // map with 30,000 texture lights has millions of cluster-light entries.
+  std::unordered_map<const directlight_t *, int> lightIndex;
+  int numLightsTotal = 0;
   for (directlight_t *dl = activelights; dl != nullptr; dl = dl->next) {
-    lightPtrs.AddToTail(dl);
+    lightIndex.emplace(dl, numLightsTotal++);
   }
-  int numLightsTotal = lightPtrs.Count();
 
   GPUClusterLightList *hostClusterLists = nullptr;
   int *hostClusterLightIndices = nullptr;
@@ -455,15 +458,9 @@ void BuildGPUSceneData() {
       int offset = g_ClusterLightOffsets[c];
       for (int i = 0; i < g_nClusterLights[c]; i++) {
         directlight_t *dl = g_ClusterLightFlat[offset + i];
-        // Linear scan to find the index — typically <1000 lights
-        int lightIdx = -1;
-        for (int k = 0; k < numLightsTotal; k++) {
-          if (lightPtrs[k] == dl) {
-            lightIdx = k;
-            break;
-          }
-        }
-        hostClusterLightIndices[cursor] = lightIdx;
+        auto found = lightIndex.find(dl);
+        hostClusterLightIndices[cursor] =
+            found != lightIndex.end() ? found->second : -1;
         cursor++;
       }
     }

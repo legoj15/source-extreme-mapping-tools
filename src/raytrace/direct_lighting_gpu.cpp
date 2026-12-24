@@ -10,6 +10,7 @@
 
 #include "raytrace_optix.h"
 #include <cstdio>
+#include <cstddef>
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -226,19 +227,17 @@ void AllocateDirectLightingOutput(int numSamples) {
   }
 
   // Initialize: zero all r/g/b accumulators, set styleMap to -1 (unused).
-  // cudaMemset(0) alone won't work since -1 != 0 for styleMap entries.
-  GPULightOutput *hostInit = new GPULightOutput[numSamples];
-  memset(hostInit, 0, bytes);
-  for (int i = 0; i < numSamples; i++) {
-    for (int s = 0; s < GPU_MAXLIGHTMAPS; s++) {
-      hostInit[i].styleMap[s] = -1;
-    }
+  // Done on the device: supersampling allocates gigabytes here per batch (#200).
+  // The styleMap fill is one 2D memset, a row per sample; all bits set is -1.
+  err = cudaMemset(s_deviceLightOutput, 0, bytes);
+  if (err == cudaSuccess) {
+    err = cudaMemset2D(reinterpret_cast<char *>(s_deviceLightOutput) +
+                           offsetof(GPULightOutput, styleMap),
+                       sizeof(GPULightOutput), 0xFF,
+                       sizeof(s_deviceLightOutput->styleMap), numSamples);
   }
-  err =
-      cudaMemcpy(s_deviceLightOutput, hostInit, bytes, cudaMemcpyHostToDevice);
-  delete[] hostInit;
   if (err != cudaSuccess) {
-    printf("AllocateDirectLightingOutput: cudaMemcpy init failed: %s\n",
+    printf("AllocateDirectLightingOutput: clearing the buffer failed: %s\n",
            cudaGetErrorString(err));
   }
 

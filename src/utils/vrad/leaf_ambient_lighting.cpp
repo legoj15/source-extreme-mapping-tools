@@ -92,13 +92,8 @@ void AddEmitSurfaceLights(const Vector &vStart, Vector lightBoxColor[6]) {
 
     Assert(wl->type == emit_surface);
 
-    // Can this light see the point?
-    wlOrigin4.DuplicateVector(wl->origin);
-    TestLine(vStart4, wlOrigin4, &fractionVisible);
-    if (!TestSignSIMD(CmpGtSIMD(fractionVisible, Four_Zeros)))
-      continue;
-
-    // Add this light's contribution.
+    // What the light gives an unobstructed point. Most lights are too far away
+    // or face elsewhere, which costs far less to find out than a ray (#200).
     Vector vDelta = wl->origin - vStart;
     float flDistanceScale = Engine_WorldLightDistanceFalloff(wl, vDelta);
 
@@ -107,7 +102,18 @@ void AddEmitSurfaceLights(const Vector &vStart, Vector lightBoxColor[6]) {
     float flAngleScale =
         Engine_WorldLightAngle(wl, wl->normal, vDeltaNorm, vDeltaNorm);
 
-    float ratio = flDistanceScale * flAngleScale * SubFloat(fractionVisible, 0);
+    float flUnobstructed = flDistanceScale * flAngleScale;
+    if (flUnobstructed == 0)
+      continue;
+
+    // Can this light see the point?
+    wlOrigin4.DuplicateVector(wl->origin);
+    TestLine(vStart4, wlOrigin4, &fractionVisible);
+    if (!TestSignSIMD(CmpGtSIMD(fractionVisible, Four_Zeros)))
+      continue;
+
+    // Add this light's contribution.
+    float ratio = flUnobstructed * SubFloat(fractionVisible, 0);
     if (ratio == 0)
       continue;
 
