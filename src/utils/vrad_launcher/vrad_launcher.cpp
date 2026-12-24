@@ -93,6 +93,9 @@ int main(int argc, char *argv[]) {
   }
 
   int returnValue = 0;
+  // vrad_rtx.redirect names the first pass's DLL only: the second is another
+  // build, which must not take what the first left.
+  const bool redirected = pModule != NULL;
 
   for (int mode = 0; mode < 2; mode++) {
     if (mode && (!both_arg))
@@ -128,7 +131,7 @@ int main(int argc, char *argv[]) {
 
     if (both_arg)
       strcpy(argv[both_arg], (mode) ? "-hdr" : "-ldr");
-    s_visHandover.passFollows = both_arg && !mode;
+    s_visHandover.passFollows = both_arg && !mode && !redirected;
     returnValue = pDLL->main(argc, argv);
     Sys_UnloadModule(pModule);
     pModule = 0;
