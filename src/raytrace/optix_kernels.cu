@@ -63,15 +63,10 @@ struct OptixLaunchParams {
   OptixTraversableHandle traversable;
   const CUDATriangle *triangles;
 
-  // Visibility Extension
-  const int *shooter_patches;
-  int num_shooters;
-  const int *visible_clusters;
-  int num_visible_clusters;
-  GPUVisSceneData vis_scene_data;
-  VisiblePair *visible_pairs;
-  int *pair_count_atomic;
-  int max_pairs;
+  // Visibility matrix (__raygen__patch_visibility)
+  const GPUVisPatch *vis_patches;
+  const GPUPatchPair *vis_pairs;
+  unsigned char *vis_visible; // 1 = the pair sees each other
 
   // Direct Lighting Extension (Phase 2)
   const GPUSampleData *d_samples;
@@ -285,122 +280,53 @@ extern "C" __global__ void __miss__visibility() {
 }
 
 //-----------------------------------------------------------------------------
-// Cluster Visibility Ray Generation
+// Visibility matrix: one ray per patch pair, from the patch indices.
+//
+// The ray must have the very bits of the one the host makes (MakeHostRays in
+// vismat.cpp), or the transfers change. The __f*_rn intrinsics are correctly
+// rounded and nvcc never fuses them; the only fused steps are the two written
+// here, the ones the host's compiler chose.
 //-----------------------------------------------------------------------------
-extern "C" __global__ void __raygen__cluster_visibility() {
-  const uint3 idx = optixGetLaunchIndex();
-  const int shooterIdx = idx.x;
-  const int clusterIdx = idx.y;
+extern "C" __global__ void __raygen__patch_visibility() {
+  const int rayIdx = optixGetLaunchIndex().x;
+  const GPUPatchPair pair = params.vis_pairs[rayIdx];
+  const GPUVisPatch &from = params.vis_patches[pair.shooter];
+  const GPUVisPatch &to = params.vis_patches[pair.receiver];
 
-  if (shooterIdx >= params.num_shooters ||
-      clusterIdx >= params.num_visible_clusters)
-    return;
+  // SDK 2013 behavior: both ends are 1.0 * normal off their patch
+  const float3 start = make_float3(__fadd_rn(from.origin.x, from.normal.x),
+                                   __fadd_rn(from.origin.y, from.normal.y),
+                                   __fadd_rn(from.origin.z, from.normal.z));
+  const float3 end = make_float3(__fadd_rn(to.origin.x, to.normal.x),
+                                 __fadd_rn(to.origin.y, to.normal.y),
+                                 __fadd_rn(to.origin.z, to.normal.z));
+  const float3 d =
+      make_float3(__fsub_rn(end.x, start.x), __fsub_rn(end.y, start.y),
+                  __fsub_rn(end.z, start.z));
+  const float len = __fsqrt_rn(
+      __fmaf_rn(d.z, d.z, __fmaf_rn(d.y, d.y, __fmul_rn(d.x, d.x))));
 
-  // Get shooter patch
-  int shooterPatchID = params.shooter_patches[shooterIdx];
-  const GPUPatch &shooter = params.vis_scene_data.patches[shooterPatchID];
+  // the host gives a ray this short a tmax of 0, which hits nothing
+  unsigned char visible = 1;
+  if (len > 1e-4f) {
+    const float invLen = __fdiv_rn(1.0f, len);
+    const float3 dir =
+        make_float3(__fmul_rn(d.x, invLen), __fmul_rn(d.y, invLen),
+                    __fmul_rn(d.z, invLen));
 
-  // Get target cluster
-  int targetClusterID = params.visible_clusters[clusterIdx];
-
-  // Iterate leaves in target cluster
-  // Note: This is an inner loop inside the thread.
-  // Ideally we'd parallelize this more if leaves are many.
-  // But for a first pass, one thread per Cluster-Shooter pair is decent
-  // granularity.
-
-  int leafStart = params.vis_scene_data.clusterLeafOffsets[targetClusterID];
-  int leafEnd = params.vis_scene_data.clusterLeafOffsets[targetClusterID + 1];
-
-  for (int li = leafStart; li < leafEnd; li++) {
-    int receiverPatchID = params.vis_scene_data.clusterLeafIndices[li];
-    const GPUPatch &receiver = params.vis_scene_data.patches[receiverPatchID];
-
-    // Skip self-face (don't shadow other patches on same face)
-    if (receiver.faceNumber == shooter.faceNumber)
-      continue;
-
-    // Plane & Visibility Check Logic from vismat.cpp:
-    // Test 1: Receiver origin must be in front of shooter's plane
-    // if (DotProduct(patch2->origin, patch->normal) > patch->planeDist +
-    // PLANE_TEST_EPSILON)
-    float3 rxOrigin = receiver.origin;
-    float3 sxNormal = shooter.normal;
-    float dot1 = rxOrigin.x * sxNormal.x + rxOrigin.y * sxNormal.y +
-                 rxOrigin.z * sxNormal.z;
-
-    // PLANE_TEST_EPSILON 0.01
-    if (dot1 <= shooter.planeDist + 0.01f)
-      continue;
-
-    // Test 2: Shooter origin must be in front of receiver's plane
-    // (from TestPatchToFace pre-filter logic)
-    float3 sxOrigin = shooter.origin;
-    float3 rxNormal = receiver.normal;
-    float dot2 = sxOrigin.x * rxNormal.x + sxOrigin.y * rxNormal.y +
-                 sxOrigin.z * rxNormal.z;
-
-    if (dot2 <= receiver.planeDist + 0.01f)
-      continue;
-
-    {
-      // Setup Ray
-      // p1 = shooter.origin + shooter.normal
-      // p2 = receiver.origin + receiver.normal (SDK 2013 behavior)
-
-      float3 startPos = make_float3(shooter.origin.x + shooter.normal.x,
-                                    shooter.origin.y + shooter.normal.y,
-                                    shooter.origin.z + shooter.normal.z);
-
-      float3 endPos = make_float3(receiver.origin.x + receiver.normal.x,
-                                  receiver.origin.y + receiver.normal.y,
-                                  receiver.origin.z + receiver.normal.z);
-
-      float3 dir = make_float3(endPos.x - startPos.x, endPos.y - startPos.y,
-                               endPos.z - startPos.z);
-      float len = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-
-      if (len < 1e-4f)
-        continue;
-
-      float3 dirNorm = make_float3(dir.x / len, dir.y / len, dir.z / len);
-
-      // Trace Visibility Ray
-      unsigned int p0, p1, p2, p3, p4, p5, p6;
-      p5 = (unsigned int)-1;      // Skip ID - don't self collide, but we offset
-                                  // origin anyway
-      p6 = __float_as_uint(0.0f); // Coverage accumulator
-
-      // optixTrace — use OPTIX_RAY_FLAG_NONE so any-hit runs for
-      // both skip_id filtering and texture shadow transparency
-      optixTrace(
-          params.traversable, startPos, dirNorm,
-          0.0f,        // tmin
-          len - 1e-4f, // tmax (fixed epsilon subtraction instead of scaling)
-          0.0f, OptixVisibilityMask(255),
-          OPTIX_RAY_FLAG_NONE, // Enable any-hit for texture shadows
-          0, 1, 0, p0, p1, p2, p3, p4, p5, p6); // Payload
-
-      // Check result
-      // Our __miss__ sets hit_id to -1. __closesthit__ sets it to primIdx.
-      int hitID = (int)p1;
-
-      // If hitID is -1 (Miss), then the path is clear -> VISIBLE
-      if (hitID == -1) {
-        // Record Visibility
-        int idx = atomicAdd(params.pair_count_atomic, 1);
-        // Check bounds? (host handles overflow check on readback, but writing
-        // OOB is bad) We really should pass buffer size. For now assuming 2M
-        // is enough or we risk crash if extremely visible scene. Ideally we
-        // add a bounds check here.
-
-        if (idx < params.max_pairs) {
-          params.visible_pairs[idx].shooter = shooterPatchID;
-          params.visible_pairs[idx].receiver = receiverPatchID;
-        }
-      }
-    }
+    // No closest-hit program runs: hit_id (p1) stays 0 unless the miss program
+    // sets it to -1. Any-hit still does (the coverage of -textureshadows).
+    unsigned int p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+    unsigned int p5 = (unsigned int)-1;      // no skip_id
+    unsigned int p6 = __float_as_uint(0.0f); // coverage accumulator
+    optixTrace(params.traversable, start, dir, 1e-4f, len, 0.0f,
+               OptixVisibilityMask(255),
+               OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT |
+                   OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
+               0, 1, 0, p0, p1, p2, p3, p4, p5, p6);
+    visible = (int)p1 == -1;
   }
+  params.vis_visible[rayIdx] = visible;
 }
 
 //=============================================================================

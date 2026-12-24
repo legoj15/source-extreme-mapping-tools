@@ -40,6 +40,17 @@ The owner requires the same transfers, not close ones. Read from the compiled co
 is mostly cache misses. A packed node array fixes that without touching the arithmetic. The walk alone could still move
 to the device later (it is exact there); (b)'s form factors cannot.
 
+### As built
+
+- `vismat.cpp` walks `GPUVisPatch` (48 bytes) and writes pairs into a slot's pinned buffer, a million at a time;
+  `RayTraceOptiX::TraceVisSlot` returns a byte per pair. The rays come from `__raygen__patch_visibility`.
+- One slot per worker, each with its own `OptixPipeline`: OptiX does not support concurrent launches of one pipeline.
+  Creating them costs about 10 ms a slot.
+- `VRAD_VIS_SLOTS=N` (environment) allows at most N slots; 0 makes the rays on the host and traces them with
+  `TraceBatch`, which is also the fallback when memory is short. The digest must not depend on it.
+- What is left is the walk, and the tail: a cluster is one worker's from start to end, so a map with a few heavy
+  clusters ends with most workers idle.
+
 ## `-both`
 
 The launcher loads the DLL twice, once for LDR and once for HDR, and the second pass repeats the matrix. The digest of

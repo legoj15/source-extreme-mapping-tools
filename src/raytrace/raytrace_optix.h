@@ -36,15 +36,19 @@ public:
              const Vector &scene_min, const Vector &scene_max,
              bool bSingleAnyHit = true); // false: no alpha coverage is summed (no -textureshadows)
 
-  // Visibility Data Management
-  static void UploadVisibilityData(const CUtlVector<int> &clusterLeafOffsets,
-                                   const CUtlVector<int> &clusterLeafIndices,
-                                   const CUtlVector<GPUPatch> &patches);
-
-  // Visibility Tracing
-  static void TraceClusterVisibility(const CUtlVector<int> &shooterPatches,
-                                     const CUtlVector<int> &visibleClusters,
-                                     CUtlVector<VisiblePair> &visiblePairs);
+  // Visibility matrix. A slot is all one launch needs (pinned and device
+  // buffers for pairsPerSlot pairs, stream, pipeline), so workers that hold
+  // different slots trace at the same time without a lock. CreateVisSlots
+  // uploads the patches and returns how many slots it could make, at most
+  // maxSlots; 0 when the memory for one is missing. The scene and the texture
+  // shadow data must not change until FreeVisSlots.
+  static int CreateVisSlots(const GPUVisPatch *patches, int numPatches,
+                            int pairsPerSlot, int maxSlots);
+  static GPUPatchPair *VisSlotPairs(int slot); // the pinned buffer to fill
+  // Traces the slot's first numPairs pairs and returns one byte per pair, 1 =
+  // visible, valid until the slot's next trace. Stops the compile on an error.
+  static const unsigned char *TraceVisSlot(int slot, int numPairs);
+  static void FreeVisSlots();
 
   // Ray tracing
   static void TraceBatch(const RayBatch *rays, RayResult *results,
@@ -92,7 +96,7 @@ private:
   static void *s_raygenPG;
   static void *s_missPG;
   static void *s_hitgroupPG;
-  static void *s_visRaygenPG;            // Visibility kernel raygen
+  static void *s_visRaygenPG;            // Visibility matrix kernel raygen
   static void *s_directLightingRaygenPG; // Direct lighting kernel raygen
 
   // Acceleration structure
@@ -112,14 +116,6 @@ private:
   static RayResult *s_d_results[NUM_BUFFERS];
   static void *s_d_launchParams[NUM_BUFFERS];
   static int s_maxBatchSize;
-
-  // Visibility Buffers
-  static GPUVisSceneData s_visData; // Holds device pointers
-  static void *s_d_shooterPatches;  // Temp buffer for current cluster
-  static void *s_d_visibleClusters; // Temp buffer for current cluster
-  static void *s_d_visiblePairs;    // Output buffer
-  static void *s_d_pairCount;       // Atomic counter
-  static int s_maxVisibilityPairs;  // Size of output buffer
 
   // Double-buffered async streaming (CUDA streams + pinned host memory)
   static void *s_streams[NUM_BUFFERS]; // cudaStream_t

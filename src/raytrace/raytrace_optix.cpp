@@ -98,13 +98,6 @@ RayBatch *RayTraceOptiX::s_h_rays_pinned[RayTraceOptiX::NUM_BUFFERS] = {
 RayResult *RayTraceOptiX::s_h_results_pinned[RayTraceOptiX::NUM_BUFFERS] = {
     nullptr, nullptr};
 
-// Visibility Buffers
-GPUVisSceneData RayTraceOptiX::s_visData = {};
-void *RayTraceOptiX::s_d_shooterPatches = nullptr;
-void *RayTraceOptiX::s_d_visibleClusters = nullptr;
-void *RayTraceOptiX::s_d_visiblePairs = nullptr;
-void *RayTraceOptiX::s_d_pairCount = nullptr;
-int RayTraceOptiX::s_maxVisibilityPairs = 0;
 void *RayTraceOptiX::s_visRaygenPG = nullptr;
 void *RayTraceOptiX::s_directLightingRaygenPG = nullptr;
 
@@ -165,15 +158,10 @@ struct OptixLaunchParams {
   OptixTraversableHandle traversable;
   const CUDATriangle *triangles;
 
-  // Visibility Extension
-  const int *shooter_patches;
-  int num_shooters;
-  const int *visible_clusters;
-  int num_visible_clusters;
-  GPUVisSceneData vis_scene_data;
-  VisiblePair *visible_pairs;
-  int *pair_count_atomic;
-  int max_pairs;
+  // Visibility matrix (__raygen__patch_visibility)
+  const GPUVisPatch *vis_patches;
+  const GPUPatchPair *vis_pairs;
+  unsigned char *vis_visible; // 1 = the pair sees each other
 
   // Direct Lighting Extension (Phase 2) — must match optix_kernels.cu
   const GPUSampleData *d_samples;
@@ -257,6 +245,20 @@ static bool LoadPTX(const char *filename) {
   return true;
 }
 
+// The module and every pipeline linked from it must be given the same options.
+static OptixPipelineCompileOptions GetPipelineOptions() {
+  OptixPipelineCompileOptions pipelineOptions = {};
+  pipelineOptions.usesMotionBlur = false;
+  pipelineOptions.traversableGraphFlags =
+      OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
+  pipelineOptions.numPayloadValues =
+      7; // hit_t, hit_id, normal.xyz, skip_id, transparency
+  pipelineOptions.numAttributeValues = 2;
+  pipelineOptions.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+  pipelineOptions.pipelineLaunchParamsVariableName = "params";
+  return pipelineOptions;
+}
+
 //-----------------------------------------------------------------------------
 // Initialize OptiX
 //-----------------------------------------------------------------------------
@@ -317,15 +319,7 @@ bool RayTraceOptiX::Initialize() {
   moduleOptions.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
   moduleOptions.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
 
-  OptixPipelineCompileOptions pipelineOptions = {};
-  pipelineOptions.usesMotionBlur = false;
-  pipelineOptions.traversableGraphFlags =
-      OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-  pipelineOptions.numPayloadValues =
-      7; // hit_t, hit_id, normal.xyz, skip_id, transparency
-  pipelineOptions.numAttributeValues = 2;
-  pipelineOptions.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
-  pipelineOptions.pipelineLaunchParamsVariableName = "params";
+  OptixPipelineCompileOptions pipelineOptions = GetPipelineOptions();
 
   char log[2048];
   size_t logSize = sizeof(log);
@@ -356,7 +350,7 @@ bool RayTraceOptiX::Initialize() {
   OptixProgramGroupDesc visRaygenDesc = {};
   visRaygenDesc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
   visRaygenDesc.raygen.module = (OptixModule)s_module;
-  visRaygenDesc.raygen.entryFunctionName = "__raygen__cluster_visibility";
+  visRaygenDesc.raygen.entryFunctionName = "__raygen__patch_visibility";
 
   logSize = sizeof(log);
   OPTIX_CHECK(optixProgramGroupCreate(
@@ -398,10 +392,11 @@ bool RayTraceOptiX::Initialize() {
       (OptixDeviceContext)s_context, &hitgroupDesc, 1, &pgOptions, log,
       &logSize, (OptixProgramGroup *)&s_hitgroupPG));
 
-  // Create pipeline — 5 program groups now (added directLightingRaygen)
+  // Create pipeline. The visibility matrix's raygen is not in it: each of its
+  // slots links a pipeline of its own (CreateVisSlots).
   OptixProgramGroup programGroups[] = {
       (OptixProgramGroup)s_raygenPG, (OptixProgramGroup)s_missPG,
-      (OptixProgramGroup)s_hitgroupPG, (OptixProgramGroup)s_visRaygenPG,
+      (OptixProgramGroup)s_hitgroupPG,
       (OptixProgramGroup)s_directLightingRaygenPG};
 
   OptixPipelineLinkOptions linkOptions = {};
@@ -410,7 +405,7 @@ bool RayTraceOptiX::Initialize() {
   logSize = sizeof(log);
   OPTIX_CHECK(optixPipelineCreate(
       (OptixDeviceContext)s_context, &pipelineOptions, &linkOptions,
-      programGroups, 5, log, &logSize, (OptixPipeline *)&s_pipeline));
+      programGroups, 4, log, &logSize, (OptixPipeline *)&s_pipeline));
 
   if (logSize > 1)
     Msg("OptiX Pipeline Log: %s\n", log);
@@ -433,17 +428,6 @@ bool RayTraceOptiX::Initialize() {
                              s_maxBatchSize * sizeof(RayResult),
                              cudaHostAllocDefault));
   }
-
-  // Allocate visibility output buffers (start with 100M pairs)
-  s_maxVisibilityPairs = 100000000;
-  CUDA_CHECK(cudaMalloc(&s_d_visiblePairs,
-                        s_maxVisibilityPairs * sizeof(VisiblePair)));
-  CUDA_CHECK(cudaMalloc(&s_d_pairCount, sizeof(int)));
-
-  // Temp buffers for cluster input
-  CUDA_CHECK(cudaMalloc(&s_d_shooterPatches,
-                        65536 * sizeof(int))); // Max patches in a cluster?
-  CUDA_CHECK(cudaMalloc(&s_d_visibleClusters, 65536 * sizeof(int)));
 
   s_bInitialized = true;
   Msg("OptiX initialization complete.\n");
@@ -508,24 +492,7 @@ void RayTraceOptiX::Shutdown() {
   if (s_d_sbt_buffer)
     cudaFree(s_d_sbt_buffer);
 
-  if (s_d_visiblePairs)
-    cudaFree(s_d_visiblePairs);
-  if (s_d_pairCount)
-    cudaFree(s_d_pairCount);
-  if (s_d_shooterPatches)
-    cudaFree(s_d_shooterPatches);
-  if (s_d_visibleClusters)
-    cudaFree(s_d_visibleClusters);
-
-  // Free scene data
-  if (s_visData.clusterLeafOffsets)
-    cudaFree(s_visData.clusterLeafOffsets);
-  if (s_visData.clusterLeafIndices)
-    cudaFree(s_visData.clusterLeafIndices);
-  if (s_visData.patches)
-    cudaFree((void *)s_visData.patches); // Cast required due to struct type
-  if (s_visData.pvsData)
-    cudaFree(s_visData.pvsData);
+  FreeVisSlots();
 
   // Free sky direction buffer
   FreeSkyDirections();
@@ -839,107 +806,151 @@ void RayTraceOptiX::TraceBatch(const RayBatch *rays, RayResult *results,
 }
 
 //-----------------------------------------------------------------------------
-// Upload visibility data structures to GPU
+// Visibility matrix slots
 //-----------------------------------------------------------------------------
-//-----------------------------------------------------------------------------
-// Upload visibility data structures to GPU
-//-----------------------------------------------------------------------------
-void RayTraceOptiX::UploadVisibilityData(
-    const CUtlVector<int> &clusterLeafOffsets,
-    const CUtlVector<int> &clusterLeafIndices,
-    const CUtlVector<GPUPatch> &patches) {
-  if (!s_bInitialized)
-    return;
+struct VisSlot_t {
+  GPUPatchPair *h_pairs;
+  unsigned char *h_visible;
+  GPUPatchPair *d_pairs;
+  unsigned char *d_visible;
+  void *d_params;
+  cudaStream_t stream;
+  cudaEvent_t done;
+  // OptiX does not support concurrent launches of one pipeline (optixLaunch in
+  // optix_host.h), so each slot has its own.
+  OptixPipeline pipeline;
+};
 
-  // Helper lambda for alloc and copy
-  auto UploadBuffer = [](const void *src, int count, int elemSize) -> void * {
-    void *d_ptr;
-    size_t bytes = count * elemSize;
-    if (cudaMalloc(&d_ptr, bytes) != cudaSuccess)
-      return nullptr;
-    cudaMemcpy(d_ptr, src, bytes, cudaMemcpyHostToDevice);
-    return d_ptr;
-  };
+static std::vector<VisSlot_t> s_visSlots;
+static GPUVisPatch *s_d_visPatches = nullptr;
+static int s_visPairsPerSlot = 0;
 
-  s_visData.clusterLeafOffsets = (int *)UploadBuffer(
-      clusterLeafOffsets.Base(), clusterLeafOffsets.Count(), sizeof(int));
-  s_visData.clusterLeafIndices = (int *)UploadBuffer(
-      clusterLeafIndices.Base(), clusterLeafIndices.Count(), sizeof(int));
-  s_visData.patches = (GPUPatch *)UploadBuffer(patches.Base(), patches.Count(),
-                                               sizeof(GPUPatch));
-  s_visData.numPatches = patches.Count();
-
-  // Check if any failed
-  if (!s_visData.clusterLeafOffsets || !s_visData.patches) {
-    Warning("Failed to upload visibility data to GPU!\n");
-  } else {
-    Msg("Uploaded Visibility Data: %d patches, %d cluster offsets\n",
-        patches.Count(), clusterLeafOffsets.Count());
-  }
+static void FreeVisSlot(VisSlot_t &slot) {
+  if (slot.pipeline)
+    optixPipelineDestroy(slot.pipeline);
+  if (slot.done)
+    cudaEventDestroy(slot.done);
+  if (slot.stream)
+    cudaStreamDestroy(slot.stream);
+  if (slot.d_params)
+    cudaFree(slot.d_params);
+  if (slot.d_visible)
+    cudaFree(slot.d_visible);
+  if (slot.d_pairs)
+    cudaFree(slot.d_pairs);
+  if (slot.h_visible)
+    cudaFreeHost(slot.h_visible);
+  if (slot.h_pairs)
+    cudaFreeHost(slot.h_pairs);
 }
 
-//-----------------------------------------------------------------------------
-// Trace visibility for a specific cluster
-//-----------------------------------------------------------------------------
-void RayTraceOptiX::TraceClusterVisibility(
-    const CUtlVector<int> &shooterPatches,
-    const CUtlVector<int> &visibleClusters,
-    CUtlVector<VisiblePair> &visiblePairs) {
-  if (!s_bInitialized)
-    return;
+int RayTraceOptiX::CreateVisSlots(const GPUVisPatch *patches, int numPatches,
+                                  int pairsPerSlot, int maxSlots) {
+  FreeVisSlots();
+  if (!s_bInitialized || !s_d_sbt_buffer || numPatches <= 0 || maxSlots <= 0)
+    return 0;
 
-  AUTO_LOCK(s_Mutex);
+  // Windows spills VRAM to system memory instead of refusing it, and a spilled
+  // scene traces far slower than fewer slots do: stop while some is left.
+  const size_t reserve = 256u << 20;
+  const size_t patchBytes = (size_t)numPatches * sizeof(GPUVisPatch);
+  const size_t pairBytes = (size_t)pairsPerSlot * sizeof(GPUPatchPair);
+  auto HasRoom = [&](size_t bytes) {
+    size_t freeBytes = 0, totalBytes = 0;
+    return cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess &&
+           freeBytes >= bytes + reserve;
+  };
 
-  // 1. Reset Atomic Counter
-  int zero = 0;
-  CUDA_CHECK_VOID(
-      cudaMemcpy(s_d_pairCount, &zero, sizeof(int), cudaMemcpyHostToDevice));
+  if (!HasRoom(patchBytes) ||
+      cudaMalloc(&s_d_visPatches, patchBytes) != cudaSuccess) {
+    s_d_visPatches = nullptr;
+    return 0;
+  }
+  if (cudaMemcpy(s_d_visPatches, patches, patchBytes, cudaMemcpyHostToDevice) !=
+      cudaSuccess) {
+    FreeVisSlots();
+    return 0;
+  }
 
-  // 2. Upload Input Lists
-  int numShooters = shooterPatches.Count();
-  int numClusters = visibleClusters.Count();
+  s_visPairsPerSlot = pairsPerSlot;
+  OptixPipelineCompileOptions pipelineOptions = GetPipelineOptions();
+  OptixPipelineLinkOptions linkOptions = {};
+  linkOptions.maxTraceDepth = 1;
+  OptixProgramGroup programGroups[] = {(OptixProgramGroup)s_visRaygenPG,
+                                       (OptixProgramGroup)s_missPG,
+                                       (OptixProgramGroup)s_hitgroupPG};
 
-  CUDA_CHECK_VOID(cudaMemcpy(s_d_shooterPatches, shooterPatches.Base(),
-                             numShooters * sizeof(int),
-                             cudaMemcpyHostToDevice));
+  while ((int)s_visSlots.size() < maxSlots && HasRoom(pairBytes + pairsPerSlot)) {
+    VisSlot_t slot = {};
 
-  CUDA_CHECK_VOID(cudaMemcpy(s_d_visibleClusters, visibleClusters.Base(),
-                             numClusters * sizeof(int),
-                             cudaMemcpyHostToDevice));
+    // the same for every launch of the slot
+    OptixLaunchParams params = {};
+    params.traversable = s_gas_handle;
+    params.triangles = s_d_triangles;
+    params.vis_patches = s_d_visPatches;
+    params.d_triMaterials = s_d_triMaterials;
+    params.d_texShadowTris = s_d_texShadowTris;
+    params.d_alphaAtlas = s_d_alphaAtlas;
+    params.textureShadowsEnabled = s_textureShadowsEnabled ? 1 : 0;
+    params.backfaceWTShadowCull = s_backfaceWTShadowCull ? 1 : 0;
+    params.frontfaceWTShadowCull = s_frontfaceWTShadowCull ? 1 : 0;
 
-  // 3. Setup Launch Params
-  OptixLaunchParams params = {};
-  params.traversable = s_gas_handle;
-  params.triangles = s_d_triangles;
+    bool ok = cudaHostAlloc(&slot.h_pairs, pairBytes, cudaHostAllocDefault) ==
+                  cudaSuccess &&
+              cudaHostAlloc(&slot.h_visible, pairsPerSlot,
+                            cudaHostAllocDefault) == cudaSuccess &&
+              cudaMalloc(&slot.d_pairs, pairBytes) == cudaSuccess &&
+              cudaMalloc(&slot.d_visible, pairsPerSlot) == cudaSuccess &&
+              cudaMalloc(&slot.d_params, sizeof(params)) == cudaSuccess &&
+              cudaStreamCreate(&slot.stream) == cudaSuccess &&
+              // blocking: the walk needs the core of a thread that waits
+              cudaEventCreateWithFlags(&slot.done, cudaEventBlockingSync) ==
+                  cudaSuccess &&
+              optixPipelineCreate((OptixDeviceContext)s_context,
+                                  &pipelineOptions, &linkOptions, programGroups,
+                                  3, nullptr, nullptr,
+                                  &slot.pipeline) == OPTIX_SUCCESS;
+    params.vis_pairs = slot.d_pairs;
+    params.vis_visible = slot.d_visible;
+    ok = ok && cudaMemcpy(slot.d_params, &params, sizeof(params),
+                          cudaMemcpyHostToDevice) == cudaSuccess;
+    if (!ok) {
+      FreeVisSlot(slot);
+      break;
+    }
+    s_visSlots.push_back(slot);
+  }
 
-  // Visibility params
-  params.shooter_patches = (int *)s_d_shooterPatches;
-  params.num_shooters = numShooters;
-  params.visible_clusters = (int *)s_d_visibleClusters;
-  params.num_visible_clusters = numClusters;
-  params.vis_scene_data = s_visData;
-  params.visible_pairs = (VisiblePair *)s_d_visiblePairs;
-  params.pair_count_atomic = (int *)s_d_pairCount;
-  params.max_pairs = s_maxVisibilityPairs;
+  const int count = (int)s_visSlots.size();
+  if (count == 0)
+    FreeVisSlots();
+  return count;
+}
 
-  // Texture shadow data
-  params.d_triMaterials = s_d_triMaterials;
-  params.d_texShadowTris = s_d_texShadowTris;
-  params.d_alphaAtlas = s_d_alphaAtlas;
-  params.textureShadowsEnabled = s_textureShadowsEnabled ? 1 : 0;
-  params.backfaceWTShadowCull = s_backfaceWTShadowCull ? 1 : 0;
-  params.frontfaceWTShadowCull = s_frontfaceWTShadowCull ? 1 : 0;
+GPUPatchPair *RayTraceOptiX::VisSlotPairs(int slot) {
+  return s_visSlots[slot].h_pairs;
+}
 
-  // Upload to first launch params buffer slot
-  CUDA_CHECK_VOID(cudaMemcpy(s_d_launchParams[0], &params,
-                             sizeof(OptixLaunchParams),
-                             cudaMemcpyHostToDevice));
+// Going on after a failure would leave visibility bytes nobody wrote.
+static void VisCudaCheck(cudaError_t err, const char *what) {
+  if (err != cudaSuccess)
+    Error("Visibility matrix: %s failed: %s\n", what, cudaGetErrorString(err));
+}
 
-  // 4. Build SBT for Visibility Kernel
-  // We put visRaygenRecord at index 3 of the SBT buffer
+const unsigned char *RayTraceOptiX::TraceVisSlot(int slotIndex, int numPairs) {
+  VisSlot_t &slot = s_visSlots[slotIndex];
+  if (numPairs <= 0 || numPairs > s_visPairsPerSlot)
+    Error("Visibility matrix: %d pairs in a slot made for %d\n", numPairs,
+          s_visPairsPerSlot);
+
+  VisCudaCheck(cudaMemcpyAsync(slot.d_pairs, slot.h_pairs,
+                               numPairs * sizeof(GPUPatchPair),
+                               cudaMemcpyHostToDevice, slot.stream),
+               "the upload");
+
   OptixShaderBindingTable sbt = {};
   sbt.raygenRecord =
-      (CUdeviceptr)s_d_sbt_buffer + 3 * OPTIX_SBT_RECORD_HEADER_SIZE; // Index 3
+      (CUdeviceptr)s_d_sbt_buffer + 3 * OPTIX_SBT_RECORD_HEADER_SIZE;
   sbt.missRecordBase =
       (CUdeviceptr)s_d_sbt_buffer + OPTIX_SBT_RECORD_HEADER_SIZE;
   sbt.missRecordStrideInBytes = OPTIX_SBT_RECORD_HEADER_SIZE;
@@ -949,32 +960,29 @@ void RayTraceOptiX::TraceClusterVisibility(
   sbt.hitgroupRecordStrideInBytes = OPTIX_SBT_RECORD_HEADER_SIZE;
   sbt.hitgroupRecordCount = 1;
 
-  // 5. Launch on stream[0] (avoids default stream implicit sync)
-  cudaStream_t visStream = (cudaStream_t)s_streams[0];
-  OPTIX_CHECK_VOID(optixLaunch(
-      (OptixPipeline)s_pipeline, visStream, (CUdeviceptr)s_d_launchParams[0],
-      sizeof(OptixLaunchParams), &sbt, numShooters, numClusters, 1));
+  OptixResult res = optixLaunch(slot.pipeline, slot.stream,
+                                (CUdeviceptr)slot.d_params,
+                                sizeof(OptixLaunchParams), &sbt, numPairs, 1, 1);
+  if (res != OPTIX_SUCCESS)
+    Error("Visibility matrix: the launch failed: %s\n", optixGetErrorName(res));
 
-  // 6. Download Results — stream sync instead of full device sync
-  CUDA_CHECK_VOID(cudaStreamSynchronize(visStream));
+  VisCudaCheck(cudaMemcpyAsync(slot.h_visible, slot.d_visible, numPairs,
+                               cudaMemcpyDeviceToHost, slot.stream),
+               "the download");
+  VisCudaCheck(cudaEventRecord(slot.done, slot.stream), "the event");
+  VisCudaCheck(cudaEventSynchronize(slot.done), "the trace");
+  // done by now, so this does not wait: it returns an error the stream met
+  VisCudaCheck(cudaStreamSynchronize(slot.stream), "the trace");
+  return slot.h_visible;
+}
 
-  int resultCount = 0;
-  CUDA_CHECK_VOID(cudaMemcpy(&resultCount, s_d_pairCount, sizeof(int),
-                             cudaMemcpyDeviceToHost));
-
-  if (resultCount > 0) {
-    if (resultCount > s_maxVisibilityPairs) {
-      Warning("Visibility buffer overflow! %d > %d\n", resultCount,
-              s_maxVisibilityPairs);
-      resultCount = s_maxVisibilityPairs;
-    }
-    visiblePairs.SetCount(resultCount);
-    CUDA_CHECK_VOID(cudaMemcpy(visiblePairs.Base(), s_d_visiblePairs,
-                               resultCount * sizeof(VisiblePair),
-                               cudaMemcpyDeviceToHost));
-  } else {
-    visiblePairs.RemoveAll();
-  }
+void RayTraceOptiX::FreeVisSlots() {
+  for (VisSlot_t &slot : s_visSlots)
+    FreeVisSlot(slot);
+  s_visSlots.clear();
+  if (s_d_visPatches)
+    cudaFree(s_d_visPatches);
+  s_d_visPatches = nullptr;
 }
 
 //-----------------------------------------------------------------------------

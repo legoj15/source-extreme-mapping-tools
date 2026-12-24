@@ -30,17 +30,6 @@ static void PrintCommitCharge(const char *label) {
 static MessageBuffer mb;
 #endif
 
-#ifdef VRAD_RTX_CUDA_SUPPORT
-#include "tier0/fasttimer.h"
-// Per-thread profiling accumulators — lock-free, summed at report time
-static double g_tVisCPUPrepTime[MAX_TOOL_THREADS];
-static double g_tVisWaitTime[MAX_TOOL_THREADS];
-static double g_tPVSDecompTime[MAX_TOOL_THREADS];
-static double g_tClusterIterTime[MAX_TOOL_THREADS];
-static double g_tTransferMakeTime[MAX_TOOL_THREADS];
-static long long g_tRaysTraced[MAX_TOOL_THREADS];
-#endif
-
 /*
 ===================================================================
 
@@ -59,90 +48,190 @@ Use the PVS to accelerate if available
   0.1 // push patch origins off from the face by this amount to avoid self
       // collisions
 
-#define STREAM_SIZE 512
+// Seconds of each worker, summed for the profile. What is not in the other two
+// is the walk (with the rays of the CPU path, which traces as it walks).
+struct VisProfile_t {
+  double total;
+  double gpuWait;   // for a slot, for the GPU
+  double transfers; // MakeTransfer, MakeScales
+  int64 rays;
+};
+static VisProfile_t s_visProfile[MAX_TOOL_THREADS];
 
+// g_Patches packed for the walk and the kernel, for the time of BuildVisMatrix
+static CUtlVector<GPUVisPatch> s_visPatches;
+static const GPUVisPatch *s_pVisPatches = NULL;
+
+// x*x, then two fused steps: what the compiler made of the walk's and the
+// ray's dot products, written out so that it stays so. Another order makes
+// other pairs, and the kernel must make the same ray.
+static FORCEINLINE float VisDot(const float3_t &a, const float3_t &b) {
+  __m128 r = _mm_mul_ss(_mm_load_ss(&a.x), _mm_load_ss(&b.x));
+  r = _mm_fmadd_ss(_mm_load_ss(&a.y), _mm_load_ss(&b.y), r);
+  r = _mm_fmadd_ss(_mm_load_ss(&a.z), _mm_load_ss(&b.z), r);
+  return _mm_cvtss_f32(r);
+}
+
+static FORCEINLINE float VisDistSqr(const float3_t &a, const float3_t &b) {
+  const float3_t d = {a.x - b.x, a.y - b.y, a.z - b.z};
+  return VisDot(d, d);
+}
+
+static FORCEINLINE bool InFrontOf(const float3_t &point,
+                                  const GPUVisPatch &plane) {
+  return (double)VisDot(point, plane.normal) >
+         (double)plane.planeDist + PLANE_TEST_EPSILON;
+}
+
+#ifdef VRAD_RTX_CUDA_SUPPORT
+// Pairs a worker collects before it traces them. Constant: neither the memory
+// at hand nor the thread count may decide anything but the speed.
+static const int VIS_BATCH_PAIRS = 1000000;
+
+// The GPU slots no worker holds. With fewer slots than workers a worker waits
+// here for one; with none the rays are made on the host (TraceOnHostRays).
+static int s_nVisSlots = 0;
+static CUtlVector<int> s_freeVisSlots;
+static SRWLOCK s_visSlotLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_visSlotFreed = CONDITION_VARIABLE_INIT;
+
+static int AcquireVisSlot() {
+  AcquireSRWLockExclusive(&s_visSlotLock);
+  while (s_freeVisSlots.Count() == 0)
+    SleepConditionVariableSRW(&s_visSlotFreed, &s_visSlotLock, INFINITE, 0);
+  int slot = s_freeVisSlots.Tail();
+  s_freeVisSlots.Remove(s_freeVisSlots.Count() - 1);
+  ReleaseSRWLockExclusive(&s_visSlotLock);
+  return slot;
+}
+
+static void ReleaseVisSlot(int slot) {
+  AcquireSRWLockExclusive(&s_visSlotLock);
+  s_freeVisSlots.AddToTail(slot);
+  ReleaseSRWLockExclusive(&s_visSlotLock);
+  WakeConditionVariable(&s_visSlotFreed);
+}
+
+// The host's version of __raygen__patch_visibility: the same bits. Strict, or
+// the compiler may fold the two offsets into the subtraction.
+#pragma float_control(precise, on, push)
+#pragma fp_contract(off)
+static void MakeHostRays(const GPUPatchPair *pairs, int count, RayBatch *rays) {
+  for (int i = 0; i < count; i++) {
+    const GPUVisPatch &from = s_pVisPatches[pairs[i].shooter];
+    const GPUVisPatch &to = s_pVisPatches[pairs[i].receiver];
+    RayBatch &ray = rays[i];
+
+    // SDK 2013 behavior: offset BOTH shooter and receiver by 1.0 * normal
+    ray.origin.x = from.origin.x + from.normal.x;
+    ray.origin.y = from.origin.y + from.normal.y;
+    ray.origin.z = from.origin.z + from.normal.z;
+    const float endX = to.origin.x + to.normal.x;
+    const float endY = to.origin.y + to.normal.y;
+    const float endZ = to.origin.z + to.normal.z;
+    ray.direction.x = endX - ray.origin.x;
+    ray.direction.y = endY - ray.origin.y;
+    ray.direction.z = endZ - ray.origin.z;
+
+    const float len = sqrtf(VisDot(ray.direction, ray.direction));
+    ray.tmax = 0.0f; // a ray this short hits nothing
+    if (len > 1e-4f) {
+      const float invLen = 1.0f / len;
+      ray.direction.x *= invLen;
+      ray.direction.y *= invLen;
+      ray.direction.z *= invLen;
+      ray.tmax = len;
+    }
+    ray.tmin = 0.0f;
+    ray.skip_id = -1;
+  }
+}
+#pragma float_control(pop)
+#endif
+
+// One worker's: takes the pairs of the walk in order, finds out which see each
+// other, and makes their transfers in that order.
 class CTransferMaker {
 public:
-  int m_iThread; // Thread ID for per-thread profiling accumulators
-
-  CTransferMaker(transfer_t *all_transfers);
+  CTransferMaker(transfer_t *all_transfers, int iThread);
   ~CTransferMaker();
 
-  FORCEINLINE void TestMakeTransfer(Vector start, Vector stop, int ndxShooter,
-                                    int ndxReceiver) {
+  // Tests one pair. The pairs of a patch come together, then PatchDone.
+  FORCEINLINE void TestMakeTransfer(int ndxShooter, int ndxReceiver) {
 #ifdef VRAD_RTX_CUDA_SUPPORT
     if (g_bUseGPU) {
-      int idx = m_gpuRays.AddToTail();
-      RayBatch &ray = m_gpuRays[idx];
-      ray.origin.x = start.x;
-      ray.origin.y = start.y;
-      ray.origin.z = start.z;
-
-      // OPTIMIZATION: Use normalized direction vector
-      ray.direction.x = stop.x - start.x;
-      ray.direction.y = stop.y - start.y;
-      ray.direction.z = stop.z - start.z;
-
-      float len = VectorLength(*(Vector *)&ray.direction);
-      if (len > 0) {
-        float invLen = 1.0f / len;
-        ray.direction.x *= invLen;
-        ray.direction.y *= invLen;
-        ray.direction.z *= invLen;
-      }
-
-      ray.tmax = len;
-      ray.tmin = 0.0f;
-
-      ray.skip_id = -1;
-
-      PatchPair_t pair;
-      pair.shooter = ndxShooter;
-      pair.receiver = ndxReceiver;
-      m_gpuPairs.AddToTail(pair);
+      if (m_nPairs == m_nPairCapacity)
+        StartBatch();
+      m_pPairs[m_nPairs].shooter = ndxShooter;
+      m_pPairs[m_nPairs].receiver = ndxReceiver;
+      ++m_nPairs;
       return;
     }
 #endif
+    // SDK 2013 behavior: offset BOTH shooter and receiver by 1.0 * normal
+    const GPUVisPatch &from = s_pVisPatches[ndxShooter];
+    const GPUVisPatch &to = s_pVisPatches[ndxReceiver];
+    Vector start(from.origin.x + from.normal.x, from.origin.y + from.normal.y,
+                 from.origin.z + from.normal.z);
+    Vector stop(to.origin.x + to.normal.x, to.origin.y + to.normal.y,
+                to.origin.z + to.normal.z);
     g_RtEnv.AddToRayStream(m_RayStream, start, stop, &m_pResults[m_nTests]);
     m_pShooterPatches[m_nTests] = ndxShooter;
     m_pRecieverPatches[m_nTests] = ndxReceiver;
     ++m_nTests;
   }
 
-  void Finish();
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-  void TraceAll();
-  void ProcessResult(int i);
-
-  struct PatchPair_t {
-    int shooter;
-    int receiver;
-  };
-  CUtlVector<RayBatch> m_gpuRays;
-  CUtlVector<PatchPair_t> m_gpuPairs;
-  CUtlVector<RayResult> m_gpuResults;
-#endif
-
-  transfer_t *m_AllTransfers;
+  void PatchDone(int patchnum);
+  void Finish(); // after the last patch
 
   // FAST VISITATION: Use patch IDs to avoid memset(0) every row
   int *m_faceTestedPatch;
   int *m_dispTestedPatch;
 
 private:
+  transfer_t *m_AllTransfers;
+  VisProfile_t &m_Profile;
+
+#ifdef VRAD_RTX_CUDA_SUPPORT
+  void StartBatch();
+  void FlushBatch();
+  const unsigned char *TraceOnHostRays();
+
+  // The batch: in the slot's pinned buffer, or in m_hostPairs without slots.
+  // It may end in the middle of a patch.
+  GPUPatchPair *m_pPairs;
+  int m_nPairs;
+  int m_nPairCapacity; // 0 between batches
+  int m_iSlot;
+  struct DonePatch_t {
+    int patch;
+    int endPair; // its pairs in the batch end before this one
+  };
+  CUtlVector<DonePatch_t> m_donePatches;
+
+  CUtlVector<GPUPatchPair> m_hostPairs;
+  CUtlVector<RayBatch> m_hostRays;
+  CUtlVector<RayResult> m_hostResults;
+  CUtlVector<unsigned char> m_hostVisible;
+#endif
+
   int m_nTests;
   RayTracingSingleResult *m_pResults;
   int *m_pShooterPatches;
   int *m_pRecieverPatches;
   // with -textureshadows the stream's rays take the alpha test of the props
-  // (the GPU's TraceBatch always does); declared before the stream that uses it
+  // (the GPU's any-hit program always does); declared before the stream that
+  // uses it
   IStreamTransparentCallback *m_pCoverage;
   RayStream m_RayStream;
 };
 
-CTransferMaker::CTransferMaker(transfer_t *all_transfers)
-    : m_AllTransfers(all_transfers), m_nTests(0), m_iThread(0),
+CTransferMaker::CTransferMaker(transfer_t *all_transfers, int iThread)
+    : m_AllTransfers(all_transfers), m_Profile(s_visProfile[iThread]),
+#ifdef VRAD_RTX_CUDA_SUPPORT
+      m_pPairs(NULL), m_nPairs(0), m_nPairCapacity(0), m_iSlot(-1),
+#endif
+      m_nTests(0),
       m_pCoverage(g_bTextureShadows ? CreatePatchVisibilityCoverage() : NULL),
       m_RayStream(m_pCoverage) {
   m_pResults = (RayTracingSingleResult *)calloc(
@@ -156,14 +245,6 @@ CTransferMaker::CTransferMaker(transfer_t *all_transfers)
     m_faceTestedPatch[i] = -1;
     m_dispTestedPatch[i] = -1;
   }
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-  if (g_bUseGPU) {
-    m_gpuRays.EnsureCapacity(MAX_PATCHES);
-    m_gpuPairs.EnsureCapacity(MAX_PATCHES);
-    m_gpuResults.EnsureCapacity(MAX_PATCHES);
-  }
-#endif
 }
 
 CTransferMaker::~CTransferMaker() {
@@ -175,26 +256,18 @@ CTransferMaker::~CTransferMaker() {
   free(m_dispTestedPatch);
 }
 
-void CTransferMaker::Finish() {
+void CTransferMaker::PatchDone(int patchnum) {
 #ifdef VRAD_RTX_CUDA_SUPPORT
   if (g_bUseGPU) {
-    TraceAll();
-    int count = m_gpuRays.Count();
-    for (int i = 0; i < count; ++i) {
-      ProcessResult(i);
-    }
-    m_gpuRays.RemoveAll();
-    m_gpuPairs.RemoveAll();
-    m_gpuResults.RemoveAll();
+    DonePatch_t done = {patchnum, m_nPairs};
+    m_donePatches.AddToTail(done);
     return;
   }
 #endif
   g_RtEnv.FinishRayStream(m_RayStream);
+  m_Profile.rays += m_nTests;
 
-  if (m_nTests > 0) {
-    g_tRaysTraced[m_iThread] += m_nTests;
-  }
-
+  double start = Plat_FloatTime();
   for (int i = 0; i < m_nTests; i++) {
     // Visible if: no hit found, or hit is at/beyond endpoint (matching
     // Reference SDK), and with -textureshadows the transparent triangles on
@@ -206,30 +279,80 @@ void CTransferMaker::Finish() {
     }
   }
   m_nTests = 0;
+  MakeScales(patchnum, m_AllTransfers);
+  m_Profile.transfers += Plat_FloatTime() - start;
+}
+
+void CTransferMaker::Finish() {
+#ifdef VRAD_RTX_CUDA_SUPPORT
+  FlushBatch();
+#endif
 }
 
 #ifdef VRAD_RTX_CUDA_SUPPORT
-void CTransferMaker::TraceAll() {
-  int rayCount = m_gpuRays.Count();
-  if (rayCount > 0) {
-    g_tRaysTraced[m_iThread] += rayCount;
+void CTransferMaker::StartBatch() {
+  FlushBatch();
 
-    m_gpuResults.SetCount(rayCount);
-
+  if (s_nVisSlots > 0) {
     double start = Plat_FloatTime();
-    RayTraceOptiX::TraceBatch(m_gpuRays.Base(), m_gpuResults.Base(), rayCount);
-    double end = Plat_FloatTime();
-
-    g_tVisWaitTime[m_iThread] += (end - start);
+    m_iSlot = AcquireVisSlot();
+    m_Profile.gpuWait += Plat_FloatTime() - start;
+    m_pPairs = RayTraceOptiX::VisSlotPairs(m_iSlot);
+  } else {
+    m_hostPairs.SetCount(VIS_BATCH_PAIRS);
+    m_pPairs = m_hostPairs.Base();
   }
+  m_nPairCapacity = VIS_BATCH_PAIRS;
 }
 
-void CTransferMaker::ProcessResult(int i) {
+const unsigned char *CTransferMaker::TraceOnHostRays() {
+  m_hostRays.SetCount(VIS_BATCH_PAIRS);
+  m_hostResults.SetCount(VIS_BATCH_PAIRS);
+  m_hostVisible.SetCount(VIS_BATCH_PAIRS);
+  MakeHostRays(m_pPairs, m_nPairs, m_hostRays.Base());
+  RayTraceOptiX::TraceBatch(m_hostRays.Base(), m_hostResults.Base(), m_nPairs);
   // Visible if: no hit found, or hit is at/beyond endpoint
-  if (m_gpuResults[i].hit_id == -1 ||
-      m_gpuResults[i].hit_t >= m_gpuRays[i].tmax) {
-    MakeTransfer(m_gpuPairs[i].shooter, m_gpuPairs[i].receiver, m_AllTransfers);
+  for (int i = 0; i < m_nPairs; i++)
+    m_hostVisible[i] = m_hostResults[i].hit_id == -1 ||
+                       m_hostResults[i].hit_t >= m_hostRays[i].tmax;
+  return m_hostVisible.Base();
+}
+
+// Traces the batch and makes its transfers. m_AllTransfers holds the list of
+// one patch at a time, so the pairs are taken in order and a patch's list is
+// closed (MakeScales) before the next patch's first pair.
+void CTransferMaker::FlushBatch() {
+  double start = Plat_FloatTime();
+  const unsigned char *pVisible = NULL;
+  if (m_nPairs > 0)
+    pVisible = m_iSlot >= 0 ? RayTraceOptiX::TraceVisSlot(m_iSlot, m_nPairs)
+                            : TraceOnHostRays();
+  double traced = Plat_FloatTime();
+
+  int i = 0;
+  for (int k = 0; k < m_donePatches.Count(); k++) {
+    for (; i < m_donePatches[k].endPair; i++) {
+      if (pVisible[i])
+        MakeTransfer(m_pPairs[i].shooter, m_pPairs[i].receiver, m_AllTransfers);
+    }
+    MakeScales(m_donePatches[k].patch, m_AllTransfers);
   }
+  // the first pairs of a patch that goes on in the next batch
+  for (; i < m_nPairs; i++) {
+    if (pVisible[i])
+      MakeTransfer(m_pPairs[i].shooter, m_pPairs[i].receiver, m_AllTransfers);
+  }
+
+  m_Profile.rays += m_nPairs;
+  m_Profile.gpuWait += traced - start;
+  m_Profile.transfers += Plat_FloatTime() - traced;
+
+  m_donePatches.RemoveAll();
+  if (m_iSlot >= 0)
+    ReleaseVisSlot(m_iSlot);
+  m_iSlot = -1;
+  m_pPairs = NULL;
+  m_nPairs = m_nPairCapacity = 0;
 }
 #endif
 
@@ -282,82 +405,30 @@ void PvsForOrigin(Vector &org, byte *pvs) {
   DecompressVis(&dvisdata[visofs], pvs);
 }
 
-void TestPatchToPatch(int ndxPatch1, int ndxPatch2, Vector const &p1, int head,
-                      transfer_t *transfers, CTransferMaker &transferMaker,
-                      int iThread) {
-  Vector tmp;
+static void TestPatchToPatch(int ndxPatch1, int ndxPatch2,
+                             CTransferMaker &transferMaker) {
+  const GPUVisPatch &patch = s_pVisPatches[ndxPatch1];
 
-  //
-  // get patches
-  //
-  if (ndxPatch1 == g_Patches.InvalidIndex() ||
-      ndxPatch2 == g_Patches.InvalidIndex())
-    return;
+  while (ndxPatch2 != g_Patches.InvalidIndex()) {
+    const GPUVisPatch &patch2 = s_pVisPatches[ndxPatch2];
 
-  CPatch *patch = &g_Patches.Element(ndxPatch1);
-  CPatch *patch2 = &g_Patches.Element(ndxPatch2);
-
-  if (patch2->child1 != g_Patches.InvalidIndex()) {
     // check to see if we should use a child node instead
-
-    VectorSubtract(patch->origin, patch2->origin, tmp);
     // SQRT( 1/4 )
     // FIXME: should be based on form-factor (ie. include visible angle, etc)
-    if (DotProduct(tmp, tmp) * 0.0625 < patch2->area) {
-      TestPatchToPatch(ndxPatch1, patch2->child1, p1, head, transfers,
-                       transferMaker, iThread);
-      TestPatchToPatch(ndxPatch1, patch2->child2, p1, head, transfers,
-                       transferMaker, iThread);
-      return;
+    if (patch2.child1 != g_Patches.InvalidIndex() &&
+        (double)VisDistSqr(patch.origin, patch2.origin) * 0.0625 <
+            (double)patch2.area) {
+      TestPatchToPatch(ndxPatch1, patch2.child1, transferMaker);
+      ndxPatch2 = patch2.child2;
+      continue;
     }
-  }
 
-  // check vis between patch and patch2
-  // if bit has not already been set
-  //  && v2 is not behind light plane
-  //  && v2 is visible from v1
-  if (DotProduct(patch2->origin, patch->normal) >
-      patch->planeDist + PLANE_TEST_EPSILON) {
-    // SDK 2013 behavior: offset BOTH shooter and receiver by 1.0 * normal
-    Vector p2;
-    VectorAdd(patch2->origin, patch2->normal, p2);
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-    if (g_bUseGPU) {
-      int idx = transferMaker.m_gpuRays.AddToTail();
-      RayBatch &ray = transferMaker.m_gpuRays[idx];
-      ray.origin.x = p1.x;
-      ray.origin.y = p1.y;
-      ray.origin.z = p1.z;
-
-      // Set direction FIRST (p2 - p1), then normalize
-      ray.direction.x = p2.x - p1.x;
-      ray.direction.y = p2.y - p1.y;
-      ray.direction.z = p2.z - p1.z;
-
-      float len = VectorLength(*(Vector *)&ray.direction);
-      if (len > 1e-4f) {
-        float invLen = 1.0f / len;
-        ray.direction.x *= invLen;
-        ray.direction.y *= invLen;
-        ray.direction.z *= invLen;
-        ray.tmax = len;
-      } else {
-        ray.tmax = 0.0f; // Skip backward/zero rays
-      }
-      ray.tmin = 0.0f;
-
-      ray.skip_id = -1;
-
-      CTransferMaker::PatchPair_t pair;
-      pair.shooter = ndxPatch1;
-      pair.receiver = ndxPatch2;
-      transferMaker.m_gpuPairs.AddToTail(pair);
-      return;
-    }
-#endif
-
-    transferMaker.TestMakeTransfer(p1, p2, ndxPatch1, ndxPatch2);
+    // check vis between patch and patch2
+    // if v2 is not behind light plane
+    //  && v2 is visible from v1
+    if (InFrontOf(patch2.origin, patch))
+      transferMaker.TestMakeTransfer(ndxPatch1, ndxPatch2);
+    return;
   }
 }
 
@@ -365,45 +436,23 @@ void TestPatchToPatch(int ndxPatch1, int ndxPatch2, Vector const &p1, int head,
 ==============
 TestPatchToFace
 
-Sets vis bits for all patches in the face
+Tests the patch against all patches in the face
 ==============
 */
-void TestPatchToFace(unsigned patchnum, int facenum, Vector const &p1, int head,
-                     transfer_t *transfers, CTransferMaker &transferMaker,
-                     int iThread) {
-  if (faceParents.Element(facenum) == g_Patches.InvalidIndex() ||
-      patchnum == g_Patches.InvalidIndex())
+static void TestPatchToFace(int patchnum, int facenum,
+                            CTransferMaker &transferMaker) {
+  int ndxPatch2 = faceParents.Element(facenum);
+  if (ndxPatch2 == g_Patches.InvalidIndex())
     return;
 
-  CPatch *patch = &g_Patches.Element(patchnum);
-  CPatch *patch2 = &g_Patches.Element(faceParents.Element(facenum));
-
   // if emitter is behind that face plane, skip all patches
+  if (!InFrontOf(s_pVisPatches[patchnum].origin, s_pVisPatches[ndxPatch2]))
+    return;
 
-  CPatch *pNextPatch;
-
-  if (patch2 && DotProduct(patch->origin, patch2->normal) >
-                    patch2->planeDist + PLANE_TEST_EPSILON) {
-    // we need to do a real test
-    for (; patch2; patch2 = pNextPatch) {
-      // next patch
-      pNextPatch = NULL;
-      if (patch2->ndxNextParent != g_Patches.InvalidIndex()) {
-        pNextPatch = &g_Patches.Element(patch2->ndxNextParent);
-      }
-
-      /*
-      // skip patches too far away
-      VectorSubtract( patch->origin, patch2->origin, tmp );
-      if (DotProduct( tmp, tmp ) > 512 * 512)
-              continue;
-      */
-
-      int ndxPatch2 = patch2 - g_Patches.Base();
-      TestPatchToPatch(patchnum, ndxPatch2, p1, head, transfers, transferMaker,
-                       iThread);
-    }
-  }
+  // we need to do a real test
+  for (; ndxPatch2 != g_Patches.InvalidIndex();
+       ndxPatch2 = s_pVisPatches[ndxPatch2].ndxNextParent)
+    TestPatchToPatch(patchnum, ndxPatch2, transferMaker);
 }
 
 struct ClusterDispList_t {
@@ -480,19 +529,14 @@ void AddStaticPropPatchesToClusterTable(void) {
 ==============
 BuildVisRow
 
-Calc vis bits from a single patch
+Tests a single patch against everything in its PVS
 ==============
 */
-void BuildVisRow(int patchnum, byte *pvs, int head, transfer_t *transfers,
-                 CTransferMaker &transferMaker, int iThread) {
+static void BuildVisRow(int patchnum, const byte *pvs,
+                        CTransferMaker &transferMaker) {
   int j, k, l, leafIndex;
-  CPatch *patch;
   dleaf_t *leaf;
-
-  patch = &g_Patches.Element(patchnum);
-
-  Vector p1;
-  VectorAdd(patch->origin, patch->normal, p1);
+  const int faceNumber = s_pVisPatches[patchnum].faceNumber;
 
   for (j = 0; j < dvis->numclusters; j++) {
     if (!(pvs[(j) >> 3] & (1 << ((j) & 7)))) {
@@ -512,10 +556,9 @@ void BuildVisRow(int patchnum, byte *pvs, int head, transfer_t *transfers,
         transferMaker.m_faceTestedPatch[l] = patchnum;
 
         // don't check patches on the same face
-        if (patch->faceNumber == l)
+        if (faceNumber == l)
           continue;
-        TestPatchToFace(patchnum, l, p1, head, transfers, transferMaker,
-                        iThread);
+        TestPatchToFace(patchnum, l, transferMaker);
       }
     }
 
@@ -528,11 +571,10 @@ void BuildVisRow(int patchnum, byte *pvs, int head, transfer_t *transfers,
       transferMaker.m_dispTestedPatch[ndxFace] = patchnum;
 
       // don't check patches on the same face
-      if (patch->faceNumber == ndxFace)
+      if (faceNumber == ndxFace)
         continue;
 
-      TestPatchToFace(patchnum, ndxFace, p1, head, transfers, transferMaker,
-                      iThread);
+      TestPatchToFace(patchnum, ndxFace, transferMaker);
     }
 
     // Test static prop patches in this cluster
@@ -540,15 +582,13 @@ void BuildVisRow(int patchnum, byte *pvs, int head, transfer_t *transfers,
       int staticPropPatchCount = g_ClusterStaticPropPatches[j].patches.Count();
       for (int i = 0; i < staticPropPatchCount; i++) {
         int nPatchIdx = g_ClusterStaticPropPatches[j].patches[i];
-        if ((unsigned)nPatchIdx != patchnum) {
-          TestPatchToPatch(patchnum, nPatchIdx, p1, head, transfers,
-                           transferMaker, iThread);
+        if (nPatchIdx != patchnum) {
+          TestPatchToPatch(patchnum, nPatchIdx, transferMaker);
         }
       }
     }
   }
 }
-// Msg("%d) Transfers: %5d\n", patchnum, patch->numtransfers);
 
 /*
 ===========
@@ -557,410 +597,68 @@ BuildVisLeafs
   This is run by multiple threads
 ===========
 */
-
-transfer_t *BuildVisLeafs_Start() {
-  return (transfer_t *)calloc(1, MAX_PATCHES * sizeof(transfer_t));
-}
-
-// Auto-scaled GPU ray batch size based on available physical RAM.
-// Each ray in the batch costs ~72 bytes (RayBatch + PatchPair + RayResult).
-// With 12+ threads, large batches can create significant commit pressure.
-// Scale from 256K (tight RAM) to 2M (plenty of RAM).
-static int GetAutoScaledGPURayBatch() {
-  static int s_cachedBatch = 0;
-  if (s_cachedBatch > 0)
-    return s_cachedBatch;
-
-  // Default: 2M rays per batch
-  s_cachedBatch = 2 * 1024 * 1024;
-
-#ifdef _WIN32
-  MEMORYSTATUSEX memInfo;
-  memInfo.dwLength = sizeof(memInfo);
-  if (GlobalMemoryStatusEx(&memInfo)) {
-    unsigned long long availGB = memInfo.ullAvailPhys / (1024ULL * 1024 * 1024);
-    if (availGB < 8) {
-      s_cachedBatch = 256 * 1024; // 256K rays - ~18 MB per thread
-      Msg("GPU ray batch: 256K (%.1f GB RAM available)\n",
-          (float)memInfo.ullAvailPhys / (1024.0f * 1024 * 1024));
-    } else if (availGB < 16) {
-      s_cachedBatch = 512 * 1024; // 512K rays - ~36 MB per thread
-      Msg("GPU ray batch: 512K (%.1f GB RAM available)\n",
-          (float)memInfo.ullAvailPhys / (1024.0f * 1024 * 1024));
-    } else if (availGB < 32) {
-      s_cachedBatch = 1024 * 1024; // 1M rays - ~72 MB per thread
-      Msg("GPU ray batch: 1M (%.1f GB RAM available)\n",
-          (float)memInfo.ullAvailPhys / (1024.0f * 1024 * 1024));
-    } else {
-      Msg("GPU ray batch: 2M (%.1f GB RAM available)\n",
-          (float)memInfo.ullAvailPhys / (1024.0f * 1024 * 1024));
-    }
-  }
-#endif
-
-  return s_cachedBatch;
-}
-#define MAX_GPU_RAY_BATCH GetAutoScaledGPURayBatch()
-
-// If PatchCB is non-null, it is called after each row is generated (used by
-// MPI).
-void BuildVisLeafs_Cluster(int threadnum, transfer_t *transfers, int iCluster,
-                           CTransferMaker &transferMaker,
-                           void (*PatchCB)(int iThread, int patchnum,
-                                           CPatch *patch)) {
-  byte pvs[(MAX_MAP_CLUSTERS + 7) / 8];
-  CPatch *patch;
-  int head;
-
-  double pvsStart = Plat_FloatTime();
-  DecompressVis(&dvisdata[dvis->bitofs[iCluster][DVIS_PVS]], pvs);
-  double pvsEnd = Plat_FloatTime();
-
-  g_tPVSDecompTime[threadnum] += (pvsEnd - pvsStart);
-  head = 0;
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-  // GPU path: batch rays across patches, flush when buffer exceeds threshold.
-  // This keeps GPU kernel launches large (good utilization) while bounding
-  // per-thread memory to ~72 MB instead of the previous unbounded growth
-  // that could reach 3-5 GB per thread on dense maps.
-  CUtlVector<int> patchRayOffsets;
-  CUtlVector<int> clusterPatches;
-  int lastFlushedPatch =
-      0; // Index into clusterPatches of first unprocessed patch
-#endif
-
-  if (clusterChildren.Element(iCluster) != clusterChildren.InvalidIndex()) {
-    CPatch *pNextPatch;
-    for (patch = &g_Patches.Element(clusterChildren.Element(iCluster)); patch;
-         patch = pNextPatch) {
-      pNextPatch = NULL;
-      if (patch->ndxNextClusterChild != g_Patches.InvalidIndex()) {
-        pNextPatch = &g_Patches.Element(patch->ndxNextClusterChild);
-      }
-
-      int patchnum = patch - g_Patches.Base();
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-      if (g_bUseGPU) {
-        clusterPatches.AddToTail(patchnum);
-        patchRayOffsets.AddToTail(transferMaker.m_gpuRays.Count());
-      }
-#endif
-
-      // build to all other world clusters
-      double start = Plat_FloatTime();
-      BuildVisRow(patchnum, pvs, head, transfers, transferMaker, threadnum);
-      double end = Plat_FloatTime();
-
-      g_tVisCPUPrepTime[threadnum] += (end - start);
-      g_tClusterIterTime[threadnum] += (end - start);
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-      if (g_bUseGPU) {
-        // Flush if ray buffer exceeds threshold
-        if (transferMaker.m_gpuRays.Count() >= MAX_GPU_RAY_BATCH) {
-          patchRayOffsets.AddToTail(transferMaker.m_gpuRays.Count());
-          transferMaker.TraceAll();
-
-          // Process results for all patches accumulated since last flush
-          for (int i = lastFlushedPatch; i < clusterPatches.Count(); i++) {
-            int pn = clusterPatches[i];
-            int rstart = patchRayOffsets[i - lastFlushedPatch];
-            int rend = patchRayOffsets[i - lastFlushedPatch + 1];
-            for (int j = rstart; j < rend; j++) {
-              transferMaker.ProcessResult(j);
-            }
-            MakeScales(pn, transfers);
-            if (PatchCB)
-              PatchCB(threadnum, pn, &g_Patches.Element(pn));
-          }
-          lastFlushedPatch = clusterPatches.Count();
-
-          // Clear buffers and offsets for next batch
-          transferMaker.m_gpuRays.RemoveAll();
-          transferMaker.m_gpuPairs.RemoveAll();
-          transferMaker.m_gpuResults.RemoveAll();
-          patchRayOffsets.RemoveAll();
-        }
-        continue; // Skip the CPU Finish/MakeScales below
-      }
-#endif
-
-      // CPU path: process per-patch immediately
-      transferMaker.Finish();
-      MakeScales(patchnum, transfers);
-      if (PatchCB)
-        PatchCB(threadnum, patchnum, patch);
-    }
-  }
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-  // Flush any remaining rays from the last partial batch
-  if (g_bUseGPU && clusterPatches.Count() > lastFlushedPatch) {
-    patchRayOffsets.AddToTail(transferMaker.m_gpuRays.Count());
-    transferMaker.TraceAll();
-
-    for (int i = lastFlushedPatch; i < clusterPatches.Count(); i++) {
-      int pn = clusterPatches[i];
-      int rstart = patchRayOffsets[i - lastFlushedPatch];
-      int rend = patchRayOffsets[i - lastFlushedPatch + 1];
-      for (int j = rstart; j < rend; j++) {
-        transferMaker.ProcessResult(j);
-      }
-      MakeScales(pn, transfers);
-      if (PatchCB)
-        PatchCB(threadnum, pn, &g_Patches.Element(pn));
-    }
-
-    transferMaker.m_gpuRays.RemoveAll();
-    transferMaker.m_gpuPairs.RemoveAll();
-    transferMaker.m_gpuResults.RemoveAll();
-  }
-#endif
-}
-
-void BuildVisLeafs_End(transfer_t *transfers) { free(transfers); }
-
-// Separate function for GPU path to avoid macro mess in BuildVisLeafs
-#ifdef VRAD_RTX_CUDA_SUPPORT
-void BuildVisLeafs_GPU(int threadnum, void *pUserData) {
-  transfer_t *transfers = BuildVisLeafs_Start();
-  // We don't need CTransferMaker for the visibility tracing part,
-  // but we use it via MakeScales which takes transfers.
-  // Actually MakeScales creates the transfer lists in g_Patches.
-
-  // We need buffers for the thread.
-  CUtlVector<int> visibleClusters;
-  CUtlVector<VisiblePair> visiblePairs;
-  CUtlVector<int> shooterPatches;
-
-  // Pre-allocate
-  visibleClusters.EnsureCapacity(dvis->numclusters);
-
-  while (1) {
-    int iCluster = GetThreadWork();
-    if (iCluster == -1)
-      break;
-
-    // 1. Decompress PVS
-    byte pvs[(MAX_MAP_CLUSTERS + 7) / 8];
-    double pvsStart = Plat_FloatTime();
-    DecompressVis(&dvisdata[dvis->bitofs[iCluster][DVIS_PVS]], pvs);
-    double pvsEnd = Plat_FloatTime();
-
-    g_tPVSDecompTime[threadnum] += (pvsEnd - pvsStart);
-
-    // 2. Build Visible Cluster List
-    visibleClusters.RemoveAll();
-    for (int j = 0; j < dvis->numclusters; j++) {
-      if (pvs[j >> 3] & (1 << (j & 7))) {
-        visibleClusters.AddToTail(j);
-      }
-    }
-
-    // 3. Gather Shooter Patches
-    shooterPatches.RemoveAll();
-    if (clusterChildren.Element(iCluster) != clusterChildren.InvalidIndex()) {
-      CPatch *pNextPatch;
-      for (CPatch *patch =
-               &g_Patches.Element(clusterChildren.Element(iCluster));
-           patch; patch = pNextPatch) {
-        pNextPatch = NULL;
-        if (patch->ndxNextClusterChild != g_Patches.InvalidIndex()) {
-          pNextPatch = &g_Patches.Element(patch->ndxNextClusterChild);
-        }
-        shooterPatches.AddToTail(patch - g_Patches.Base());
-      }
-    }
-
-    if (shooterPatches.Count() == 0 || visibleClusters.Count() == 0)
-      continue;
-
-    // 4. Trace on GPU
-    double start = Plat_FloatTime();
-    RayTraceOptiX::TraceClusterVisibility(shooterPatches, visibleClusters,
-                                          visiblePairs);
-    double end = Plat_FloatTime();
-
-    g_tVisWaitTime[threadnum] += (end - start);
-    g_tClusterIterTime[threadnum] += (end - start);
-
-    // 5. Process Results
-    // visiblePairs contains {shooter, receiver} indices
-    for (int i = 0; i < visiblePairs.Count(); i++) {
-      MakeTransfer(visiblePairs[i].shooter, visiblePairs[i].receiver,
-                   transfers);
-    }
-
-    // 6. Finalize Transfers (MakeScales)
-    for (int i = 0; i < shooterPatches.Count(); i++) {
-      MakeScales(shooterPatches[i], transfers);
-    }
-  }
-
-  BuildVisLeafs_End(transfers);
-}
-#endif
-
-void BuildVisLeafs(int threadnum, void *pUserData) {
-#if 0 // DISABLED: Brute-force GPU visibility creates too many transfers (~1.7
-      // billion). Instead, use the hybrid approach in BuildVisLeafs_Cluster
-      // which uses CPU hierarchical subdivision + GPU ray tracing via
-      // CTransferMaker.
-#ifdef VRAD_RTX_CUDA_SUPPORT
-  if (g_bUseGPU) {
-    BuildVisLeafs_GPU(threadnum, pUserData);
-    return;
-  }
-#endif
-#endif
-
-  transfer_t *transfers = BuildVisLeafs_Start();
-  CTransferMaker transferMaker(transfers);
-  transferMaker.m_iThread = threadnum;
-
-  while (1) {
-    //
-    // build a minimal BSP tree that only
-    // covers areas relevent to the PVS
-    //
-    // JAY: Now this returns a cluster index
-    int iCluster = GetThreadWork();
-    if (iCluster == -1)
-      break;
-
-    BuildVisLeafs_Cluster(threadnum, transfers, iCluster, transferMaker, NULL);
-  }
-
-  BuildVisLeafs_End(transfers);
-}
-
-//-----------------------------------------------------------------------------
-// GPU Visibility Initialization
-//-----------------------------------------------------------------------------
-#ifdef VRAD_RTX_CUDA_SUPPORT
-static bool s_bVisDataUploaded = false;
-
-struct FlatFaceList_t {
-  CUtlVector<int> faces;
-};
-
-void InitGPUVisibility() {
-  if (!g_bUseGPU || s_bVisDataUploaded)
-    return;
-
-  Msg("Initializing GPU Visibility Data...\n");
+static void BuildVisLeafs(int threadnum, void *pUserData) {
   double start = Plat_FloatTime();
+  transfer_t *transfers =
+      (transfer_t *)calloc(1, MAX_PATCHES * sizeof(transfer_t));
+  CTransferMaker transferMaker(transfers, threadnum);
+  byte pvs[(MAX_MAP_CLUSTERS + 7) / 8];
 
-  // 1. Flatten Cluster -> Faces (Leaves + Displacements) -> THEN TO PATCHES
-  // We already have g_ClusterDispFaces. We need to walk leaves too.
+  int iCluster;
+  while ((iCluster = GetThreadWork()) != -1) {
+    DecompressVis(&dvisdata[dvis->bitofs[iCluster][DVIS_PVS]], pvs);
 
-  CUtlVector<int> clusterLeafOffsets;
-  CUtlVector<int> clusterLeafIndices;
-
-  clusterLeafOffsets.AddToTail(0);
-
-  for (int iCluster = 0; iCluster < dvis->numclusters; iCluster++) {
-    // Collect all faces for this cluster, then expand to leaf patches
-    CUtlVector<int> facesInCluster;
-
-    // Leaf Faces
-    for (int leafIndex = 0; leafIndex < g_ClusterLeaves[iCluster].leafCount;
-         leafIndex++) {
-      int leafID = g_ClusterLeaves[iCluster].leafs[leafIndex];
-      dleaf_t *leaf = &dleafs[leafID];
-      for (int k = 0; k < leaf->numleaffaces; k++) {
-        int faceIdx = dleaffaces[leaf->firstleafface + k];
-        facesInCluster.AddToTail(faceIdx);
-      }
-    }
-
-    // Displacement Faces
-    if (iCluster < g_ClusterDispFaces.Count()) {
-      const CUtlVector<int> &dispFaces = g_ClusterDispFaces[iCluster].dispFaces;
-      for (int i = 0; i < dispFaces.Count(); i++) {
-        facesInCluster.AddToTail(dispFaces[i]);
-      }
-    }
-
-    // Now convert faces to leaf patches
-    for (int i = 0; i < facesInCluster.Count(); ++i) {
-      int faceIdx = facesInCluster[i];
-      if (g_FacePatches.Element(faceIdx) != g_FacePatches.InvalidIndex()) {
-        // Iterate linked list of patches for this face
-        CPatch *pNextPatch = NULL;
-        for (CPatch *pPatch =
-                 &g_Patches.Element(g_FacePatches.Element(faceIdx));
-             pPatch; pPatch = pNextPatch) {
-
-          pNextPatch = NULL;
-          if (pPatch->ndxNext != g_Patches.InvalidIndex()) {
-            pNextPatch = &g_Patches.Element(pPatch->ndxNext);
-          }
-
-          // Only add LEAF patches (patches with no children or valid
-          // cluster?) Actually in VRAD, patches with children are "parents"
-          // and we generally don't test against them? "if (patch->child1 !=
-          // g_Patches.InvalidIndex()) continue;"
-          if (pPatch->child1 == g_Patches.InvalidIndex()) {
-            clusterLeafIndices.AddToTail(pPatch - g_Patches.Base());
-          }
-        }
-      }
-    }
-
-    clusterLeafOffsets.AddToTail(clusterLeafIndices.Count());
-  }
-
-  // 2. Face -> Root Patch Mapping (Unchanged, kept for reference if needed,
-  // though we might not need it for Leafs anymore) Actually the kernel
-  // probably won't use this if we feed it leaves directly.
-  CUtlVector<int> faceParentPatch;
-  faceParentPatch.SetCount(numfaces);
-  for (int i = 0; i < numfaces; i++) {
-    // faceParents contains the index of the first patch for the face
-    // We can just use that. If invalid, store -1.
-    if (i < faceParents.Count()) {
-      faceParentPatch[i] = faceParents[i];
-    } else {
-      faceParentPatch[i] = -1;
+    for (int patchnum = clusterChildren.Element(iCluster);
+         patchnum != g_Patches.InvalidIndex();
+         patchnum = g_Patches.Element(patchnum).ndxNextClusterChild) {
+      BuildVisRow(patchnum, pvs, transferMaker);
+      transferMaker.PatchDone(patchnum);
     }
   }
+  transferMaker.Finish();
 
-  // 3. Convert Patches
-  CUtlVector<GPUPatch> gpuPatches;
-  gpuPatches.SetCount(g_Patches.Count());
+  free(transfers);
+  s_visProfile[threadnum].total += Plat_FloatTime() - start;
+}
 
+static void BuildVisPatches() {
+  s_visPatches.SetCount(g_Patches.Count());
   for (int i = 0; i < g_Patches.Count(); i++) {
     const CPatch &src = g_Patches[i];
-    GPUPatch &dst = gpuPatches[i];
-
-    dst.origin.x = src.origin.x;
-    dst.origin.y = src.origin.y;
-    dst.origin.z = src.origin.z;
-
-    dst.normal.x = src.normal.x;
-    dst.normal.y = src.normal.y;
-    dst.normal.z = src.normal.z;
-
-    dst.planeDist = src.planeDist;
-    dst.faceNumber = src.faceNumber;
-    dst.clusterNumber = src.clusterNumber;
+    GPUVisPatch &dst = s_visPatches[i];
+    dst.origin = {src.origin.x, src.origin.y, src.origin.z};
     dst.area = src.area;
+    dst.normal = {src.normal.x, src.normal.y, src.normal.z};
+    dst.planeDist = src.planeDist;
     dst.child1 = src.child1;
     dst.child2 = src.child2;
     dst.ndxNextParent = src.ndxNextParent;
+    dst.faceNumber = src.faceNumber;
   }
+  s_pVisPatches = s_visPatches.Base();
+}
 
-  // 4. Upload
-  RayTraceOptiX::UploadVisibilityData(clusterLeafOffsets, clusterLeafIndices,
-                                      gpuPatches);
+#ifdef VRAD_RTX_CUDA_SUPPORT
+// One slot per worker, or as many as the memory gives. VRAD_VIS_SLOTS=N
+// (environment, off unless set) allows at most N, 0 = rays made on the host:
+// the transfers must not depend on it.
+static void CreateVisSlots() {
+  // a cluster is one worker's, so more slots than clusters are never used
+  int maxSlots = min(min(numthreads, MAX_TOOL_THREADS), dvis->numclusters);
+  if (const char *pLimit = getenv("VRAD_VIS_SLOTS"))
+    maxSlots = min(maxSlots, atoi(pLimit));
 
-  s_bVisDataUploaded = true;
+  s_nVisSlots = RayTraceOptiX::CreateVisSlots(
+      s_pVisPatches, s_visPatches.Count(), VIS_BATCH_PAIRS, maxSlots);
+  s_freeVisSlots.RemoveAll();
+  for (int i = s_nVisSlots - 1; i >= 0; i--)
+    s_freeVisSlots.AddToTail(i);
 
-  double end = Plat_FloatTime();
-  Msg("GPU Visibility Init took %.2f seconds.\n", end - start);
+  if (s_nVisSlots > 0)
+    Msg("  Visibility rays made on the GPU: %d slots for %d threads\n",
+        s_nVisSlots, numthreads);
+  else
+    Msg("  Visibility rays made on the host (no GPU slots)\n");
 }
 #endif
 
@@ -974,12 +672,12 @@ void BuildVisMatrix(void) {
 
   PrintCommitCharge("BuildVisMatrix START");
 
+  BuildVisPatches();
 #ifdef VRAD_RTX_CUDA_SUPPORT
-  if (g_bUseGPU) {
-    InitGPUVisibility();
-    PrintCommitCharge("After InitGPUVisibility");
-  }
+  if (g_bUseGPU)
+    CreateVisSlots();
 #endif
+  double flSetup = Plat_FloatTime() - flStart;
 
 #ifdef MPI
   if (g_bUseMPI) {
@@ -993,8 +691,15 @@ void BuildVisMatrix(void) {
     RunThreadsOn(dvis->numclusters, true, BuildVisLeafs);
     PrintCommitCharge("After RunThreadsOn");
   }
-  double flEnd = Plat_FloatTime();
-  double flWall = flEnd - flStart;
+
+#ifdef VRAD_RTX_CUDA_SUPPORT
+  if (g_bUseGPU)
+    RayTraceOptiX::FreeVisSlots();
+#endif
+  s_visPatches.Purge();
+  s_pVisPatches = NULL;
+
+  double flWall = Plat_FloatTime() - flStart;
   g_flVisMatrixTime = flWall;
 
   uint64 total_transfers = 0;
@@ -1003,46 +708,25 @@ void BuildVisMatrix(void) {
   }
   Msg("BuildVisMatrix complete. Total transfers: %llu\n", total_transfers);
 
-  Msg("\nVisibility Matrix Profile:\n");
-
-  // Sum per-thread profiling accumulators
-  double g_totalVisCPUPrepTime = 0, g_totalVisWaitTime = 0;
-  double g_totalPVSDecompTime = 0, g_totalClusterIterTime = 0;
-#ifdef VRAD_RTX_CUDA_SUPPORT
+  VisProfile_t sum = {};
   for (int t = 0; t < MAX_TOOL_THREADS; t++) {
-    g_totalVisCPUPrepTime += g_tVisCPUPrepTime[t];
-    g_totalVisWaitTime += g_tVisWaitTime[t];
-    g_totalPVSDecompTime += g_tPVSDecompTime[t];
-    g_totalClusterIterTime += g_tClusterIterTime[t];
-    g_TotalRaysTraced += g_tRaysTraced[t];
+    sum.total += s_visProfile[t].total;
+    sum.gpuWait += s_visProfile[t].gpuWait;
+    sum.transfers += s_visProfile[t].transfers;
+    sum.rays += s_visProfile[t].rays;
   }
-#endif
+  g_TotalRaysTraced += sum.rays;
 
+  Msg("\nVisibility Matrix Profile:\n");
   Msg("  Total Rays Traced:      %lld\n", g_TotalRaysTraced);
-  Msg("  Phase Wall Clock:       %.2f s\n", flWall);
-  Msg("  Cumulative CPU Time:    %.2f s (Sum of all threads)\n",
-      g_totalVisCPUPrepTime);
-  Msg("    - PVS Decompression:  %.2f s\n", g_totalPVSDecompTime);
-  Msg("    - Cluster Iteration:  %.2f s\n", g_totalClusterIterTime);
-
-#ifdef VRAD_RTX_CUDA_SUPPORT
-  if (g_bUseGPU) {
-    Msg("  Cumulative GPU Wait:    %.2f s\n", g_totalVisWaitTime);
-
-    double totalCpuActive = g_totalVisCPUPrepTime + g_totalVisWaitTime;
-    if (totalCpuActive > 0 && flWall > 0) {
-      double cpuRatio = g_totalVisCPUPrepTime / totalCpuActive;
-      double gpuRatio = g_totalVisWaitTime / totalCpuActive;
-
-      Msg("  Wall Clock Estimations:\n");
-      Msg("    - CPU Prep (Est):     %.2f s (%.1f%% Utilization)\n",
-          flWall * cpuRatio, cpuRatio * 100.0);
-      Msg("    - GPU Wait (Est):     %.2f s (%.1f%% Utilization)\n",
-          flWall * gpuRatio, gpuRatio * 100.0);
-      Msg("    - Thread Efficiency:  %.1fx\n", totalCpuActive / flWall);
-    }
-  }
-#endif
+  Msg("  Phase Wall Clock:       %.2f s (%.2f s of it setup)\n", flWall,
+      flSetup);
+  Msg("  Thread seconds, summed over %d threads:\n", numthreads);
+  Msg("    %s %.2f s\n", g_bUseGPU ? "- Walk:              " : "- Walk and rays:     ",
+      sum.total - sum.gpuWait - sum.transfers);
+  if (g_bUseGPU)
+    Msg("    - GPU wait:            %.2f s\n", sum.gpuWait);
+  Msg("    - Transfers:           %.2f s\n", sum.transfers);
 }
 
 void FreeVisMatrix(void) {}
