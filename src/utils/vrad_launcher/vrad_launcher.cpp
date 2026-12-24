@@ -9,9 +9,18 @@
 //
 
 #include "stdafx.h"
+#include "../vrad/vismat_reuse.h"
 #include "tier0/icommandline.h"
 #include "tier1/strtools.h"
 #include <direct.h>
+
+// Outlives the DLL, so the HDR pass of -both finds what the LDR pass left.
+static VisHandover s_visHandover = {(int)sizeof(VisHandover),
+                                    VIS_HANDOVER_VERSION};
+
+extern "C" __declspec(dllexport) VisHandover *VRadVisHandover() {
+  return &s_visHandover;
+}
 
 char *GetLastErrorString() {
   static char err[2048];
@@ -84,6 +93,9 @@ int main(int argc, char *argv[]) {
   }
 
   int returnValue = 0;
+  // vrad_rtx.redirect names the first pass's DLL only: the second is another
+  // build, which must not take what the first left.
+  const bool redirected = pModule != NULL;
 
   for (int mode = 0; mode < 2; mode++) {
     if (mode && (!both_arg))
@@ -119,6 +131,7 @@ int main(int argc, char *argv[]) {
 
     if (both_arg)
       strcpy(argv[both_arg], (mode) ? "-hdr" : "-ldr");
+    s_visHandover.passFollows = both_arg && !mode && !redirected;
     returnValue = pDLL->main(argc, argv);
     Sys_UnloadModule(pModule);
     pModule = 0;

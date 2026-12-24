@@ -29,6 +29,7 @@
 #include "phyfile.h"
 #include "proplm.h"
 #include "tier1/KeyValues.h"
+#include "tier1/checksum_md5.h"
 #include "tier1/utldict.h"
 #include "tier1/utlsymbol.h"
 #include "utlvector.h"
@@ -1050,6 +1051,7 @@ public:
       bIsTranslucent = false;
       bIsAlphaTest = false;
       bIsPassBullets = false;
+      allowBackface = false; // was never set without $nocull
       pAlphaTexels = new unsigned char[w * h];
       for (int i = 0; i < h; i++) {
         for (int j = 0; j < w; j++) {
@@ -1071,6 +1073,28 @@ public:
 
 // global to keep the shadow-casting texture list and their alpha bits
 CShadowTextureList g_ShadowTextureList;
+
+// What a ray reads of it at a transparent triangle, for the fingerprint that
+// lets the HDR pass of -both reuse the visibility matrix (vismat_reuse.cpp).
+void HashShadowTextures(MD5Context_t *ctx) {
+  auto add = [ctx](const void *p, int bytes) {
+    MD5Update(ctx, (const unsigned char *)p, bytes);
+  };
+  for (const auto &mat : g_ShadowTextureList.m_MaterialEntries) {
+    add(&mat.textureIndex, sizeof(mat.textureIndex));
+    add(mat.uv, sizeof(mat.uv));
+  }
+  auto &textures = g_ShadowTextureList.m_Textures;
+  for (int i = textures.First(); i != textures.InvalidIndex();
+       i = textures.Next(i)) {
+    const auto &tex = textures.Element(i);
+    add(&i, sizeof(i));
+    add(&tex.width, sizeof(tex.width));
+    add(&tex.height, sizeof(tex.height));
+    add(&tex.allowBackface, sizeof(tex.allowBackface));
+    add(tex.pAlphaTexels, tex.width * tex.height);
+  }
+}
 
 float ComputeCoverageFromTexture(float b0, float b1, float b2, int32 hitID,
                                  bool bBackface) {
