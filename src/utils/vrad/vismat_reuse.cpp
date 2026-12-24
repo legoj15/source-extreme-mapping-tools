@@ -4,6 +4,7 @@
 #include "pacifier.h"
 #include "tier1/checksum_md5.h"
 #include "vismat_reuse.h"
+#include <psapi.h>
 
 extern volatile long long total_transfer;
 extern volatile int max_transfer;
@@ -148,6 +149,7 @@ void Fingerprint(MD5Value_t &digest) {
   }
 
   // the ray scene, and the CPU tracer's tree over it
+  h.Put(g_RtEnv.TriangleMaterials.Count());
   HashItems(h, g_RtEnv.OptimizedTriangleList.Count(), HashTriangle);
   h.Put(g_RtEnv.m_MinBound);
   h.Put(g_RtEnv.m_MaxBound);
@@ -207,18 +209,34 @@ bool VisReuse_Take(void **pHeap) {
   return true;
 }
 
+// Whether the next pass can still allocate all this one did with the lists kept.
+// If it could not, an allocation that failed there would send it down another
+// path (the CPU supersampler, say), and the light would depend on the memory.
+static bool RoomToKeep(unsigned long long bytes, const MEMORYSTATUSEX &mem) {
+  PROCESS_MEMORY_COUNTERS_EX pmc = {};
+  pmc.cb = sizeof(pmc);
+  if (!GetProcessMemoryInfo(GetCurrentProcess(),
+                            (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc)))
+    return false;
+  // Commit: what is free now and what this pass gives back, less the lists,
+  // must hold this pass's peak.
+  if (mem.ullAvailPageFile + pmc.PrivateUsage < pmc.PeakPagefileUsage + bytes)
+    return false;
+  return mem.ullAvailPhys >= bytes; // or paging costs more than it saves
+}
+
 bool VisReuse_Keep(void *heap) {
   VisHandover *block = Handover();
   if (!block || !block->passFollows || !heap)
     return false;
 
-  // Keeping the lists only saves time, so a machine short of RAM does without.
+  // Keeping the lists only saves time: a machine short of memory does without.
   const unsigned long long bytes =
       (unsigned long long)total_transfer * sizeof(transfer_t);
   const bool bOff = getenv("VRAD_NO_VIS_REUSE") != NULL;
   MEMORYSTATUSEX mem = {sizeof(mem)};
   KeptList_t *table = NULL;
-  if (GlobalMemoryStatusEx(&mem) && mem.ullAvailPhys >= bytes && !bOff)
+  if (!bOff && GlobalMemoryStatusEx(&mem) && RoomToKeep(bytes, mem))
     table = (KeptList_t *)HeapAlloc((HANDLE)heap, 0,
                                     g_Patches.Count() * sizeof(KeptList_t));
   if (!table) {
@@ -229,7 +247,7 @@ bool VisReuse_Keep(void *heap) {
     return false;
   }
 
-  // numtransfers stays: the final lighting reads it
+  // numtransfers stays, as in FreeTransferLists
   for (int i = 0; i < g_Patches.Count(); i++) {
     table[i].transfers = g_Patches[i].transfers;
     table[i].numtransfers = g_Patches[i].numtransfers;

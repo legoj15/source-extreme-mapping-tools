@@ -66,7 +66,8 @@ and otherwise builds its own.
   polygon; per face its patch roots, sky and displacement flags; the vis data and each cluster's leaves and faces; the
   ray scene (triangles, vertices, materials, kd tree, and with `-textureshadows` the alpha textures and UVs); `-cuda`,
   `-textureshadows`, the face cull flags and `-StaticPropBounce`. A new input of the matrix belongs in it.
-- **Memory.** The lists are kept only when at least their own size of RAM is free, else freed.
+- **Memory.** The lists are kept only when their own size of RAM is free and enough commit is left for the HDR pass to
+  reach the LDR pass's peak beside them (a failed allocation there would change the light), else freed.
   `VRAD_NO_VIS_REUSE=1` never keeps them. Either changes the time, never the result. Kept lists stay in RAM through
   the HDR pass's direct lighting.
 
@@ -74,3 +75,6 @@ and otherwise builds its own.
 
 `VRAD_TRANSFER_HASH=1` prints a digest of every transfer list, bit for bit and in order.
 `.agents/scripts/vrad_transfer_check.py` compares it between builds on the suite's maps and on any BSP.
+
+`allowBackface` of a shadow texture without `$nocull` was never set before #204 (it is hashed, so it had to be): it is
+false now. Only the CPU tracer with `-textureshadows` and a face cull flag reads it.
