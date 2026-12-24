@@ -590,6 +590,33 @@ static void BuildVisRow(int patchnum, const byte *pvs,
   }
 }
 
+// The workers' unit: a run of one cluster's patches. A whole cluster is too
+// much, one with many patches kept a single worker busy after the others were
+// done. A patch's list does not depend on who makes it.
+struct VisWork_t {
+  int cluster;
+  int firstPatch; // the rest by ndxNextClusterChild
+  int numPatches;
+};
+static const int VIS_WORK_PATCHES = 32;
+static CUtlVector<VisWork_t> s_visWork;
+
+static void BuildVisWork() {
+  s_visWork.RemoveAll();
+  for (int c = 0; c < dvis->numclusters; c++) {
+    int count = 0;
+    for (int patchnum = clusterChildren.Element(c);
+         patchnum != g_Patches.InvalidIndex();
+         patchnum = g_Patches.Element(patchnum).ndxNextClusterChild) {
+      if (count++ % VIS_WORK_PATCHES == 0) {
+        VisWork_t work = {c, patchnum, 0};
+        s_visWork.AddToTail(work);
+      }
+      s_visWork.Tail().numPatches++;
+    }
+  }
+}
+
 /*
 ===========
 BuildVisLeafs
@@ -604,15 +631,19 @@ static void BuildVisLeafs(int threadnum, void *pUserData) {
   CTransferMaker transferMaker(transfers, threadnum);
   byte pvs[(MAX_MAP_CLUSTERS + 7) / 8];
 
-  int iCluster;
-  while ((iCluster = GetThreadWork()) != -1) {
-    DecompressVis(&dvisdata[dvis->bitofs[iCluster][DVIS_PVS]], pvs);
+  int pvsCluster = -1;
+  int iWork;
+  while ((iWork = GetThreadWork()) != -1) {
+    const VisWork_t &work = s_visWork[iWork];
+    if (work.cluster != pvsCluster)
+      DecompressVis(&dvisdata[dvis->bitofs[work.cluster][DVIS_PVS]], pvs);
+    pvsCluster = work.cluster;
 
-    for (int patchnum = clusterChildren.Element(iCluster);
-         patchnum != g_Patches.InvalidIndex();
-         patchnum = g_Patches.Element(patchnum).ndxNextClusterChild) {
+    int patchnum = work.firstPatch;
+    for (int i = 0; i < work.numPatches; i++) {
       BuildVisRow(patchnum, pvs, transferMaker);
       transferMaker.PatchDone(patchnum);
+      patchnum = g_Patches.Element(patchnum).ndxNextClusterChild;
     }
   }
   transferMaker.Finish();
@@ -643,8 +674,8 @@ static void BuildVisPatches() {
 // (environment, off unless set) allows at most N, 0 = rays made on the host:
 // the transfers must not depend on it.
 static void CreateVisSlots() {
-  // a cluster is one worker's, so more slots than clusters are never used
-  int maxSlots = min(min(numthreads, MAX_TOOL_THREADS), dvis->numclusters);
+  // no more slots than there are pieces of work
+  int maxSlots = min(min(numthreads, MAX_TOOL_THREADS), s_visWork.Count());
   if (const char *pLimit = getenv("VRAD_VIS_SLOTS"))
     maxSlots = min(maxSlots, atoi(pLimit));
 
@@ -673,6 +704,7 @@ void BuildVisMatrix(void) {
   PrintCommitCharge("BuildVisMatrix START");
 
   BuildVisPatches();
+  BuildVisWork();
 #ifdef VRAD_RTX_CUDA_SUPPORT
   if (g_bUseGPU)
     CreateVisSlots();
@@ -688,7 +720,7 @@ void BuildVisMatrix(void) {
     Msg("  Launching BuildVisLeafs threads (%d clusters)...\n",
         dvis->numclusters);
     PrintCommitCharge("Before RunThreadsOn");
-    RunThreadsOn(dvis->numclusters, true, BuildVisLeafs);
+    RunThreadsOn(s_visWork.Count(), true, BuildVisLeafs);
     PrintCommitCharge("After RunThreadsOn");
   }
 
@@ -698,6 +730,7 @@ void BuildVisMatrix(void) {
 #endif
   s_visPatches.Purge();
   s_pVisPatches = NULL;
+  s_visWork.Purge();
 
   double flWall = Plat_FloatTime() - flStart;
   g_flVisMatrixTime = flWall;
