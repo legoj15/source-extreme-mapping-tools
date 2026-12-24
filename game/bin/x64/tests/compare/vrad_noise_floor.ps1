@@ -180,9 +180,10 @@ function Compare-Lightmaps {
         [Parameter(Mandatory)][string]$BspB
     )
     $output = python -I $IMAGE_COMPARE lightmaps $BspA $BspB --threshold 100 2>&1
-    $diffMatch = $output | Select-String "Lightmap Difference:\s*([\d.]+)%"
+    # One line per pass (a -both compile has an LDR and an HDR one): the larger figure counts.
+    $diffMatch = @($output | Select-String "Lightmap Difference:\s*([\d.]+)%")
     if ($diffMatch) {
-        $percent = [double]$diffMatch.Matches.Groups[1].Value
+        $percent = ($diffMatch | ForEach-Object { [double]$_.Matches[0].Groups[1].Value } | Measure-Object -Maximum).Maximum
     }
     else {
         $percent = $null
@@ -257,17 +258,20 @@ try {
         $config = $allTests[$name]
         $mapName = $config.MapName
         $extraArgs = @($config.ExtraArgs)
+        # Options only our vrad_rtx.exe knows: not for the reference.
+        $ourArgs = @($config.OurArgs | Where-Object { $_ })
         Write-Host ""
         Write-Host ">>> Test: $name ($mapName) <<<" -ForegroundColor Cyan
 
         # The BSPs are git-ignored fixtures in tests\maps (the VMFs here are tracked); take
-        # one from tests\compare\maps first if someone put it there.
-        $sourceFile = @((Join-Path $MAPS_DIR "$mapName.bsp"), (Join-Path (Join-Path $TESTS_DIR "maps") "$mapName.bsp")) |
+        # one from tests\compare\maps first if someone put it there. A test with SourceBsp
+        # lights that file (a map of an installed game) and nothing else.
+        $sourceFile = @(if ($config.SourceBsp) { $config.SourceBsp } else { (Join-Path $MAPS_DIR "$mapName.bsp"), (Join-Path (Join-Path $TESTS_DIR "maps") "$mapName.bsp") }) |
             Where-Object { Test-Path $_ } | Select-Object -First 1
         if (!$sourceFile -and -not $CompareOnly) {
-            Write-Host "CRITICAL ERROR: Source BSP $mapName.bsp not found in $MAPS_DIR or $(Join-Path $TESTS_DIR 'maps')." -ForegroundColor Red
+            Write-Host "CRITICAL ERROR: Source BSP $(if ($config.SourceBsp) { $config.SourceBsp } else { "$mapName.bsp" }) not found$(if (-not $config.SourceBsp) { " in $MAPS_DIR or $(Join-Path $TESTS_DIR 'maps')" })." -ForegroundColor Red
             $allMeasured = $false
-            $rows += [ordered]@{ Test = $name; Map = $mapName; CpuNoise = "no source"; GpuNoise = "no source"; RefVsCpu = "-"; CpuVsGpu = "no source"; Threshold = "$($config.RefCpuLightmapThreshold) / $($config.CpuGpuLightmapThreshold)"; CpuSeconds = "-"; GpuSeconds = "-" }
+            $rows += [ordered]@{ Test = $name; Map = $mapName; CpuNoise = "no source"; GpuNoise = "no source"; RefVsCpu = "-"; CpuVsGpu = "no source"; Threshold = "$($config.RefCpuLightmapThreshold ?? '-') / $($config.CpuGpuLightmapThreshold)"; CpuSeconds = "-"; GpuSeconds = "-" }
             continue
         }
 
@@ -293,10 +297,11 @@ try {
         }
 
         $seconds = @{ cpu = @(); gpu = @() }
-        $hasRef = (-not $SkipRef) -and (Test-Path $REF_EXE)
+        $wantRef = (-not $SkipRef) -and (-not $config.NoReference)
+        $hasRef = $wantRef -and (Test-Path $REF_EXE)
         if ($CompareOnly) {
-            $hasRef = (-not $SkipRef) -and (Test-Path $legPaths['ref'].Ok)
-            if ((-not $SkipRef) -and (-not $hasRef)) {
+            $hasRef = $wantRef -and (Test-Path $legPaths['ref'].Ok)
+            if ($wantRef -and (-not $hasRef)) {
                 Write-Host "  WARNING: no finished reference compile in $testDir (it failed or was skipped in that run): the 'ref vs CPU' column of this test is empty." -ForegroundColor Yellow
             }
             $missing = @($legs | Where-Object { $_ -ne 'ref' -and -not (Test-Path $legPaths[$_].Ok) })
@@ -324,7 +329,7 @@ try {
             # Interleave the cpu and gpu runs so a drift in the machine's load does not fall on one kind only.
             foreach ($kind in @("cpu", "gpu")) {
                 $leg = "${kind}$k"
-                $toolArgs = $extraArgs + @()
+                $toolArgs = $extraArgs + $ourArgs
                 if ($kind -eq "cpu" -and $Threads -gt 0) { $toolArgs += @("-threads", "$Threads") }
                 $toolArgs += @("-game", $MOD_DIR)
                 if ($kind -eq "gpu") { $toolArgs += "-cuda" }
@@ -372,7 +377,7 @@ try {
             GpuNoise   = Format-Cell $gpuNoise
             RefVsCpu   = if ($null -ne $refStats) { Format-Cell $refStats -Range } else { "-" }
             CpuVsGpu   = Format-Cell $crossStats -Range
-            Threshold  = "$($config.RefCpuLightmapThreshold) / $($config.CpuGpuLightmapThreshold)"
+            Threshold  = "$($config.RefCpuLightmapThreshold ?? '-') / $($config.CpuGpuLightmapThreshold)"
             CpuSeconds = if ($seconds['cpu'].Count -gt 0) { ($seconds['cpu'] | Measure-Object -Average).Average.ToString("F1", [cultureinfo]::InvariantCulture) } else { "-" }
             GpuSeconds = if ($seconds['gpu'].Count -gt 0) { ($seconds['gpu'] | Measure-Object -Average).Average.ToString("F1", [cultureinfo]::InvariantCulture) } else { "-" }
         }

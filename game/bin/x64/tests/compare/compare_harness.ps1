@@ -60,6 +60,7 @@ $GPU_LOG = "$GPU_DIR\$MAP_NAME.log"
 switch ($Tool) {
     'vrad' {
         $EXTRA_ARGS = $TestConfig.ExtraArgs          # array of strings
+        $OUR_ARGS = @($EXTRA_ARGS) + @($TestConfig.OurArgs | Where-Object { $_ })   # the cpu and gpu legs
         $REF_CPU_LIGHTMAP_THRESH = $TestConfig.RefCpuLightmapThreshold
         $CPU_GPU_LIGHTMAP_THRESH = $TestConfig.CpuGpuLightmapThreshold
         $MOD_DIR = "$SDK_ROOT\sourcetest"
@@ -73,13 +74,16 @@ switch ($Tool) {
             LogFile           = Join-Path $WORK_DIR "test_vrad_rtx_$ARCHIVE_SUFFIX.log"
             # The BSPs are git-ignored fixtures in tests\maps (the VMFs here are tracked); take
             # one from tests\compare\maps first if someone put it there.
-            SourceFile        = @((Join-Path $MAPS_DIR "$MAP_NAME.bsp"), (Join-Path $TESTS_DIR "maps\$MAP_NAME.bsp")) |
-                                Where-Object { Test-Path $_ } | Select-Object -First 1
+            # A test with SourceBsp lights that file (a map of an installed game) and nothing else.
+            SourceFile        = if ($TestConfig.SourceBsp) { $TestConfig.SourceBsp } else {
+                                @((Join-Path $MAPS_DIR "$MAP_NAME.bsp"), (Join-Path $TESTS_DIR "maps\$MAP_NAME.bsp")) |
+                                Where-Object { Test-Path $_ } | Select-Object -First 1 }
             SourceKind        = 'map'
             # The SDK install's own vrad.exe, run from its own folder (it loads vrad_dll.dll from there),
             # like the vvis reference. It used to be looked for in game\bin\x64, where nothing puts it.
-            RefExe            = "$SDK_BIN\vrad.exe"
-            RefMissingMessage = "SDK vrad.exe not found at $SDK_BIN\vrad.exe, skipping ref-cpu pass."
+            RefExe            = if ($TestConfig.NoReference) { $null } else { "$SDK_BIN\vrad.exe" }
+            RefMissingMessage = if ($TestConfig.NoReference) { "No ref-cpu pass in this test: $($TestConfig.NoReference)." }
+                                else { "SDK vrad.exe not found at $SDK_BIN\vrad.exe, skipping ref-cpu pass." }
             RefCachedMessages = @("ref-cpu unchanged (BSP and script identical), using cached result.")
             GameArgs          = @("-game", "sourcetest", "-novid", "-sw", "-w", "2560", "-h", "1440", "+sv_cheats 1", "+map $MAP_NAME", "+cl_mouselook 0", "+cl_drawhud 0", "+r_drawviewmodel 0", "+mat_fullbright 2", "+wait 1000", "+screenshot", "+quit")
             GpuLabel          = "vrad_rtx.exe -cuda"
@@ -323,7 +327,7 @@ function Invoke-VradCpuRun {
     Write-LogMessage "vrad_rtx.exe CPU Log: $CPU_LOG"
     $start = Get-Date
     Push-Location $BIN_DIR
-    & ".\vrad_rtx.exe" @EXTRA_ARGS -game $MOD_DIR "$CPU_DIR\$MAP_NAME" *>$null
+    & ".\vrad_rtx.exe" @OUR_ARGS -game $MOD_DIR "$CPU_DIR\$MAP_NAME" *>$null
     Pop-Location
     if ($LASTEXITCODE -ne 0) {
         Write-LogMessage "CRITICAL ERROR: vrad_rtx.exe (control, CPU only) failed with exit code $LASTEXITCODE."
@@ -391,7 +395,7 @@ function Invoke-VradGpuRunSpec {
     Write-LogMessage "vrad_rtx.exe -cuda Log: $GPU_LOG"
     return @{
         FilePath         = Join-Path $BIN_DIR "vrad_rtx.exe"
-        ArgumentList     = @($EXTRA_ARGS) + @("-game", "`"$MOD_DIR`"", "-cuda", "`"$GPU_DIR\$MAP_NAME`"")
+        ArgumentList     = @($OUR_ARGS) + @("-game", "`"$MOD_DIR`"", "-cuda", "`"$GPU_DIR\$MAP_NAME`"")
         WorkingDirectory = $BIN_DIR
     }
 }
@@ -731,9 +735,10 @@ try {
     }
 
     # The reference and the compile caches are keyed on the source file and the test manifest (per-test
-    # parameters like ExtraArgs and tolerances live there, not in this shared harness script).
+    # parameters like ExtraArgs and tolerances live there, not in this shared harness script), and on the
+    # test: two tests of one map (props and hdr_props) write the same reference file with other options.
     $MANIFEST_PATH = Join-Path $PSScriptRoot "${Tool}_tests.psd1"
-    $sourceHash = (Get-FileHash $P.SourceFile -Algorithm SHA256).Hash + ":" + (Get-FileHash $MANIFEST_PATH -Algorithm SHA256).Hash
+    $sourceHash = (Get-FileHash $P.SourceFile -Algorithm SHA256).Hash + ":" + (Get-FileHash $MANIFEST_PATH -Algorithm SHA256).Hash + ":" + $ARCHIVE_SUFFIX
     # ... and each cache on the binary that made its result (size and date), so an SDK update or a
     # rebuilt VBSP is not answered with the old build's output. The vvis tests compile their BSP
     # first: that cache follows the VBSP they use, and the reference built on that BSP follows both.
@@ -751,7 +756,7 @@ try {
 
     # --- Phase 1: ref-cpu (the SDK's reference binary) ---
     # Skip recompilation if the source and test manifest haven't changed.
-    $State.HasReference = Test-Path $P.RefExe
+    $State.HasReference = [bool]$P.RefExe -and (Test-Path $P.RefExe)
     $REF_HASH_FILE = "$REF_DIR\$MAP_NAME.ref_hash"
     $REF_TIME_FILE = "$REF_DIR\$MAP_NAME.ref_time"
     $cachedHash = if (Test-Path $REF_HASH_FILE) { "$(Get-Content $REF_HASH_FILE -Raw)".Trim() } else { "" }
@@ -760,6 +765,9 @@ try {
 
     if ($State.HasReference) {
         if ($needsRefCompile) {
+            # The run overwrites the cached BSP: without its hash, a run that fails or is stopped leaves no
+            # half-made reference that the test it belonged to would take for its own.
+            Remove-Item $REF_HASH_FILE, $REF_TIME_FILE -ErrorAction SilentlyContinue
             $refElapsed = Invoke-ToolStep 'RefRun'
             if ($null -eq $refElapsed) {
                 $State.HasReference = $false

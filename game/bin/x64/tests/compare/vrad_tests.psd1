@@ -5,6 +5,10 @@
 #   MapName             - BSP filename (without extension) in tests\maps\ (or tests\compare\maps\)
 #   ExtraArgs           - Additional vrad arguments (array of strings). They go to all three legs, the SDK's stock vrad.exe included,
 #                         which stops on an option it does not know: only stock options here.
+#   OurArgs             - Options only our vrad_rtx.exe knows (optional). They go to the cpu and gpu legs only.
+#   NoReference         - Why the SDK's vrad.exe cannot light this test (optional): the test then has no ref-cpu leg and
+#                         needs no RefCpu limits.
+#   SourceBsp           - Path of the BSP to light when it is not a fixture (optional): a map of an installed game, lit in a copy.
 #   TimeoutMultiplier   - GPU timeout = ControlTime * Multiplier (+ extension)
 #   RefCpuTolerance    - Max visual diff % for ref-cpu vs cpu
 #   CpuGpuTolerance   - Max visual diff % for cpu vs gpu (GPU)
@@ -310,5 +314,49 @@
         CpuGpuLightmapThreshold = 0.005
         ArchiveSuffix     = "barrel_bump"
         Groups            = @("core")
+    }
+    hdr_props        = @{
+        # The props map with HDR lighting: another light environment and other world lights than the
+        # LDR pass, and the HDR lumps. Nothing else in the core tests writes them (#201).
+        MapName           = "validation_props"
+        ExtraArgs         = @("-hdr", "-textureshadows", "-StaticPropPolys", "-StaticPropLighting")
+        TimeoutMultiplier = 3.0
+        RefCpuTolerance  = 3
+        CpuGpuTolerance = 0.2
+        # Reference against CPU: 0.1677, the known differences the "props" test lists.
+        RefCpuLightmapThreshold = 0.21
+        CpuGpuLightmapThreshold = 0.005
+        ArchiveSuffix     = "hdr_props"
+        Groups            = @("props")
+    }
+    prop_bounce      = @{
+        # Light bounced off static props. The bounce started from random points on each prop triangle, drawn
+        # by the worker threads from one shared generator that is not made for it: two runs of one build
+        # differed by 0.36 to 0.51 %, CPU against GPU by 0.76 to 4.12 % (#202). Fixed points: 0.0000 for all.
+        MapName           = "validation_vrad_staticpropbounce"
+        ExtraArgs         = @("-textureshadows", "-StaticPropPolys", "-StaticPropLighting")
+        OurArgs           = @("-StaticPropBouncePrecise")
+        NoReference       = "vrad.exe has no -StaticPropBouncePrecise"
+        TimeoutMultiplier = 3.0
+        CpuGpuTolerance = 0.2
+        CpuGpuLightmapThreshold = 0.005
+        ArchiveSuffix     = "prop_bounce"
+        Groups            = @("props")
+    }
+    real_coast       = @{
+        # A whole Half-Life 2 map as Valve ships it (displacements, water, detail props, static props,
+        # a 3D skybox), LDR and HDR: the other tests are rooms of a few brushes (#201).
+        MapName           = "d2_coast_11"
+        SourceBsp         = "E:\Steam\steamapps\common\Half-Life 2\hl2\maps\d2_coast_11.bsp"
+        NoReference       = "vrad.exe refuses the static prop version of today's Half-Life 2 maps ('stale map version')"
+        ExtraArgs         = @("-both", "-textureshadows", "-StaticPropPolys", "-StaticPropLighting")
+        TimeoutMultiplier = 3.0
+        CpuGpuTolerance = 0.2
+        # CPU against GPU: 0.0083 LDR, 0.0087 HDR, the same on every run. A quarter of it is two 6x2
+        # faces (907 and 837, the edges of a metal plate) that the CPU leaves black and the GPU lights,
+        # an eighth a displacement (4389) that differs by 1.6 % of its light; neither traced ray by ray.
+        CpuGpuLightmapThreshold = 0.011
+        ArchiveSuffix     = "real_coast"
+        Groups            = @("real")
     }
 }

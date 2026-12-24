@@ -4,15 +4,16 @@
     python -I image_compare.py ssim A.tga B.tga OUT_PREFIX
     python -I image_compare.py tga2png FILE.tga [FILE.tga ...]
 
-lightmaps  Compares the lighting lumps of two BSPs face by face (HDR when both
-           have it, LDR otherwise) and prints the share of the decoded light that
-           differs: each luxel is decoded to rgb * 2^exponent, and the figure is
+lightmaps  Compares the lighting lumps of two BSPs face by face, the LDR and the
+           HDR ones each when either file has them, and prints for each the
+           share of the decoded light that differs: each luxel is decoded to rgb * 2^exponent, and the figure is
            the sum of the absolute differences over the sum of the light (the
            mean of the two files), in percent. Exit 0 when it is within
            --threshold (default 0); 1 when it is not, when the two files do not
            have the same faces lit at the same sizes with the same set of light
-           styles, or when a file cannot be read. Lightmaps are matched by light
-           style, not by their order in the face (two builds can store the same
+           styles, when only one file has a pass (LDR or HDR), when a pass has no
+           light in either, or when a file cannot be read; the worse pass
+           decides. Lightmaps are matched by light style, not by their order in the face (two builds can store the same
            two styles the other way round), and a bumped face's three bump
            lightmaps are compared along with the flat one. --worst N lists the N
            faces that carry most of the difference. The raw byte figure is printed for information only: it counts the
@@ -106,19 +107,23 @@ def compare_lightmaps(file1, file2, threshold=0.1, worst=0):
         print(f"Error reading BSP files: {e}")
         return 1
 
-    # Prefer HDR lumps if they exist in both
-    hdr1 = bsp1.lumps[LUMP_LIGHTING_HDR]["filelen"] > 0
-    hdr2 = bsp2.lumps[LUMP_LIGHTING_HDR]["filelen"] > 0
-
-    if hdr1 and hdr2:
-        print("Comparing HDR lighting...")
-        face_lump_id = LUMP_FACES_HDR
-        light_lump_id = LUMP_LIGHTING_HDR
-    else:
+    # A pass that only one file has is compared too: its face lumps then differ in number, which
+    # is a structural difference. Two unlit files get the LDR comparison, which fails them.
+    def either_has(lump_id):
+        return any(b.lumps[lump_id]["filelen"] > 0 for b in (bsp1, bsp2))
+    hdr = either_has(LUMP_LIGHTING_HDR)
+    results = []
+    if either_has(LUMP_LIGHTING) or not hdr:
         print("Comparing LDR lighting...")
-        face_lump_id = LUMP_FACES
-        light_lump_id = LUMP_LIGHTING
+        results.append(compare_pass(bsp1, bsp2, LUMP_FACES, LUMP_LIGHTING, threshold, worst))
+    if hdr:
+        print("Comparing HDR lighting...")
+        results.append(compare_pass(bsp1, bsp2, LUMP_FACES_HDR, LUMP_LIGHTING_HDR, threshold, worst))
+    return max(results)
 
+
+def compare_pass(bsp1, bsp2, face_lump_id, light_lump_id, threshold, worst):
+    """Compare one pass, LDR or HDR: 0 within the threshold, 1 not."""
     faces1_raw = bsp1.get_lump(face_lump_id)
     faces2_raw = bsp2.get_lump(face_lump_id)
     light1_raw = bsp1.get_lump(light_lump_id)
@@ -234,6 +239,10 @@ def compare_lightmaps(file1, file2, threshold=0.1, worst=0):
         # mantissa (the same colour) counts as up to 255 here, which is why this is not the verdict.
         print(f"Raw bytes: {100.0 * total_error / (total_pixels_compared * 255.0):.4f} percent of the differing faces' "
               f"bytes, average {total_error / total_pixels_compared:.4f} / 255, max {max_error}")
+
+    if light_total == 0 and not structural_mismatch:
+        print("No light in either file: nothing was compared.")
+        return 1
 
     # The verdict: the share of the decoded light that differs (#161).
     percent_diff = 100.0 * light_error / light_total if light_total > 0 else 0.0
