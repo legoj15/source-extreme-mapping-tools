@@ -491,6 +491,7 @@ void RayTraceOptiX::Shutdown() {
     cudaFree(s_d_gas_output_buffer);
   if (s_d_sbt_buffer)
     cudaFree(s_d_sbt_buffer);
+  s_d_sbt_buffer = nullptr;
 
   FreeVisSlots();
 
@@ -678,7 +679,8 @@ void RayTraceOptiX::BuildScene(
   // Allocate SBT on device
   size_t sbtSize =
       sizeof(SbtRecord) * 5; // raygen, miss, hitgroup, visRaygen, dlRaygen
-  CUDA_CHECK_VOID(cudaMalloc(&s_d_sbt_buffer, sbtSize));
+  void *d_sbt = nullptr; // s_d_sbt_buffer once it is filled: the scene is built
+  CUDA_CHECK_VOID(cudaMalloc(&d_sbt, sbtSize));
 
   SbtRecord *h_sbt = new SbtRecord[5];
   h_sbt[0] = raygenRecord;
@@ -698,8 +700,9 @@ void RayTraceOptiX::BuildScene(
   h_sbt[4] = dlRaygenRecord;
 
   CUDA_CHECK_VOID(
-      cudaMemcpy(s_d_sbt_buffer, h_sbt, sbtSize, cudaMemcpyHostToDevice));
+      cudaMemcpy(d_sbt, h_sbt, sbtSize, cudaMemcpyHostToDevice));
   delete[] h_sbt;
+  s_d_sbt_buffer = d_sbt;
 
   Msg("  Triangles: %d\n", numTriangles);
   Msg("  GAS Size: %.2f MB\n",

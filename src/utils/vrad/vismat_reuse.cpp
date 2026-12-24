@@ -218,11 +218,11 @@ static bool RoomToKeep(unsigned long long bytes, const MEMORYSTATUSEX &mem) {
   if (!GetProcessMemoryInfo(GetCurrentProcess(),
                             (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc)))
     return false;
-  // Commit: free now + what this pass gives back (all it holds but the lists)
-  // >= this pass's peak. The next pass holds the lists until its own CSR upload,
-  // which this peak covers; the lists are in the peak too, so this errs on the
-  // side of not keeping them.
-  if (mem.ullAvailPageFile + pmc.PrivateUsage < pmc.PeakPagefileUsage + bytes)
+  // The commit free now, beside the lists, must hold this pass's whole peak:
+  // the DLL's unload need not give back what the pass allocated (the CRT's heap
+  // is the process's). The peak has the lists in it, so this errs on the side
+  // of not keeping them.
+  if (mem.ullAvailPageFile < pmc.PeakPagefileUsage)
     return false;
   return mem.ullAvailPhys >= bytes; // or paging costs more than it saves
 }

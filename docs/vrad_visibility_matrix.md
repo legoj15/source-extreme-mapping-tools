@@ -71,8 +71,8 @@ and otherwise builds its own.
   polygon; per face its patch roots, sky and displacement flags; the vis data and each cluster's leaves and faces; the
   ray scene (triangles, vertices, materials, kd tree, and with `-textureshadows` the alpha textures and UVs); `-cuda`,
   `-textureshadows`, the face cull flags and `-StaticPropBounce`. A new input of the matrix belongs in it.
-- **Memory.** The lists are kept only when their own size of RAM is free and enough commit is left for the HDR pass to
-  reach the LDR pass's peak beside them (a failed allocation there would change the light), else freed.
+- **Memory.** The lists are kept only when their own size of RAM is free and the LDR pass's peak
+  commit is free beside them (a failed allocation there would change the light), else freed.
   `VRAD_NO_VIS_REUSE=1` never keeps them. Either changes the time, never the result. Kept lists stay in RAM through
   the HDR pass's direct lighting.
 
