@@ -2322,6 +2322,118 @@ static void TestSweepPinhole( unsigned long long key )
 	BwOptix_SweepFree();
 }
 
+// i3, #176: stage D's slot, with its own eyes and the face's samples twice (the confirmation order,
+// then a tile order), launched through the production loop (BwVis_SweepRange) with launches small enough
+// to cut both the places and the eyes. 'eyes', 'sp', 'sn': the i3 scene's; 'order' its confirmation order;
+// 'cpuPairs' its clear pairs as eye * samples + sample. Entered with a block holding the eyes in reverse
+// (eye i of the block is another one), so a launch that took the block's eyes lists other pairs.
+static void TestSweepSlot( const std::vector<dvec3> &eyes, const std::vector<dvec3> &sp, const std::vector<dvec3> &sn,
+						   const std::vector<int> &order, const std::vector<unsigned long long> &cpuPairs, unsigned long long key )
+{
+	const size_t nS = sp.size(), nE = eyes.size(), MAX_PAIRS = 12;
+	std::vector<FaceSample> samples( nS );
+	// a tile order that is not the confirmation order: by 4u cells of x
+	std::vector< std::pair<long long, int> > tiles;
+	for ( size_t k = 0; k < nS; k++ )
+	{
+		samples[k].p = sp[k];
+		samples[k].n = sn[k];
+		tiles.push_back( std::make_pair( (long long)floor( sp[k].x / 4 ), (int)k ) );
+	}
+	std::sort( tiles.begin(), tiles.end() );
+	std::vector<double> host;
+	BwVis_SweepSlotSamples( samples, order, tiles, host );
+	std::vector<float> xyz( nE * 3 );
+	SweepFillEyes( (void *)&eyes, 0, nE, xyz.data() );
+	auto upload = [&]( bool own ) {
+		return BwOptix_SweepSamples( 1, host.data(), (unsigned int)( host.size() / 6 ) ) &&
+			   ( !own || BwOptix_SweepSlotEyes( 1, xyz.data(), (unsigned int)nE ) );
+	};
+	// the listed pairs of the places [j0, j1) with the eyes idx, as eye * nS + sample; false when a launch
+	// failed, a pair was launched twice or never, a pair outside the launch was listed, or the range was not
+	// cut both in its places and in its eyes
+	auto range = [&]( const std::vector<unsigned int> &idx, size_t j0, size_t j1, std::vector<unsigned long long> &out ) {
+		std::vector<int> made( idx.size() * ( j1 - j0 ), 0 );
+		std::vector<unsigned long long> listed;
+		bool sound = true, cutPlaces = false, cutEyes = false;
+		const int ran = BwVis_SweepRange( 0, 1, idx.data(), idx.size(), j0, j1, MAX_PAIRS, false, key, &listed,
+			[&]( const BwSweepLaunch &l ) {
+				cutPlaces = cutPlaces || l.places < j1 - j0;
+				cutEyes = cutEyes || l.eyes < idx.size();
+				sound = sound && !l.overflow && l.clear == !listed.empty() && l.eyes * l.places <= MAX_PAIRS &&
+						l.at + l.eyes <= idx.size() && l.place >= j0 && l.place + l.places <= j1;
+				for ( size_t i = 0; sound && i < l.eyes; i++ )
+				{
+					for ( size_t p = 0; p < l.places; p++ )
+						made[( l.at + i ) * ( j1 - j0 ) + ( l.place - j0 ) + p]++;
+				}
+				for ( size_t q = 0; sound && q < listed.size(); q++ )
+				{
+					size_t i, p;
+					l.Decode( listed[q], i, p );
+					sound = i >= l.at && i < l.at + l.eyes && p >= l.place && p < l.place + l.places;
+					if ( sound )
+						out.push_back( (unsigned long long)idx[i] * nS + (unsigned long long)BwVis_SweepPlaceSample( p, order, tiles ) );
+				}
+				return false;
+			} );
+		return ran == BW_SWEEP_ALL && sound && cutPlaces && cutEyes &&
+			   std::count( made.begin(), made.end(), 1 ) == (ptrdiff_t)made.size();
+	};
+	std::vector<unsigned int> all;
+	for ( size_t i = 0; i < nE; i++ )
+		all.push_back( (unsigned int)i );
+	const size_t first = MIN( (size_t)VIS_CONFIRM_FIRST, nS );
+	std::vector<unsigned long long> got;
+	// the whole confirmation: both parts of the order, every eye
+	auto confirmation = [&]() {
+		got.clear();
+		const bool ok = range( all, 0, first, got ) && range( all, first, nS, got );
+		std::sort( got.begin(), got.end() );
+		return ok;
+	};
+	bool ok = upload( true ) && confirmation();
+	Check( ok && got == cpuPairs, "sweep slot: its own eyes, the block holding them in reverse: every pair of the confirmation "
+		   "launched once, the listed ones exactly the CPU's (%d listed, %d on the CPU)", (int)got.size(), (int)cpuPairs.size() );
+	// a binned tile: tiles[a, b) of the tile order with two eyes in three
+	const size_t a = 3, b = 31;
+	std::vector<unsigned int> some;
+	for ( size_t i = 0; i < nE; i++ )
+	{
+		if ( i % 3 )
+			some.push_back( (unsigned int)i );
+	}
+	std::vector<unsigned long long> want;
+	for ( size_t q = 0; q < cpuPairs.size(); q++ )
+	{
+		const size_t eye = (size_t)( cpuPairs[q] / nS ), sample = (size_t)( cpuPairs[q] % nS );
+		for ( size_t k = a; k < b && eye % 3; k++ )
+		{
+			if ( (size_t)tiles[k].second == sample )
+				want.push_back( cpuPairs[q] );
+		}
+	}
+	got.clear();
+	ok = upload( true ) && range( some, BwVis_SweepTilePlace( nS, a ), BwVis_SweepTilePlace( nS, b ), got );
+	std::sort( got.begin(), got.end() );
+	Check( ok && !want.empty() && got == want, "sweep slot: a tile's places (tile order %d to %d) with %d of the eyes: every pair "
+		   "launched once, the listed ones exactly the CPU's (%d listed, %d on the CPU)", (int)a, (int)b, (int)some.size(),
+		   (int)got.size(), (int)want.size() );
+	// stage D's first batch has no block at all
+	BwOptix_SweepFree();
+	ok = upload( true ) && confirmation();
+	Check( ok && got == cpuPairs, "sweep slot: its own eyes and no block: the listed pairs exactly the CPU's (%d listed, %d on "
+		   "the CPU)", (int)got.size(), (int)cpuPairs.size() );
+	// the candidate sweep reuses the slot: new samples put it back on the block's eyes (in reverse here)
+	std::vector<dvec3> rev( eyes.rbegin(), eyes.rend() );
+	ok = BwOptix_SweepEyes( nE, SweepFillEyes, (void *)&rev ) && upload( false ) && confirmation();
+	for ( size_t q = 0; q < got.size(); q++ )
+		got[q] = ( nE - 1 - got[q] / nS ) * nS + got[q] % nS;
+	std::sort( got.begin(), got.end() );
+	Check( ok && got == cpuPairs, "sweep slot: new samples put it back on the block's eyes (%d listed, %d on the CPU)",
+		   (int)got.size(), (int)cpuPairs.size() );
+}
+
 static void TestVisGpu()
 {
 	Msg( "(i) visibility: GPU segments against the CPU\n" );
@@ -2644,6 +2756,7 @@ static void TestVisGpuDevice( const float g )
 		bool okRev = okOdd && BwOptix_SweepEyes( rev.size(), SweepFillEyes, (void *)&rev ) && listRanges( all, parts, true, listed );
 		Check( okRev && listed == cpuPairs, "sweep kernel: a new block with the eyes in reverse lists the same clear pairs (%d "
 			   "listed, %d on the CPU)", (int)listed.size(), (int)cpuPairs.size() );
+		TestSweepSlot( eyes, sp, sn, order, cpuPairs, key );
 		BwOptix_SweepFree();
 		TestSweepPinhole( key );
 	}

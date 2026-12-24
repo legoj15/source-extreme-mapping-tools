@@ -543,7 +543,7 @@ struct VisStats
 	int claimedMirrorPicks, claimedMirrorPicksCube;
 	int claimedSolidView, claimedSolidViewCube;
 	long long sweepEyes;			// eyes the candidate sweeps paired, and the kept eyes of a capped-mirror sweep's paired runs
-	long long sweepListed;			// clear pairs the sweep kernel listed for the CPU re-check (#114)
+	long long sweepListed;			// clear pairs the sweep kernel listed for the CPU re-check (#114; stage D's too, #176)
 	long long sweepDropped;			// ... and those its one-way filter dropped as surely blocked instead (#141)
 	double tFaceClusters;			// BuildFaceClusters, all of it
 	double tFaceBounds;				// ... of which the faces with no leaf listing them (their bounds -> clusters)
@@ -678,7 +678,7 @@ void BwVis_EncodeSegment( BwArc &out, const dvec3 &a, const dvec3 &b, float grav
 // must agree): a permutation of the nS confirmation samples 0 .. nS - 1, in 'order', every sample
 // exactly once. Its first 'first' entries (MIN( VIS_CONFIRM_FIRST, nS )) are spread evenly over the
 // list (sample floor( (2j + 1) nS / (2 first) ) for j < first), the rest follow in ascending order.
-// The sweep kernel's ray r is the sample at place r of this order (its slot holds the samples in it).
+// The sweep kernel's slot of a face starts with its samples in this order (BwVis_SweepPlaceSample).
 void BwVis_ConfirmOrder( size_t nS, std::vector<int> &order, size_t &first );
 // Every (eye, confirmation sample) pair of a confirmation, in its order: the places [0, first) of
 // 'order' with eyes 0 .. eyes - 1, then passEnd(), then the places [first, nS) with every eye, then
@@ -806,6 +806,52 @@ struct FaceSample
 	dvec3 p;		// lifted off the face
 	dvec3 n;		// the surface normal there
 };
+// The sweep kernel's slot of a face's samples (__raygen__sweep reads a launch's ray r as place
+// rayBase + r, #196): place j < nS holds sample order[j] of the confirmation order (BwVis_ConfirmOrder
+// over the face's nS samples). Stage D's slot goes on (#176): place nS + k holds sample tiles[k].second
+// of the face's tile order, so a binned tile, tiles[a .. b), is the places nS + a .. nS + b - 1.
+inline size_t BwVis_SweepTilePlace( size_t nS, size_t k )
+{
+	return nS + k;
+}
+inline int BwVis_SweepPlaceSample( size_t place, const std::vector<int> &order, const std::vector< std::pair<long long, int> > &tiles )
+{
+	return place < order.size() ? order[place] : tiles[place - order.size()].second;
+}
+// That slot's upload (BwOptix_SweepSamples): p xyz, n xyz per place. 'tiles' empty: the confirmation
+// order only (the candidate sweep's slots).
+void BwVis_SweepSlotSamples( const std::vector<FaceSample> &samples, const std::vector<int> &order,
+							 const std::vector< std::pair<long long, int> > &tiles, std::vector<double> &out );
+// One launch of BwVis_SweepRange: the eyes idx[at, at + eyes) with the slot's places [place, place + places).
+struct BwSweepLaunch
+{
+	size_t at, eyes, place, places;
+	bool clear;						// some pair is clear (listing: and not dropped by the one-way filter)
+	bool overflow;					// listing: more clear pairs than the list holds, and the list is empty
+	unsigned long long dropped;		// listing: pairs the one-way filter dropped (#141)
+
+	// A listed pair of this launch (the audit's bit ignored): the eye idx[i] and the slot's place p.
+	void Decode( unsigned long long pair, size_t &i, size_t &p ) const
+	{
+		pair &= ~BW_SWEEP_AUDIT_BIT;
+		i = at + (size_t)( pair / (unsigned long long)places );
+		p = place + (size_t)( pair % (unsigned long long)places );
+	}
+};
+enum
+{
+	BW_SWEEP_ALL,		// every pair launched
+	BW_SWEEP_STOPPED,	// 'launched' stopped it
+	BW_SWEEP_FAILED		// a launch failed: the pairs from there on are untested
+};
+// The sweep kernel over the places [place0, place1) of 'slot' with the eyes idx[0, n) (indices into the
+// slot's own eyes, BwOptix_SweepSlotEyes, else the block's), cut into launches of at most maxPairs
+// pairs: a range of places by a piece of the eyes, every pair in exactly one. With 'list' a launch
+// lists its clear pairs there (BwSweepLaunch::Decode). 'launched' runs after each and returns true to
+// stop. Takes s_GpuMutex per launch. -selftest drives it too.
+int BwVis_SweepRange( int iThread, int slot, const unsigned int *idx, size_t n, size_t place0, size_t place1, size_t maxPairs,
+					  bool twoSided, unsigned long long key, std::vector<unsigned long long> *list,
+					  const std::function<bool( const BwSweepLaunch & )> &launched );
 typedef bool ( *BwSolidAtFn )( const dvec3 &p, void *ctx );					// does p lie in a solid leaf?
 typedef bool ( *BwSolidBlockedFn )( const dvec3 &v, const dvec3 &p, void *ctx );	// is viewer v -> p blocked?
 struct BwSolidMirror

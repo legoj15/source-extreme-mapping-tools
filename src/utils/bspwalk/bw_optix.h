@@ -28,21 +28,25 @@ bool BwOptix_TraceArcs( const BwArc *arcs, unsigned int n, float gravity, unsign
 // BW_MESH_VIS mesh). SweepEyes uploads one block of eye samples, replacing the last
 // block (fill(ctx, first, count, out) writes the xyz of samples [first, first + count));
 // false (no block kept) when the device cannot hold them. SweepSamples sets a slot's
-// confirmation samples (p xyz, n xyz in double each; any slot >= 0, one per face of the
-// sweep, in the face's confirmation order); the slots survive a new block. SweepTrace
-// launches (rays x n) pairs: the block's eyes idx[0, n) with the slot's samples
-// rayBase .. rayBase + rays - 1 (ray r is sample rayBase + r, #196), as BwArcLaunchParams
-// describes; clear is true when one is clear. rays x n must stay within OptiX's launch
-// size (2^30). Calls are not thread safe: the caller
+// samples (p xyz, n xyz in double each; any slot >= 0; bw_vis.cpp BwVis_SweepPlaceSample says
+// which sample is at which place); the slots survive a new block. SweepSlotEyes, after it, gives
+// the slot its own n eyes (xyz floats; #176, the face pass's stage D), which the slot's launches
+// then take instead of the block's, block or no block; SweepSamples on the slot drops them.
+// False (the slot keeps the block's eyes) when the device cannot hold them. SweepTrace
+// launches (rays x n) pairs: the eyes idx[0, n), of the slot's own or else the block's, with
+// the slot's samples rayBase .. rayBase + rays - 1 (ray r is place rayBase + r, #196), as
+// BwArcLaunchParams describes; clear is true when one is clear. rays x n must stay within
+// OptiX's launch size (2^30). Calls are not thread safe: the caller
 // serializes them. With pairs (#114), every clear pair (i * rays + r) is listed in
 // *pairs when clear, in no particular order; *pOverflow is true (and *pairs empty) when
 // more than BW_SWEEP_OUT_CAP were clear, the list then incomplete. With pairs and the
 // one-way filter uploaded (SweepOneWay, #141), a clear pair the filter finds surely blocked is
 // left out of the list and of 'clear', and counted in *pDropped. SweepFree frees the block and
-// every slot.
+// every slot, its eyes included.
 #define BW_SWEEP_OUT_CAP	( 1u << 22 )
 bool BwOptix_SweepEyes( size_t n, void ( *fill )( void *, size_t, size_t, float * ), void *ctx );
 bool BwOptix_SweepSamples( int slot, const double *samples, unsigned int n );
+bool BwOptix_SweepSlotEyes( int slot, const float *xyz, unsigned int n );
 bool BwOptix_SweepTrace( int slot, const unsigned int *idx, unsigned int n, unsigned int rayBase, unsigned int rays, bool twoSided,
 						 unsigned long long key, bool &clear, std::vector<unsigned long long> *pairs = NULL, bool *pOverflow = NULL,
 						 unsigned long long *pDropped = NULL );

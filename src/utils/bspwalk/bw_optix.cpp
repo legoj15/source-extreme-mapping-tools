@@ -64,7 +64,7 @@ struct BwOptixState
 	size_t arcCap;
 
 	// the #35 sweep (__raygen__sweep): one block of eye samples (grow-only), a launch's eye index
-	// buffer, the clear flag (the slots' confirmation samples: s_SweepSlots)
+	// buffer, the clear flag (the slots' samples, and the eyes of a slot with its own: s_SweepSlots)
 	CUdeviceptr dSweepEyes, dSweepIdx, dSweepClear;
 	size_t sweepEyeCap, sweepIdxCap;
 	bool sweepBlock;						// dSweepEyes holds the last SweepEyes' block
@@ -90,13 +90,17 @@ struct BwOptixState
 	unsigned int fanRays, fanFaces, fanEyes, fanPlates;
 };
 static BwOptixState s_Ox;
-// the sweep's slots (one per face of a sweep): the face's confirmation samples on the device. Not in
-// s_Ox, which is cleared with memset.
+// the sweep's slots (one per face of a candidate sweep, or per thread in the face pass's stage D):
+// the face's samples on the device and, stage D's (#176), its eyes. Not in s_Ox, which is cleared
+// with memset.
 struct BwSweepSlot
 {
 	CUdeviceptr d;
 	size_t cap;
 	unsigned int n;
+	CUdeviceptr dEyes;		// xyz floats, grow-only (BwOptix_SweepSlotEyes)
+	size_t eyeCap;
+	bool ownEyes;			// SweepTrace pairs the samples with dEyes, not with the block's eyes
 };
 static std::vector<BwSweepSlot> s_SweepSlots;
 
@@ -452,11 +456,21 @@ void BwOptix_SweepFree()
 		{
 			if ( s_SweepSlots[k].d )
 				cudaFree( (void *)s_SweepSlots[k].d );
+			if ( s_SweepSlots[k].dEyes )
+				cudaFree( (void *)s_SweepSlots[k].dEyes );
 		}
 	}
 	s_Ox.dSweepIdx = s_Ox.dSweepClear = s_Ox.dSweepOut = s_Ox.dSweepOutCount = s_Ox.dSweepDropped = 0;
 	s_Ox.sweepIdxCap = 0;
 	std::vector<BwSweepSlot>().swap( s_SweepSlots );
+}
+
+// The clear flag every sweep launch writes.
+static bool SweepClearAlloc()
+{
+	if ( !s_Ox.dSweepClear )
+		BW_CUDA( cudaMalloc( (void **)&s_Ox.dSweepClear, sizeof( unsigned int ) ) );
+	return true;
 }
 
 // The block's xyz, uploaded in slices: fill(ctx, first, count, out) writes the xyz of samples
@@ -474,8 +488,8 @@ static bool SweepEyesInner( size_t n, void ( *fill )( void *, size_t, size_t, fl
 		BW_CUDA( cudaMalloc( (void **)&s_Ox.dSweepEyes, cap * 3 * sizeof( float ) ) );
 		s_Ox.sweepEyeCap = cap;
 	}
-	if ( !s_Ox.dSweepClear )
-		BW_CUDA( cudaMalloc( (void **)&s_Ox.dSweepClear, sizeof( unsigned int ) ) );
+	if ( !SweepClearAlloc() )
+		return false;
 	const size_t SLICE = (size_t)1 << 22;
 	std::vector<float> host( MIN( n, SLICE ) * 3 );
 	for ( size_t first = 0; first < n; first += SLICE )
@@ -512,6 +526,7 @@ bool BwOptix_SweepSamples( int slot, const double *samples, unsigned int n )
 	}
 	BwSweepSlot &s = s_SweepSlots[slot];
 	s.n = 0;
+	s.ownEyes = false;
 	if ( n > s.cap )
 	{
 		if ( s.d )
@@ -524,6 +539,38 @@ bool BwOptix_SweepSamples( int slot, const double *samples, unsigned int n )
 	if ( n )
 		BW_CUDA( cudaMemcpy( (void *)s.d, samples, (size_t)n * 6 * sizeof( double ), cudaMemcpyHostToDevice ) );
 	s.n = n;
+	return true;
+}
+
+static bool SweepSlotEyesInner( BwSweepSlot &s, const float *xyz, unsigned int n )
+{
+	if ( !SweepClearAlloc() )
+		return false;
+	if ( n > s.eyeCap )
+	{
+		if ( s.dEyes )
+			cudaFree( (void *)s.dEyes );
+		s.dEyes = 0;
+		s.eyeCap = 0;
+		BW_CUDA( cudaMalloc( (void **)&s.dEyes, (size_t)n * 3 * sizeof( float ) ) );
+		s.eyeCap = n;
+	}
+	BW_CUDA( cudaMemcpy( (void *)s.dEyes, xyz, (size_t)n * 3 * sizeof( float ), cudaMemcpyHostToDevice ) );
+	return true;
+}
+
+bool BwOptix_SweepSlotEyes( int slot, const float *xyz, unsigned int n )
+{
+	if ( !s_Ox.ready || slot < 0 || (size_t)slot >= s_SweepSlots.size() || !n )
+		return false;
+	BwSweepSlot &s = s_SweepSlots[slot];
+	s.ownEyes = false;
+	if ( !SweepSlotEyesInner( s, xyz, n ) )
+	{
+		cudaGetLastError();
+		return false;
+	}
+	s.ownEyes = true;
 	return true;
 }
 
@@ -542,7 +589,10 @@ bool BwOptix_SweepTrace( int slot, const unsigned int *idx, unsigned int n, unsi
 	}
 	if ( pDropped )
 		*pDropped = 0;
-	if ( !s_Ox.sweepBlock || slot < 0 || (size_t)slot >= s_SweepSlots.size() || !s_SweepSlots[slot].n )
+	if ( slot < 0 || (size_t)slot >= s_SweepSlots.size() || !s_SweepSlots[slot].n )
+		return false;
+	// the eyes: the slot's own, else the block's
+	if ( !s_SweepSlots[slot].ownEyes && !s_Ox.sweepBlock )
 		return false;
 	if ( !n || !rays )
 		return true;
@@ -575,7 +625,7 @@ bool BwOptix_SweepTrace( int slot, const unsigned int *idx, unsigned int n, unsi
 	BwArcLaunchParams p = {};
 	for ( int m = 0; m < BW_MESH_COUNT; m++ )
 		p.gas[m] = s_Ox.handle[m];
-	p.eyes = (const float *)s_Ox.dSweepEyes;
+	p.eyes = (const float *)( s_SweepSlots[slot].ownEyes ? s_SweepSlots[slot].dEyes : s_Ox.dSweepEyes );
 	p.sweepIdx = (const unsigned int *)s_Ox.dSweepIdx;
 	p.sweepSamples = (const double *)s_SweepSlots[slot].d;
 	p.sweepClear = (unsigned int *)s_Ox.dSweepClear;
