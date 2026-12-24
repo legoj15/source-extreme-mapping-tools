@@ -50,8 +50,8 @@ public:
   static const unsigned char *TraceVisSlot(int slot, int numPairs);
   static void FreeVisSlots();
 
-  // Ray tracing. False: a CUDA or OptiX call failed and results are not all
-  // written.
+  // Ray tracing. False: there is no scene, or a CUDA or OptiX call failed,
+  // and results are not all written.
   static bool TraceBatch(const RayBatch *rays, RayResult *results,
                          int num_rays);
 

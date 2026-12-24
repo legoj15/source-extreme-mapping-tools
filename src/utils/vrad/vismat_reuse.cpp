@@ -218,8 +218,10 @@ static bool RoomToKeep(unsigned long long bytes, const MEMORYSTATUSEX &mem) {
   if (!GetProcessMemoryInfo(GetCurrentProcess(),
                             (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof(pmc)))
     return false;
-  // Commit: what is free now and what this pass gives back, less the lists,
-  // must hold this pass's peak.
+  // Commit: free now + what this pass gives back (all it holds but the lists)
+  // >= this pass's peak. The next pass holds the lists until its own CSR upload,
+  // which this peak covers; the lists are in the peak too, so this errs on the
+  // side of not keeping them.
   if (mem.ullAvailPageFile + pmc.PrivateUsage < pmc.PeakPagefileUsage + bytes)
     return false;
   return mem.ullAvailPhys >= bytes; // or paging costs more than it saves
@@ -236,13 +238,14 @@ bool VisReuse_Keep(void *heap) {
   const bool bOff = getenv("VRAD_NO_VIS_REUSE") != NULL;
   MEMORYSTATUSEX mem = {sizeof(mem)};
   KeptList_t *table = NULL;
-  if (!bOff && GlobalMemoryStatusEx(&mem) && RoomToKeep(bytes, mem))
+  if (GlobalMemoryStatusEx(&mem) && !bOff && RoomToKeep(bytes, mem))
     table = (KeptList_t *)HeapAlloc((HANDLE)heap, 0,
                                     g_Patches.Count() * sizeof(KeptList_t));
   if (!table) {
     Msg("Visibility matrix: not kept for the HDR pass (%.0f MB of lists, "
-        "%.0f MB of RAM free%s)\n",
+        "%.0f MB of RAM and %.0f MB of commit free%s)\n",
         bytes / (1024.0 * 1024.0), mem.ullAvailPhys / (1024.0 * 1024.0),
+        mem.ullAvailPageFile / (1024.0 * 1024.0),
         bOff ? ", VRAD_NO_VIS_REUSE set" : "");
     return false;
   }
