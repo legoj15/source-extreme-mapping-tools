@@ -6505,7 +6505,8 @@ static bool ConfirmStage( int iThread, FaceThread &t, int fi )
 // 'confirm' is false: t.pts is then a thinned set and the candidate sweep
 // (RunSweep, SweepThroughMirror) confirms over every candidate instead. mirror >= 0: points are mirrored eyes behind
 // s_Reflective[mirror], and the pairs go through the arc kernel (ConfirmPairs); else both the tile levels
-// and the confirmation go through the sweep kernel (SweepTileLevel, ConfirmStage, #176).
+// and the confirmation go through the sweep kernel (SweepTileLevel, ConfirmStage, #176) when
+// StageSlotReady; with -vischeck the levels stay on the arc path.
 static bool TraceTiles( int iThread, FaceThread &t, int mirror, int fi, bool confirm )
 {
 	// bspwalk.cpp clamps both options; the limits are repeated here because the shift below is
