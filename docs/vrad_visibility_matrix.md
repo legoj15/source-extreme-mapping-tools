@@ -1,0 +1,55 @@
+# VRAD's visibility matrix on the GPU (#204)
+
+The matrix decides which patches exchange light: for every leaf patch (shooter) a walk down the patch trees of
+the faces in its PVS picks receivers, one ray per pair says whether they see each other, and `MakeTransfer` turns a
+visible pair into a weight. `MakeScales` normalises a patch's list. Code: `src/utils/vrad/vismat.cpp`, `vrad.cpp`.
+
+## Where the time went (build 2913f175, 5950X, RTX 3090, `-cuda`)
+
+Owner's preset, d1_trainstation_02_hrcs, one pass: 2.44 M patches, 5.69 G rays, 1.41 G transfers (10.5 GB), 75.7 s.
+
+| Part | Cost | Runs on |
+|---|---|---|
+| Walk plus writing 44 bytes per ray | 676 CPU-s (about 21 s of wall on 32 threads) | every thread |
+| `TraceBatch`, under one lock | 70.4 s of wall: copy in 29.5, copy out 1.6, round trip and the rest 39.3 | one thread at a time |
+| `MakeTransfer`, `MakeScales` | about 410 CPU-s (about 13 s) | every thread |
+
+Each ray moves 36 bytes up and 20 down for one yes or no.
+
+## What can be exact
+
+The owner requires the same transfers, not close ones. Read from the compiled code (MSVC, `/fp:fast`, AVX2):
+
+- The ray: `d = p2 - p1`, `len = sqrt(fma(d.z, d.z, fma(d.y, d.y, d.x * d.x)))`, `d * (1 / len)`. Correctly rounded
+  operations only, so a kernel with explicit `fmaf` makes the same bits.
+- The walk's two tests: the same `fma` chain, compared in double. Also reproducible on either side.
+- The form factor: `VectorNormalize` is `rsqrtss` plus one Newton step. The estimate differs between CPU makers and has no
+  GPU counterpart. **Not reproducible on the device.**
+
+## The options
+
+- **(a) Rays made on the device from patch indices.** 8 bytes up, 1 down. The lock goes (a stream and buffers per worker).
+  Host copy and most of the bus traffic go. The walk, the form factors and the list order stay on the host, so the
+  transfers are the same by construction. Bound: the larger of the launches and (walk + transfers) over the cores.
+- **(b) Walk, trace and form factors on the device.** No host bound, and the lists could stay in VRAM. But the form
+  factors change in their last bits, and pairs near `TRANSFER_EPSILON` come and go; the lists also need a count and a
+  second pass (or a sort) to keep their order, which the bounce sums depend on; and 10.5 GB of lists beside the scene
+  makes the batching depend on free VRAM.
+
+**Chosen: (a), with the host walk made cheap.** The walk reads `CPatch`, about 300 bytes a node of which it needs 48, and
+is mostly cache misses. A packed node array fixes that without touching the arithmetic. The walk alone could still move
+to the device later (it is exact there); (b)'s form factors cannot.
+
+## `-both`
+
+The launcher loads the DLL twice, once for LDR and once for HDR, and the second pass repeats the matrix. The digest of
+validation_props is the same with and without `-hdr`. But the two passes are not always equal: `lights.rad` lines can
+start with `ldr:` or `hdr:`, `noshadow` and `forcetextureshadow` among them, which changes the ray scene, and texlights
+steer the patch subdivision. So the second pass takes the first one's lists only when a fingerprint of everything the
+matrix reads is equal, and otherwise builds its own. Free memory may decide whether the lists are kept, which changes
+the time and never the result.
+
+## Checking a change
+
+`VRAD_TRANSFER_HASH=1` prints a digest of every transfer list, bit for bit and in order.
+`.agents/scripts/vrad_transfer_check.py` compares it between builds on the suite's maps and on any BSP.

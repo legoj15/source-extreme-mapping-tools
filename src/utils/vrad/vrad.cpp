@@ -2337,6 +2337,37 @@ void BuildFacesVisibleToLights(bool bAllVisible) {
   }
 }
 
+// VRAD_TRANSFER_HASH=1 (environment, off unless set): prints one digest of
+// every patch's transfer list, bit for bit and in list order (the bounce sums
+// a list in that order). Two builds that print the same line made the same
+// visibility matrix and the same form factors.
+static CUtlVector<uint64> s_transferHashes;
+
+static void HashTransfers_Thread(int iThread, int iPatch) {
+  const CPatch &patch = g_Patches[iPatch];
+  uint64 h = 14695981039346656037ull ^ (uint64)patch.numtransfers;
+  for (int k = 0; k < patch.numtransfers; k++) {
+    uint64 v;
+    memcpy(&v, &patch.transfers[k], sizeof(v));
+    h = (h ^ v) * 1099511628211ull;
+    h ^= h >> 32;
+  }
+  s_transferHashes[iPatch] = h;
+}
+
+static void PrintTransferHash(void) {
+  COMPILE_TIME_ASSERT(sizeof(transfer_t) == sizeof(uint64));
+  s_transferHashes.SetCount(g_Patches.Count());
+  RunThreadsOnIndividual(g_Patches.Count(), false, HashTransfers_Thread);
+  uint64 h = 14695981039346656037ull;
+  for (int i = 0; i < s_transferHashes.Count(); i++) {
+    h = (h ^ s_transferHashes[i]) * 1099511628211ull;
+    h ^= h >> 32;
+  }
+  s_transferHashes.Purge();
+  Msg("Transfer hash: %016llx (%d patches)\n", h, g_Patches.Count());
+}
+
 void MakeAllScales(void) {
   // Create a dedicated heap for transfer allocations.  HeapDestroy releases
   // all memory at once, avoiding the O(N) cost of individually freeing 500K+
@@ -2350,6 +2381,9 @@ void MakeAllScales(void) {
 
   // release visibility matrix
   FreeVisMatrix();
+
+  if (getenv("VRAD_TRANSFER_HASH"))
+    PrintTransferHash();
 
   Msg("transfers %lld, max %d\n", total_transfer, max_transfer);
   double transferMB =
