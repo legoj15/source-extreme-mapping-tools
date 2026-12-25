@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""Does any straight line pass through the portal chain vvis -trace dumped?
 
-vvis_optix -trace A B writes MAP.lin: the FIRST portal chain the default flow follows from
+vvis_optix -trace A B writes MAP.lin: the FIRST portal chain the exact flow follows from
 cluster A into cluster B (one chain per direction; other chains that also reach B are not in the
 file and are not checked here), one pass winding per step. A pass winding that survives to B
 does not prove that A sees B: the flow clips each window only against the source and the

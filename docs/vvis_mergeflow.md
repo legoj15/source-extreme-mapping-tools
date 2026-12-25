@@ -1,4 +1,6 @@
-# vvis -mergeflow against the default flow
+# The merged-window flow against the exact flow
+
+The merged-window flow is vvis's default since 2026-12-25; `-nomergeflow` selects the exact flow, kept as the reference `tests/vvis_mergeflow` holds the default to and as the recursion `-trace` runs. `-mergeflow` is still accepted. The rest of this page was written before the switch: its "default flow" is the exact flow, and its `-mergeflow` is today's default.
 
 `vvis_optix -mergeflow` (`src/utils/vvis/mergeflow.cpp`, #88) keeps at most N (source, pass) window states per portal and merges the rest into convex hulls, so it runs in polynomial time. Each merged state is a superset of what went into it and every separating plane of a superset also separates its subsets, so in exact arithmetic it loses no straight sight line through a portal chain. It is still not a superset of the default flow's result: `ClipToSeperators` is not monotone. A sliver window gives degenerate separating planes, which are skipped, so it leaves the target unclipped, while a fatter window that contains it clips the target away. Where the default flow walks a chain through such a sliver it can keep a pair that the merge flow, holding the fatter window, drops. Such a pair is slack in the default flow, not a sight line the merge flow lost, unless a line actually runs through the chain.
 

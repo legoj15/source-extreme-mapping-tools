@@ -102,7 +102,7 @@ Each fixture is a `Fixture`: "far" = a point in each of the two far areas (their
 pair the suite checks), "removed" = whether -occluders must drop that pair, "pak" = {path: text} of
 files the suite adds to the compiled BSP's pakfile before vvis runs (materials VBSP never sees),
 "material" and "why" = (patch_glass only) the reason vvis's -v line and the checker must give for the
-wall's material, which shows its include was read, "full" = whether the -threads 1 and -mergeflow
+wall's material, which shows its include was read, "full" = whether the -threads 1 and -nomergeflow
 runs are made too, "visible" = whether a straight line connects a kept pair (the checker is then
 told to find a clear segment: --kept).  Without -occluders the pair must be visible in every
 fixture (the suite checks that too: it is what makes the fixture mean something).
@@ -317,7 +317,7 @@ class Fixture:
     # occluder), so the kept verdict alone does not show the include was read
     material: str = ""
     why: str = ""
-    full: bool = True               # False: no -threads 1 and -mergeflow runs (a material rule does not
+    full: bool = True               # False: no -threads 1 and -nomergeflow runs (a material rule does not
                                     # touch the flow hooks; those two runs cost the most)
     visible: bool = True            # a kept pair a straight line connects, which the checker must find
                                     # (--kept); False where the pair is kept only because a slit is too

@@ -4,7 +4,7 @@ Measured 2026-11-14 at fc306f0f on `fightspace3_unittest` (open map, 208 hand-pl
 
 ## Guidance
 
-- `func_viscluster` is optional. It existed so that VVIS could finish on open maps; with `vvis_optix -mergeflow` a viscluster-less open map finishes in about a minute.
+- `func_viscluster` is optional. It existed so that VVIS could finish on open maps; the merged-window flow (vvis's default since 2026-12-25) finishes a viscluster-less open map in about a minute.
 - Dropping visclusters does not cost frame time on the map measured: expected triangles in the PVS go down slightly (86,254 with, 83,192 without).
 - What it costs is vis lump size, which grows with the square of the cluster count: 45 KB with visclusters, 3.67 MB without. The format limit is 16 MB (`MAX_MAP_VISIBILITY`).
 - For an open map, compile with `vbsp_lmo -blocksize 0` (#96). That alone takes the viscluster-less map to 848 clusters and a 175 KB lump, vis takes 4 s, and the exact flow finishes (403 s), which it does not on the hand-visclustered compile within 15 minutes. Do not use `-blocksize 0` on indoor maps: #96 measured about 15% more drawn there.

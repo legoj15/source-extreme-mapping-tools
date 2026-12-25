@@ -6,7 +6,9 @@
 #   cpu      = vvis_optix.exe   -threads ControlThreads — compared to ref-cpu
 #   gpu      = vvis_optix.exe   (all threads) — must match cpu bit for bit
 # Since #89 vvis_optix keeps its portal geometry in double, so it is not expected to equal the SDK's
-# float vvis: it keeps cluster pairs float rounding dropped. A small ref-cpu difference is by design.
+# float vvis: it keeps cluster pairs float rounding dropped. Both legs run the default, merged-window flow,
+# which also keeps some pairs stock's chain-by-chain flow rules out (docs/vvis_mergeflow.md). A small ref-cpu
+# difference is by design.
 #
 # Keys:
 #   MapName             - VMF filename (without extension) in tests\compare\maps\

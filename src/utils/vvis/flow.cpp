@@ -443,7 +443,7 @@ void WritePortalTrace(const char *source) {
 
 RunPortalFlowMT: the stock PortalFlow, with each portal's recursion split
 across all threads. It is the only copy of the portal-flow recursion: the
-default flow and -trace both run it.
+exact flow (-nomergeflow) and -trace both run it.
 
 The stock flow ran one portal per thread, so a map with a few huge portals
 (fightspace3) spent hours with one thread busy on each of them. Here the

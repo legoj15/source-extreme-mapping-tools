@@ -1,34 +1,38 @@
 #!/usr/bin/env python3
 """
-run_mergeflow_tests -- check vvis_optix -mergeflow against the exact portal flow.
+run_mergeflow_tests -- check vvis_optix's default flow against the exact portal flow.
 
     python run_mergeflow_tests.py                         # the fixtures next to this script
     python run_mergeflow_tests.py --game <dir> --bin <dir containing vvis_optix.exe>
     python run_mergeflow_tests.py --pair my.bsp my.prt    # also run a local map (repeatable)
     python run_mergeflow_tests.py --keep                  # keep the temporary folder
 
--mergeflow (src/utils/vvis/mergeflow.cpp) replaces the exact flow with a polynomial merged-window
-flow.  Its PVS is close to the exact one but neither equal to it nor a superset of it: the exact
-flow marks a few pairs through sliver windows that a merged window clips away (ddd_market: 6 of
-543,760 pairs), and the merge flow marks pairs the exact flow rules out.  What it must do is stay
-close on both sides, actually run, and not depend on the thread count.  This harness protects
-that; it asserts no exact pair counts or timings, because those change legitimately.
+The default is the merged-window flow (src/utils/vvis/mergeflow.cpp), which is polynomial;
+-nomergeflow selects the exact flow (flow.cpp), which follows every portal chain and is the
+reference here.  The default's PVS is close to the exact one but neither equal to it nor a
+superset of it: the exact flow marks a few pairs through sliver windows that a merged window
+clips away (ddd_market: 6 of 543,760 pairs), and the merge flow marks pairs the exact flow rules
+out.  What it must do is stay close on both sides, be what runs when no flow is named, and not
+depend on the thread count.  This harness protects that; it asserts no exact pair counts or
+timings, because those change legitimately.
 
 Per fixture (a .bsp with its .prt in fixtures/), on COPIES in a temporary folder -- VVIS overwrites
 the BSP it is given -- it runs vvis_optix in two groups, once as is and once with a vis radius
 (-radius_override, which the merge flow handles in code of its own):
-    default flow | -mergeflow | -fast                     (each group)
+    -nomergeflow | no flow option | -fast                 (each group)
     -mergeflow -mergestates 1 | -mergeflow -threads 1     (first group only)
 and reads the PVS rows (lump 4, index 0) of the results.  Checks, per group:
-    ran        the -mergeflow run's log has VVIS's MergeFlow summary line and the default run's has
-               not (otherwise every other check would compare the default flow with itself)
-    shortfall  at most MAX_MISSING_PERCENT of the default flow's cluster pairs are missing from the
-               -mergeflow PVS (none allowed on a map too small for the percentage to reach one pair)
-    tighter    the pairs -mergeflow adds over the default flow are at most MAX_FLOOD_SHARE of what
+    ran        the log of the run with no flow option has VVIS's MergeFlow summary line and the
+               -nomergeflow run's has not (otherwise every other check would compare one flow with
+               itself)
+    shortfall  at most MAX_MISSING_PERCENT of the exact flow's cluster pairs are missing from the
+               default PVS (none allowed on a map too small for the percentage to reach one pair)
+    tighter    the pairs the default adds over the exact flow are at most MAX_FLOOD_SHARE of what
                -fast (the flood bound, no window clipping at all) adds; none when -fast adds none
 and in the first group also:
     states     shortfall and tighter again for -mergestates 1, the loosest setting
-    threads    the -mergeflow rows are identical with the default thread count and with 1 thread
+    threads    the rows are identical with the default thread count and with 1 thread
+Those two runs name -mergeflow, which older compile configs pass and VVIS still accepts.
 A pair is one set bit of a PVS row (cluster A sees cluster B), the diagonal included.
 
 Not covered: the fixtures have only 4-point windings and small coordinates, so the hull limit, the
@@ -65,7 +69,7 @@ FIXTURE_DIR = THIS_DIR / "fixtures"
 STEAM_COMMON = os.environ.get("SEMT_STEAM_COMMON", r"E:\Steam\steamapps\common")
 DEFAULT_GAME = os.path.join(STEAM_COMMON, "Source SDK Base 2013 Multiplayer", "sourcetest")
 VVIS_NAME = "vvis_optix.exe"
-MAX_MISSING_PERCENT = 0.01                                     # of the default flow's pairs
+MAX_MISSING_PERCENT = 0.01                                     # of the exact flow's pairs
 MAX_FLOOD_SHARE = 0.25                                         # of the pairs -fast adds
 MERGE_LOG_MARK = "MergeFlow ("                                 # RunMergeFlowPath's summary line
 # (group name, arguments every run of the group gets).  The first group also gets the
@@ -103,14 +107,14 @@ def run_vvis(bin_dir: Path, game: str, bsp: Path, extra: Sequence[str], timeout:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=timeout, cwd=str(bin_dir))
     except subprocess.TimeoutExpired:
-        raise RunError(f"{' '.join(extra) or 'default flow'}: vvis timed out after {timeout:.0f}s") from None
+        raise RunError(f"{' '.join(extra) or 'no options'}: vvis timed out after {timeout:.0f}s") from None
     except OSError as exc:
         raise RunError(f"cannot execute {cmd[0]}: {exc}") from None
     log.write_text(f"$ {' '.join(cmd)}\nexit {proc.returncode}\n--- stdout ---\n{proc.stdout}\n"
                    f"--- stderr ---\n{proc.stderr}\n", encoding="utf-8")
     if proc.returncode != 0:
         tail = " | ".join((proc.stdout + proc.stderr).strip().splitlines()[-2:])
-        raise RunError(f"{' '.join(extra) or 'default flow'}: vvis exited {describe_exit(proc.returncode)}: {tail}")
+        raise RunError(f"{' '.join(extra) or 'no options'}: vvis exited {describe_exit(proc.returncode)}: {tail}")
     return proc.stdout
 
 
@@ -149,20 +153,20 @@ def compare_pairs(reference: Sequence[int], candidate: Sequence[int]) -> Tuple[i
     return missing, extra, total
 
 
-def closeness(default: Sequence[int], merge: Sequence[int], fast: Sequence[int]) -> List[Tuple[bool, str]]:
-    """One -mergeflow result against the default flow and -fast: the shortfall verdict, then the
+def closeness(exact: Sequence[int], merge: Sequence[int], fast: Sequence[int]) -> List[Tuple[bool, str]]:
+    """One merge-flow result against the exact flow and -fast: the shortfall verdict, then the
     tighter verdict."""
-    missing, extra, total = compare_pairs(default, merge)
+    missing, extra, total = compare_pairs(exact, merge)
     # Every cluster sees itself, so a real result is never empty; zero would pass every check.
     if total == 0:
-        raise RunError("the default flow marked no cluster pairs at all")
+        raise RunError("the exact flow marked no cluster pairs at all")
     allowed = int(total * MAX_MISSING_PERCENT / 100)
     verdicts = [(missing <= allowed,
-                 f"{missing} of {total} default-flow pairs missing, allowed {MAX_MISSING_PERCENT:g}% = {allowed}")]
-    _, flood_extra, _ = compare_pairs(default, fast)
+                 f"{missing} of {total} exact-flow pairs missing, allowed {MAX_MISSING_PERCENT:g}% = {allowed}")]
+    _, flood_extra, _ = compare_pairs(exact, fast)
     ceiling = int(flood_extra * MAX_FLOOD_SHARE)
     verdicts.append((extra <= ceiling,
-                     f"+{extra} pairs over the default flow; -fast adds {flood_extra}, ceiling "
+                     f"+{extra} pairs over the exact flow; -fast adds {flood_extra}, ceiling "
                      f"{MAX_FLOOD_SHARE:g} of that = {ceiling}"))
     return verdicts
 
@@ -184,16 +188,16 @@ def run_case(bsp_src: Path, prt_src: Path, work: Path, args) -> List[Check]:
     for index, (group, base) in enumerate(GROUPS):
         tag = f"{group}_" if group else ""
         prefix = f"{group}:" if group else ""
-        default, default_log = run(tag + "default", base)
-        merge, merge_log = run(tag + "mergeflow", [*base, "-mergeflow"])
+        exact, exact_log = run(tag + "exact", [*base, "-nomergeflow"])
+        merge, merge_log = run(tag + "default", base)
         fast, _ = run(tag + "fast", [*base, "-fast"])
-        if not len(default) == len(merge) == len(fast):
-            raise RunError(f"the runs disagree on the cluster count: default {len(default)}, "
-                           f"-mergeflow {len(merge)}, -fast {len(fast)}")
-        in_merge, in_default = MERGE_LOG_MARK in merge_log, MERGE_LOG_MARK in default_log
-        checks.append((prefix + "ran", in_merge and not in_default,
-                       f"merge flow summary line in the -mergeflow log: {in_merge}, in the default log: {in_default}"))
-        for name, (ok, detail) in zip(("shortfall", "tighter"), closeness(default, merge, fast)):
+        if not len(exact) == len(merge) == len(fast):
+            raise RunError(f"the runs disagree on the cluster count: -nomergeflow {len(exact)}, "
+                           f"default {len(merge)}, -fast {len(fast)}")
+        in_merge, in_exact = MERGE_LOG_MARK in merge_log, MERGE_LOG_MARK in exact_log
+        checks.append((prefix + "ran", in_merge and not in_exact,
+                       f"merge flow summary line in the default log: {in_merge}, in the -nomergeflow log: {in_exact}"))
+        for name, (ok, detail) in zip(("shortfall", "tighter"), closeness(exact, merge, fast)):
             checks.append((prefix + name, ok, detail))
         if index:
             continue
@@ -201,11 +205,11 @@ def run_case(bsp_src: Path, prt_src: Path, work: Path, args) -> List[Check]:
         one_thread, _ = run("mergeflow1", ["-mergeflow", "-threads", "1"])
         if not len(one_state) == len(one_thread) == len(merge):
             raise RunError("the -mergeflow variants disagree on the cluster count")
-        for ok, detail in closeness(default, one_state, fast):
+        for ok, detail in closeness(exact, one_state, fast):
             checks.append(("states", ok, "-mergestates 1: " + detail))
         differing = sum(a != b for a, b in zip(merge, one_thread))
         checks.append(("threads", differing == 0,
-                       f"{differing} of {len(merge)} -mergeflow PVS rows differ between the default thread "
+                       f"{differing} of {len(merge)} PVS rows differ between the default thread "
                        f"count and -threads 1"))
     return checks
 
@@ -230,7 +234,7 @@ def collect_cases(pairs: Sequence[Sequence[str]]) -> List[Tuple[str, Path, Path]
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Check vvis_optix -mergeflow against the default flow.",
+    ap = argparse.ArgumentParser(description="Check vvis_optix's default flow against the exact flow.",
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__.split("Per fixture")[0])
     ap.add_argument("--game", default=DEFAULT_GAME, help="game directory containing gameinfo.txt")
