@@ -73,6 +73,7 @@ long g_nBFL_FacesProcessed[MAX_TOOL_THREADS];
 //==========================================================================
 
 #include "gpu_scene_data.h"
+#include "raytrace_optix.h"
 
 GPUSampleData *g_pSSSubPositions = nullptr;
 volatile long long g_nSSSubPosCount = 0;
@@ -90,6 +91,22 @@ void AllocSSSubPosBuffers(int numFaces) {
   // does not fit the buffer is cut into batches; the result does not depend
   // on where (SSPass_CollectSubPositions decides a pass's samples once).
   g_nSSSubPosCapacity = 120000000LL;
+
+  // The card holds a batch's sub-positions and its light output, five times
+  // their size (#206): take what is free, less the headroom the bounces keep
+  // too. Windows moves what does not fit to system memory, and far past the
+  // card's size a pass no longer finishes. It does not count what other
+  // programs hold: this limits a batch to the card, not to what they leave.
+  // Not below 1M entries (237 MB): if that is refused, the compile stops.
+  size_t freeMB = 0, totalMB = 0;
+  if (RayTraceOptiX::GetVRAMUsage(freeMB, totalMB)) {
+    const long long kEntryBytes =
+        sizeof(GPUSampleData) + sizeof(GPULightOutput);
+    const long long fits =
+        ((long long)freeMB - RayTraceOptiX::VRAM_HEADROOM_MB) * 1024 * 1024 /
+        kEntryBytes;
+    g_nSSSubPosCapacity = min(g_nSSSubPosCapacity, max(fits, 1000000LL));
+  }
 
   // VRAD_SS_SUBPOS_CAPACITY=<entries>: a smaller buffer, so that a small map
   // takes several batches (the check that the lighting is the same either

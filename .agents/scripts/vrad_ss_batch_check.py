@@ -4,9 +4,9 @@
     python -I .agents/scripts/vrad_ss_batch_check.py --game <dir> --out <dir> [--bin <bin dir>]
         [--capacity 1000000] [--capacity 100000] [--vrad-args "-bounce 0"] map.bsp [map.bsp ...]
 
-The GPU supersampler holds a pass's sub-positions in one buffer (120M entries, halved when the
-allocation fails) and cuts a pass that does not fit into batches. Which samples a pass takes must
-not depend on that cut: it would make the lighting depend on free memory. For each unlit BSP this
+The GPU supersampler holds a pass's sub-positions in one buffer (120M entries, fewer when the card's
+memory or the host allocation asks for it) and cuts a pass that does not fit into batches. Which
+samples a pass takes must not depend on that cut: it would make the lighting depend on free memory. For each unlit BSP this
 lights a copy with the default buffer and one copy per --capacity (the buffer size in entries,
 through the VRAD_SS_SUBPOS_CAPACITY environment variable; default 1000000 and 100000, which cut the
 comparison maps' first pass into several batches), and compares every lump of each with the

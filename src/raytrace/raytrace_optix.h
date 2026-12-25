@@ -84,6 +84,8 @@ public:
   static const char *GetDeviceName() { return s_szDeviceName; }
   static int GetDeviceMemoryMB() { return s_nDeviceMemoryMB; }
   static bool GetVRAMUsage(size_t &freeMB, size_t &totalMB);
+  // What a buffer sized by the free memory leaves alone
+  static const long long VRAM_HEADROOM_MB = 1536;
 
 private:
   static bool s_bInitialized;

@@ -1754,7 +1754,6 @@ static void BuildBounceCSR_GPU(void) {
   // INT_MAX; the 2.20 G run (512 MB headroom, spilled but correct) matched
   // the CPU path.
   {
-    const long long kVRAMHeadroomMB = 1536;
     long long neededMB =
         RayTraceOptiX::BounceBufferBytes((int)numPatches, totalTrans, true) /
             (1024 * 1024) +
@@ -1765,11 +1764,12 @@ static void BuildBounceCSR_GPU(void) {
               "falling back to CPU GatherLight.\n");
       return;
     }
-    if (neededMB + kVRAMHeadroomMB > (long long)freeMB) {
+    if (neededMB + RayTraceOptiX::VRAM_HEADROOM_MB > (long long)freeMB) {
       Warning("WARNING: GPU bounce buffers need %lld MB (%lld transfers) but "
               "only %zu MB of %zu MB VRAM is free (keeping %lld MB spare). "
               "GPU bounces disabled; falling back to CPU GatherLight.\n",
-              neededMB, totalTrans, freeMB, totalMB, kVRAMHeadroomMB);
+              neededMB, totalTrans, freeMB, totalMB,
+              RayTraceOptiX::VRAM_HEADROOM_MB);
       return;
     }
   }
