@@ -9,6 +9,7 @@
 #ifdef VRAD_RTX_CUDA_SUPPORT
 
 #include "raytrace_optix.h"
+#include "tier0/dbg.h"
 #include <cstdio>
 #include <cstddef>
 #include <cuda_runtime.h>
@@ -19,6 +20,13 @@ static std::vector<GPULight> s_hostLights;
 static GPULight *s_deviceLights = nullptr;
 static int s_numLights = 0;
 static bool s_initialized = false;
+
+void GPULightingFailed(const char *what, const char *error) {
+  Error("GPU lighting: %s failed: %s\n"
+        "The map was not lit. If the GPU is out of memory, close other programs "
+        "that use it, or compile without -cuda.\n",
+        what, error);
+}
 
 //-----------------------------------------------------------------------------
 // Initialize GPU direct lighting with pre-converted lights
@@ -42,21 +50,13 @@ void InitDirectLightingGPU(const GPULight *lights, int numLights) {
   // Allocate and upload to GPU
   size_t lightSize = s_numLights * sizeof(GPULight);
   cudaError_t err = cudaMalloc(&s_deviceLights, lightSize);
-  if (err != cudaSuccess) {
-    printf("InitDirectLightingGPU: cudaMalloc failed: %s\n",
-           cudaGetErrorString(err));
-    return;
-  }
+  if (err != cudaSuccess)
+    GPULightingFailed("allocating the lights", cudaGetErrorString(err));
 
   err = cudaMemcpy(s_deviceLights, s_hostLights.data(), lightSize,
                    cudaMemcpyHostToDevice);
-  if (err != cudaSuccess) {
-    printf("InitDirectLightingGPU: cudaMemcpy failed: %s\n",
-           cudaGetErrorString(err));
-    cudaFree(s_deviceLights);
-    s_deviceLights = nullptr;
-    return;
-  }
+  if (err != cudaSuccess)
+    GPULightingFailed("uploading the lights", cudaGetErrorString(err));
 
   s_initialized = true;
   printf("InitDirectLightingGPU: Uploaded %d lights to GPU\n", s_numLights);
@@ -145,7 +145,7 @@ static GPULightOutput *s_deviceLightOutput = nullptr;
 static int s_lightOutputCount = 0;
 
 // Helper: allocate + upload a typed array to VRAM.
-// Returns device pointer on success, nullptr on failure.
+// Returns the device pointer, nullptr when there is nothing to upload.
 template <typename T>
 static T *CudaUpload(const T *hostData, int count, const char *label) {
   if (count <= 0 || !hostData)
@@ -155,18 +155,14 @@ static T *CudaUpload(const T *hostData, int count, const char *label) {
   size_t bytes = (size_t)count * sizeof(T);
   cudaError_t err = cudaMalloc(&devicePtr, bytes);
   if (err != cudaSuccess) {
-    printf("UploadGPUSceneData: cudaMalloc(%s, %.2f MB) failed: %s\n", label,
-           bytes / (1024.0 * 1024.0), cudaGetErrorString(err));
-    return nullptr;
+    printf("UploadGPUSceneData: no room for %.2f MB\n",
+           bytes / (1024.0 * 1024.0));
+    GPULightingFailed(label, cudaGetErrorString(err));
   }
 
   err = cudaMemcpy(devicePtr, hostData, bytes, cudaMemcpyHostToDevice);
-  if (err != cudaSuccess) {
-    printf("UploadGPUSceneData: cudaMemcpy(%s) failed: %s\n", label,
-           cudaGetErrorString(err));
-    cudaFree(devicePtr);
-    return nullptr;
-  }
+  if (err != cudaSuccess)
+    GPULightingFailed(label, cudaGetErrorString(err));
 
   printf("  %-28s %10d items  %8.2f MB\n", label, count,
          bytes / (1024.0 * 1024.0));
@@ -220,10 +216,9 @@ void AllocateDirectLightingOutput(int numSamples) {
   size_t bytes = (size_t)numSamples * sizeof(GPULightOutput);
   cudaError_t err = cudaMalloc(&s_deviceLightOutput, bytes);
   if (err != cudaSuccess) {
-    printf("AllocateDirectLightingOutput: cudaMalloc(%.2f MB) failed: %s\n",
-           bytes / (1024.0 * 1024.0), cudaGetErrorString(err));
-    s_deviceLightOutput = nullptr;
-    return;
+    printf("AllocateDirectLightingOutput: no room for %.2f MB\n",
+           bytes / (1024.0 * 1024.0));
+    GPULightingFailed("allocating the light output", cudaGetErrorString(err));
   }
 
   // Initialize: zero all r/g/b accumulators, set styleMap to -1 (unused).
@@ -236,26 +231,24 @@ void AllocateDirectLightingOutput(int numSamples) {
                        sizeof(GPULightOutput), 0xFF,
                        sizeof(s_deviceLightOutput->styleMap), numSamples);
   }
-  if (err != cudaSuccess) {
-    printf("AllocateDirectLightingOutput: clearing the buffer failed: %s\n",
-           cudaGetErrorString(err));
-  }
+  if (err != cudaSuccess)
+    GPULightingFailed("clearing the light output", cudaGetErrorString(err));
 
   printf("AllocateDirectLightingOutput: %d samples (%.2f MB)\n", numSamples,
          bytes / (1024.0 * 1024.0));
 }
 
 void DownloadDirectLightingOutput(GPULightOutput *hostBuffer, int numSamples) {
-  if (!s_deviceLightOutput || numSamples <= 0)
+  if (numSamples <= 0)
     return;
+  if (!s_deviceLightOutput)
+    GPULightingFailed("downloading the light output", "it was never allocated");
 
   size_t bytes = (size_t)numSamples * sizeof(GPULightOutput);
   cudaError_t err = cudaMemcpy(hostBuffer, s_deviceLightOutput, bytes,
                                cudaMemcpyDeviceToHost);
-  if (err != cudaSuccess) {
-    printf("DownloadDirectLightingOutput: cudaMemcpy failed: %s\n",
-           cudaGetErrorString(err));
-  }
+  if (err != cudaSuccess)
+    GPULightingFailed("downloading the light output", cudaGetErrorString(err));
 }
 
 void ShutdownGPUSceneData() {

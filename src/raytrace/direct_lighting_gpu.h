@@ -67,6 +67,10 @@ struct DirectLightingBatch {
   int maxRays;
 };
 
+// Stops the compile: a GPU step of the lighting failed and nothing can take its
+// place. Going on would light the map with memory nobody wrote (#203).
+void GPULightingFailed(const char *what, const char *error);
+
 // Initialize GPU direct lighting with pre-converted lights from vrad
 void InitDirectLightingGPU(const GPULight *lights, int numLights);
 

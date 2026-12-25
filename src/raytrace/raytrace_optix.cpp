@@ -31,14 +31,13 @@
     }                                                                          \
   } while (0)
 
+// For the steps that have no CPU fallback behind them: a failure stops the
+// compile, because the callers would go on with light nobody computed (#203).
 #define OPTIX_CHECK_VOID(call)                                                 \
   do {                                                                         \
     OptixResult res = call;                                                    \
-    if (res != OPTIX_SUCCESS) {                                                \
-      Warning("OptiX Error at %s:%d - %s\n", __FILE__, __LINE__,               \
-              optixGetErrorName(res));                                         \
-      return;                                                                  \
-    }                                                                          \
+    if (res != OPTIX_SUCCESS)                                                  \
+      GPULightingFailed(#call, optixGetErrorName(res));                        \
   } while (0)
 
 #define CUDA_CHECK(call)                                                       \
@@ -54,11 +53,8 @@
 #define CUDA_CHECK_VOID(call)                                                  \
   do {                                                                         \
     cudaError_t err = call;                                                    \
-    if (err != cudaSuccess) {                                                  \
-      Warning("CUDA Error at %s:%d - %s\n", __FILE__, __LINE__,                \
-              cudaGetErrorString(err));                                        \
-      return;                                                                  \
-    }                                                                          \
+    if (err != cudaSuccess)                                                    \
+      GPULightingFailed(#call, cudaGetErrorString(err));                       \
   } while (0)
 
 //-----------------------------------------------------------------------------
@@ -534,10 +530,8 @@ void RayTraceOptiX::BuildScene(
     const CUtlVector<int> &triangle_indices, const CUtlVector<Vector> &vertices,
     const Vector &scene_min, const Vector &scene_max, bool bSingleAnyHit) {
 
-  if (!s_bInitialized) {
-    Warning("RayTraceOptiX::BuildScene called before Initialize!\n");
-    return;
-  }
+  if (!s_bInitialized)
+    GPULightingFailed("BuildScene", "called before Initialize");
 
   Msg("Building OptiX acceleration structure...\n");
 
@@ -546,10 +540,9 @@ void RayTraceOptiX::BuildScene(
   s_triangleCount = numTriangles;
 
   if (vertices.Count() != numTriangles * 3) {
-    Warning("RayTraceOptiX::BuildScene: vertex count mismatch! Expected %d, "
-            "got %d\n",
-            numTriangles * 3, vertices.Count());
-    return;
+    Error("RayTraceOptiX::BuildScene: vertex count mismatch! Expected %d, "
+          "got %d\n",
+          numTriangles * 3, vertices.Count());
   }
 
   // Convert vertices to float3 for OptiX
@@ -994,8 +987,10 @@ void RayTraceOptiX::FreeVisSlots() {
 // 1D launch: one thread per lightmap sample
 //-----------------------------------------------------------------------------
 void RayTraceOptiX::TraceDirectLighting(int numSamples) {
-  if (!s_bInitialized || numSamples <= 0)
+  if (numSamples <= 0)
     return;
+  if (!s_bInitialized || !s_d_sbt_buffer)
+    GPULightingFailed("TraceDirectLighting", "there is no scene on the GPU");
 
   AUTO_LOCK(s_Mutex);
 
@@ -1317,10 +1312,8 @@ void RayTraceOptiX::GatherLightGPU(const float *emitlight, float *addlight,
                                    float *addlightBump) {
   if (!s_bounceInitialized ||
       s_bounceTransfersUploaded != s_bounceTotalTransfers) {
-    Warning("GPU Bounce: gather called with %lld of %lld transfers "
-            "uploaded; skipped.\n",
-            s_bounceTransfersUploaded, s_bounceTotalTransfers);
-    return;
+    Error("GPU Bounce: gather called with %lld of %lld transfers uploaded\n",
+          s_bounceTransfersUploaded, s_bounceTotalTransfers);
   }
 
   int numPatches = s_bounceNumPatches;
@@ -1335,10 +1328,12 @@ void RayTraceOptiX::GatherLightGPU(const float *emitlight, float *addlight,
   // --- Upload phase ---
   cudaEventRecord(evStart);
 
-  cudaMemcpy(s_d_emitlight, emitlight, numPatches * sizeof(float3_t),
-             cudaMemcpyHostToDevice);
-  cudaMemset(s_d_addlight, 0, numPatches * sizeof(float3_t));
-  cudaMemset(s_d_addlightBump, 0, numPatches * 3 * sizeof(float3_t));
+  CUDA_CHECK_VOID(cudaMemcpy(s_d_emitlight, emitlight,
+                             numPatches * sizeof(float3_t),
+                             cudaMemcpyHostToDevice));
+  CUDA_CHECK_VOID(cudaMemset(s_d_addlight, 0, numPatches * sizeof(float3_t)));
+  CUDA_CHECK_VOID(
+      cudaMemset(s_d_addlightBump, 0, numPatches * 3 * sizeof(float3_t)));
 
   cudaEventRecord(evAfterUpload);
 
@@ -1360,23 +1355,29 @@ void RayTraceOptiX::GatherLightGPU(const float *emitlight, float *addlight,
 
   const int blockSize = 256;
 
+  // A kernel launch returns nothing: its error is read back below. Clear what
+  // an earlier call left there, which its own caller has dealt with.
+  cudaGetLastError();
   LaunchGatherLightKernel(params, blockSize);
 
   if (s_d_bumpNormals) {
     LaunchGatherLightBumpKernel(params, s_d_bumpNormals, blockSize);
   }
+  CUDA_CHECK_VOID(cudaGetLastError());
 
   cudaEventRecord(evAfterKernel);
 
   // --- Download phase ---
-  cudaDeviceSynchronize();
+  CUDA_CHECK_VOID(cudaDeviceSynchronize());
 
-  cudaMemcpy(addlight, s_d_addlight, numPatches * sizeof(float3_t),
-             cudaMemcpyDeviceToHost);
+  CUDA_CHECK_VOID(cudaMemcpy(addlight, s_d_addlight,
+                             numPatches * sizeof(float3_t),
+                             cudaMemcpyDeviceToHost));
 
   if (addlightBump) {
-    cudaMemcpy(addlightBump, s_d_addlightBump,
-               numPatches * 3 * sizeof(float3_t), cudaMemcpyDeviceToHost);
+    CUDA_CHECK_VOID(cudaMemcpy(addlightBump, s_d_addlightBump,
+                               numPatches * 3 * sizeof(float3_t),
+                               cudaMemcpyDeviceToHost));
   }
 
   cudaEventRecord(evEnd);
