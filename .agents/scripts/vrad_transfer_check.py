@@ -7,7 +7,7 @@ other sessions were running beside a leg. Exit 0 when every build agrees, 2 when
 1 when a run failed. "none": the map has no vis data, so VRAD makes no matrix.
 
   vrad_transfer_check.py --out DIR --build base=<bin dir> --build new=<bin dir>[,arg...]
-      [--suite] [--jobs 4] [--both] [--bounce N] [--timing] [map.bsp[@game dir][,arg...]]...
+      [--suite] [--jobs 4] [--both] [--cpu] [--timing] [--keep] [map.bsp[@game dir][,arg...]]...
 
 --suite adds the fixture maps of vrad_tests.psd1 that bounce, with their options, run --jobs
 at a time. The maps named on the command line run one at a time, builds in turn (they are
