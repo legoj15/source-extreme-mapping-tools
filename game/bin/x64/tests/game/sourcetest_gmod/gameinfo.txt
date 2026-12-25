@@ -1,0 +1,35 @@
+// A -game folder for our tools that is sourcetest plus the content fightspace3 needs: it mounts
+// installed Steam games by AppID and copies nothing. The added paths come last, so they only fill gaps.
+// The SDK's own tools do not know |appid_N|: use it with our builds only.
+"GameInfo"
+{
+	game		"Source Engine Test + Garry's Mod content"
+	type		singleplayer_only
+	FileSystem
+	{
+		SteamAppId				243750
+		SearchPaths
+		{
+			// Source SDK Base 2013 Multiplayer: sourcetest, in its gameinfo's order
+			game				|appid_243750|sourcetest/custom/*
+			game				|appid_243750|sourcetest/sourcetest_pak.vpk
+			game				|appid_243750|hl2/hl2_sound_vo_english.vpk
+			game				|appid_243750|hl2/hl2_pak.vpk
+			game				|appid_243750|hl2/hl2_textures.vpk
+			game				|appid_243750|hl2/hl2_sound_misc.vpk
+			game				|appid_243750|hl2/hl2_misc.vpk
+			platform			|appid_243750|platform/platform_misc.vpk
+			mod+mod_write+default_write_path		|gameinfo_path|.
+			game+game_write		|gameinfo_path|.
+			gamebin				|appid_243750|sourcetest/bin
+			game				|appid_243750|sourcetest
+			game				|appid_243750|hl2
+			platform			|appid_243750|platform
+
+			// The map's own materials and models, Counter-Strike: Source, Garry's Mod
+			game				|appid_4000|gm_fightspace_redux
+			game				|appid_240|cstrike/cstrike_pak.vpk
+			game				|appid_4000|garrysmod/garrysmod.vpk
+		}
+	}
+}

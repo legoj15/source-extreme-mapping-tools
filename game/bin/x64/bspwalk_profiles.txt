@@ -42,7 +42,7 @@
 {
 	"hl2"
 	{
-		"gamedirs"			"hl2 lostcoast sourcetest"
+		"gamedirs"			"hl2 lostcoast sourcetest sourcetest_gmod"
 		"half_width"		"16"
 		"stand_height"		"72"
 		"crouch_height"		"36"

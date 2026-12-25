@@ -4,6 +4,7 @@
 - fightspace3 with vis data: 408 of 450 mirrors skipped for each of the six stuck floor tiles (17589 to 17594); over all 690 faces that enter the face pass 23,664 of 311,397 paths. Faces in the PVS of an eye that sees the water gain nothing, so the full run was not repeated and still needs the mirror pairs built on the device.
 - Checked: 39 fixtures with `-vischeck`, selftest, cache suite 46/46. d1_trainstation_02 is identical but has no mirror, so it says nothing here. HL2 `d1_canals_01` at `-eyespacing 16 -eyerefine 0`: tiers identical, 240 M mirror segments before, 0 after.
 - Audit (throwaway build that traces only the skipped paths, the no-ray rules off): d1_canals_02 850 M segments, no sight line; d1_canals_01 2 faces, one traced: its line runs through three brushes with nodraw sides, from an eye whose PVS does not hold the face (the engine does not draw it). fightspace3 and d1_canals_01a did not finish.
+- fightspace3's figures here and in the 2026-12-24/25 runs come from a compile without its content (`-game sourcetest`: 16 materials and 10 models missing, 900 reflective faces instead of 1,028). `game/bin/x64/tests/game/sourcetest_gmod` mounts it (AGENTS.md, Testing tools); recompile with it before the next run.
 - Traps: d1_canals_02 and fightspace3 at `-eyespacing 64` keep every face visible with no ray, so equal tiers there prove nothing: look at `mirror_rays`.
 
 ## Delegation log
