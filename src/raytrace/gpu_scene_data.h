@@ -130,7 +130,7 @@ void UploadGPUSceneData(const GPUSampleData *samples, int numSamples,
 // Allocate and zero the per-sample output buffer in VRAM.
 void AllocateDirectLightingOutput(int numSamples);
 
-// Download the output buffer from GPU → host.
+// Download the output buffer from GPU → host, then free it on the GPU.
 void DownloadDirectLightingOutput(GPULightOutput *hostBuffer, int numSamples);
 
 // Free all GPU scene data buffers.

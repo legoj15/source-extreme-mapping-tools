@@ -92,9 +92,9 @@ void AllocSSSubPosBuffers(int numFaces) {
   // on where (SSPass_CollectSubPositions decides a pass's samples once).
   g_nSSSubPosCapacity = 120000000LL;
 
-  // The card holds a batch's sub-positions and its light output, five times
-  // their size (#206): take what is free, less the headroom the bounces keep
-  // too. Windows moves what does not fit to system memory, and far past the
+  // The card holds a batch's sub-positions (40 bytes each) and its light
+  // output (208 bytes each): take what is free, less the headroom the bounces
+  // keep too (#206). Windows moves what does not fit to system memory, and far past the
   // card's size a pass no longer finishes. It does not count what other
   // programs hold: this limits a batch to the card, not to what they leave.
   // Not below 1M entries (237 MB): if that is refused, the compile stops.

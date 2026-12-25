@@ -249,6 +249,11 @@ void DownloadDirectLightingOutput(GPULightOutput *hostBuffer, int numSamples) {
                                cudaMemcpyDeviceToHost);
   if (err != cudaSuccess)
     GPULightingFailed("downloading the light output", cudaGetErrorString(err));
+
+  // Nothing on the card reads it again, and what it holds (up to gigabytes)
+  // counts against the next batch and the bounce buffers (#206).
+  cudaFree(s_deviceLightOutput);
+  s_deviceLightOutput = nullptr;
 }
 
 void ShutdownGPUSceneData() {

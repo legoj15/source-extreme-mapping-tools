@@ -1,3 +1,14 @@
+# Handoff, 2026-12-25 (#206, a supersampling batch is limited to what the card holds)
+
+- `AllocSSSubPosBuffers` also caps the batch at free GPU memory less `RayTraceOptiX::VRAM_HEADROOM_MB` (1,536 MB, now shared with the bounce buffers), 248 bytes per sub-position, not below 1M entries. On the 24 GB card: about 91M entries instead of 120M. `DownloadDirectLightingOutput` now frees the output on the card: until now the last one stayed there and counted against the next batch and the bounce buffers, whose check could refuse GPU bounces because of it.
+- The issue was wrong on one point: past the card's size `cudaMalloc` does not fail under WDDM. Measured with `GPULightOutput` padded in throwaway builds, 28M sub-positions: 26 GB, both builds finish in about the same time (pass 1: 28 s uncapped, 27 s capped); 68 GB, the uncapped build had not finished pass 1 when it was stopped at 45 s, the capped one took 8 batches and 36 s for the whole run. Output identical to the unpadded build in every finished run.
+- `cudaMemGetInfo` under WDDM does not count what other processes hold: with another process holding all but 2.3 GB, VRAD still read about 20 GB free (Windows paged the idle process out). The cap follows the card, not the neighbours.
+- Checked: 7 fixture maps byte-identical to the build before (one with `-both`); `vrad_ss_batch_check.py` passes at 100,000 entries (its default 1,000,000 cuts nothing on `supersampling_outdoors`, which it reports as FAIL). No real map with a pass over 86M sub-positions was at hand.
+- Not limited: the direct-lighting pass before supersampling allocates its output (208 bytes per lightmap sample) in one piece.
+
+## Delegation log
+- #206: Standard, written by the orchestrator (about 20 lines of code). review_single: glm-flash approve; its low (the comment on other programs) contradicts the measurement above and was not taken. reviewer (Haiku): fail, the light output left on the card before the bounce check (older than this change, traced, fixed by freeing it at the download; not re-reviewed, the finding spelled the fix out); its minors left: the host copy of the output is not part of the host sizing, a failed memory query keeps the 120M cap.
+
 # Handoff, 2026-12-25 (#203, a failed GPU step of the lighting stops the compile)
 
 - `CUDA_CHECK_VOID` / `OPTIX_CHECK_VOID` (`raytrace_optix.cpp`) and the uploads in `direct_lighting_gpu.cpp` call `GPULightingFailed`, which is `Error()` with the step's name: direct lighting, supersampling, `BuildScene`, the texture shadow upload and `GatherLightGPU` (not in the issue; it checked nothing). Use those macros only where no CPU fallback stands behind the call. The fallbacks are unchanged: `Initialize`, the bounce buffers, the supersampling host buffer, the visibility slots.
