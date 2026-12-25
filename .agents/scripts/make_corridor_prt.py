@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Write a portal file for a straight corridor of N clusters, plus a BSP to run it with.
 
-For checks of vvis's portal flow that need a chain of a known depth: cluster i
+For checks of vvis's exact portal flow (-nomergeflow, and -trace, which always
+runs it) that need a chain of a known depth: cluster i
 sees cluster j through every portal between them, so the flow follows one
 chain N - 2 portals deep, which no real map comes near (the stack comment in
 src/utils/vvis/flow.cpp has the measured depths). A full run costs O(N^2)
@@ -16,7 +17,7 @@ Usage:
 Writes <out_dir>/<name>.prt and copies the vvis_mergeflow fixture BSP beside it
 as <name>.bsp (vvis needs a BSP next to the portal file; only the portal file
 drives the flow, and it must have at least as many clusters as that BSP: 21).
-Run it with:  vvis_optix.exe -game <dir> [-v] <out_dir>/<name>
+Run it with:  vvis_optix.exe -nomergeflow -game <dir> [-v] <out_dir>/<name>
 """
 import argparse
 import os

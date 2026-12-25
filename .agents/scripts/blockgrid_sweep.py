@@ -9,13 +9,14 @@ being the reference the percentages are against.
 Usage:
   python -I .agents/scripts/blockgrid_sweep.py --game <dir> --out <workdir> \
       --variant 1024= --variant "2048=-blocksize 2048" [--variant label=args ...] \
-      [--vis=-mergeflow] [--bin <dir>] [--strip-visclusters] [--strip-hints] \
+      [--vis="<vvis arguments>"] [--bin <dir>] [--strip-visclusters] [--strip-hints] \
       [--reuse | --remeasure] \
       [--json <file>] map.vmf [map.vmf ...]
 
   --variant  label=<vbsp arguments>; an empty argument list is the stock grid
-  --vis      extra vvis arguments (none: the exact flow). Write it with "=",
-             as in --vis=-mergeflow or --vis="-mergeflow -threads 8"; a value
+  --vis      extra vvis arguments (none: the default, merged-window flow). Write
+             it with "=", as in --vis=-nomergeflow (the exact flow, which may not
+             finish on open maps) or --vis="-nomergeflow -threads 8"; a value
              that starts with a dash is otherwise taken for an option
   --bin      directory with vbsp_lmo.exe and vvis_optix.exe (default: this
              checkout's game/bin/x64)

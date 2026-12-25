@@ -510,8 +510,10 @@ function Invoke-VvisPrepare {
 
         # Source engine tools need the SDK's bin\x64 as CWD for DLL loading.
         # Use Start-Process to fully isolate from PowerShell's pipe environment.
+        # With the .vmf: the SDK's vbsp cannot open a name without an extension when a folder of its path has a dot
+        # (a worktree under .claude).
         $vbspProc = Start-Process -FilePath $VBSP_EXE `
-            -ArgumentList "$($EXTRA_VBSP_ARGS -join ' ') -game `"$MOD_DIR`" `"$CPU_DIR\$MAP_NAME`"" `
+            -ArgumentList "$($EXTRA_VBSP_ARGS -join ' ') -game `"$MOD_DIR`" `"$CPU_DIR\$MAP_NAME.vmf`"" `
             -WorkingDirectory $SDK_BIN `
             -PassThru -Wait -NoNewWindow
         $vbspExit = $vbspProc.ExitCode

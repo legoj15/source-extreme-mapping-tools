@@ -19,10 +19,10 @@ A patched version of the base VBSP engine geometry compiler.
 
 ### 3. VVIS (`vvis_optix.exe`)
 A faster visibility compiler. It runs on the CPU; no graphics card is needed.
-- **Fast by default:** Spreads the work evenly over every CPU core, so one huge area no longer holds up the whole compile. A large map that ran for hours without finishing now takes minutes. The old `-cuda` flag is still accepted; it prints a notice and does nothing.
-- **Same result, every time:** The visibility it writes is the same on every run and with any number of cores. (On several cores, the original tool's own result can change slightly from run to run.) It follows the original tool's method with more precise arithmetic, so on large maps it keeps a few far-away spots the original could wrongly hide.
-- **Optional quick mode for huge open maps (`-mergeflow`):** Off unless you ask for it. It finished in about a minute on a map the normal mode cannot finish at all, and in seconds on ordinary maps. Its result is close to the normal mode's but not identical: on the maps tested so far it marks up to about one percent more as visible and, rarely, leaves out a handful of spots the normal mode includes. Nothing has been seen missing in game, but check your map before you ship with it.
-- **Hand-placed vis clusters are optional:** `func_viscluster` brushes were there to make the compile finish on open maps. With the quick mode you can leave them out. The map file gets a few megabytes larger without them; compiling an open outdoor map with `vbsp_lmo -blocksize 0` takes most of that back.
+- **Fast by default:** Large open maps that used to run for hours, or never finish, now take seconds to about a minute. The work is spread over every CPU core. The old `-cuda` flag is still accepted; it prints a notice and does nothing.
+- **Same result, every time:** The visibility it writes is the same on every run and with any number of cores. (On several cores, the original tool's own result can change slightly from run to run.) It also uses more precise arithmetic, so on large maps it keeps a few far-away spots the original could wrongly hide.
+- **Close to the original's result, but not identical:** On the maps tested so far it marks up to about one percent more as visible and, rarely, leaves out a handful of spots the original method includes. Nothing has been seen missing in game, but check your map before you ship it. To use the original method instead, add `-nomergeflow`; on large open maps it can take hours or never finish.
+- **Hand-placed vis clusters are optional:** `func_viscluster` brushes were there to make the compile finish on open maps. You can now leave them out. The map file gets a few megabytes larger without them; compiling an open outdoor map with `vbsp_lmo -blocksize 0` takes most of that back.
 
 ### 4. VRAD RTX (`vrad_rtx.exe`)
 Hardware-accelerated global illumination and radiosity bounce lighting.

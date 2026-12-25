@@ -11,6 +11,18 @@
 ## Delegation log
 - #204 GPU rays: Hard, `impl-opus`, one attempt, accepted; 32-patch work items and the digest by the orchestrator. `-both` reuse: Hard, `impl` (Sonnet), one attempt, accepted; redirect guard by the orchestrator. Review rounds 1 to 3: `reviewer` (pass with nits) and `review_fast` (glm-flash, shop26, deepseek-flash; gemini-fast over its usage limit each time). Real defects found and fixed: the fallback path used stale results after a failed trace, kept lists could starve the HDR pass of commit, a half-built scene passed for a built one. Round 3 left only the #203 finding.
 
+# Handoff, 2026-12-25 (VVIS: the merged-window flow is the default)
+
+## Tracker
+- Owner's decision: the merged-window flow (`-mergeflow` until now) is vvis's default and `-nomergeflow` selects the exact flow; `-mergeflow` is still accepted. Why: on fightspace3 with its 208 func_viscluster brushes the exact flow was stopped at 1,800 s (43,986 CPU s), the merged one takes 18.5 s (450 CPU s).
+- Neither flow's result changed. Old build against new, visibility lumps byte-identical: both flows on the 38 bspwalk fixture maps and d1_trainstation_03, the merged flow on d2_coast_11 and fightspace3. Between the flows one fixture map differs (f26_seam_wall, one more pair; its walker test passes). Against Valve's vvis (`compare_vvis`): two of the three core maps byte-identical, validation_harder 14 more pairs (0.013 %), none missing.
+- Suites on the final build: vvis_mergeflow, vvis_sightline, compare_vvis, lmoptimizer. Not run: the walker's other 37 fixtures and its cache suite (they read the same visibility as before), compare_vvis's production group, proplm (it does not run vvis).
+- Open for the owner: whether to delete the exact flow. Recommended: keep it frozen, since it is the reference `tests/vvis_mergeflow` holds the default to and the recursion `-trace` runs; new work (`-occluders`, #192) then needs to support the merged flow only.
+- `compare_harness.ps1` gives the SDK's vbsp the full `.vmf` name. A bare name fails when a folder of the path has a dot, so `compare_vvis` could never run from a worktree under `.claude`.
+
+## Delegation log
+- Standard route, written by the orchestrator (it had read all the callers already; a brief would have cost more than the change). `reviewer` (Haiku): pass with nits; a how-to in `docs/vvis_mergeflow.md` that would have compared the merged flow with itself, and missing notes for ignored options, fixed. `review_single`: glm-flash approve; the exact flow's thread check with `-occluders` was lost (both reviewers), restored; a division by zero on a portal with no area, refuted (`ComputeU0` never admits one); `-mergestates` above 65,536 can use much memory, left.
+
 # Handoff, 2026-12-24 (VRAD: the fixes the status report recommended)
 
 ## Tracker

@@ -57,8 +57,8 @@ Usage:
   --occ        the same map vis'd with -occluders (its geometry is used)
   --occluders  the file vvis -occluderdump wrote on the --occ run (compared only);
                without it nothing is compared, so any two vis runs of one map can be
-               checked: the pairs --occ drops that --base keeps (#189: --base the
-               default flow, --occ -mergeflow)
+               checked: the pairs --occ drops that --base keeps (#189: --base
+               -nomergeflow, --occ the default flow)
   --structure-only  trace against solid leaves only, no face blocks: what a portal
                flow (which knows nothing of detail) must keep. A clear segment then
                means the flow is unsound even where a drawn face happens to hide it
@@ -72,7 +72,7 @@ Exit code: 0 every removed pair checked, no clear segment found and no face vvis
 used that this script calls see-through; 2 otherwise (each wrongly removed pair is
 printed with a clear segment, each disagreement with the face and the reason), or
 a usage or read error. Pairs the occluder run gained are counted, not judged: a
-gain is never a hole, and -mergeflow can gain (a window the occluders drop changes
+gain is never a hole, and the default flow can gain (a window the occluders drop changes
 which windows are merged further on). Needs numpy.
 """
 import argparse

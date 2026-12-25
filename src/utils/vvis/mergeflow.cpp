@@ -1,6 +1,7 @@
 //========= Copyright Valve Corporation, All rights reserved. ============//
 //
-// Purpose: the merged-window portal flow behind "vvis -mergeflow".
+// Purpose: the merged-window portal flow, vvis's default (-nomergeflow turns it
+// off).
 //
 // The exact flow (flow.cpp) enumerates portal chains, which takes minutes to
 // never on large open maps. This flow keeps at most N (source window, pass
@@ -22,7 +23,7 @@
 //
 // With a vis radius (-radius_override, or an env_fog_controller farz) the
 // flood also applies stock's radius test, which narrows the result exactly as
-// it narrows the default flow's. The prototype has no such test, so the
+// it narrows the exact flow's. The prototype has no such test, so the
 // bit-identity below and the superset statement above are for maps without one.
 //
 // experiments/prtvis is the measuring tool for this algorithm (bounds, ray
@@ -560,7 +561,7 @@ std::vector<V3> MakeConvex(WRef a, WRef b, const V3 &nrm, const Winding &owner,
 
 // ---------------------------------------------------------------------------
 // portals, rebuilt from the parsed doubles in file order (forward portal 2i,
-// backward 2i+1), the way LoadPortals builds the default flow's
+// backward 2i+1), the way LoadPortals builds the exact flow's
 
 struct Portal {
   Plane plane;

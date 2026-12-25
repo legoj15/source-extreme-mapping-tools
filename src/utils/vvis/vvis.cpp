@@ -44,8 +44,13 @@ int portalbytes, portallongs;
 bool fastvis;
 bool nosort;
 
-bool g_bMergeFlow = false;
+// The merged-window flow (mergeflow.cpp) is the default. -nomergeflow selects
+// the exact flow (flow.cpp), which is kept as the reference the default is
+// tested against.
+bool g_bMergeFlow = true;
 int g_nMergeStates = 4;
+// The flow option the user typed (the last one), or NULL
+static const char *s_pszFlowOption = NULL;
 static bool s_bMergeStatesGiven = false;
 
 // -occluders (issue #98, occluders.cpp) reads materials through the game's
@@ -53,9 +58,9 @@ static bool s_bMergeStatesGiven = false;
 static bool s_bGameGiven = false;
 static char s_szOccluderDump[1024] = "";
 
-// True when -mergeflow is what computes the portal visibility. -fast skips the
-// flow and -trace runs the default flow on one cluster; each of those leaves
-// the default path in charge.
+// True when the merged-window flow computes the portal visibility: always,
+// except with -nomergeflow, with -fast (no flow runs) and with -trace (it runs
+// the exact flow on one cluster).
 static bool MergeFlowActive(void) {
   return g_bMergeFlow && !fastvis && g_TraceClusterStart < 0;
 }
@@ -201,7 +206,9 @@ void SortPortals(void) {
   for (i = 0; i < g_numportals * 2; i++)
     sorted_portals[i] = &portals[i];
 
-  if (nosort)
+  // The merged-window flow orders its own work, and nummightsee is 0 there (it
+  // skips BasePortalVis).
+  if (nosort || MergeFlowActive())
     return;
   qsort(sorted_portals, g_numportals * 2, sizeof(sorted_portals[0]), PComp);
 
@@ -367,8 +374,8 @@ static void RunPortalFlowMTPath(void) {
 ==================
 RunMergeFlowPath
 
--mergeflow: the merged-window flow in mergeflow.cpp writes the same portalvis
-rows RunPortalFlowMTPath does.
+The merged-window flow in mergeflow.cpp writes the same portalvis rows
+RunPortalFlowMTPath does.
 ==================
 */
 static void RunMergeFlowPath(void) {
@@ -429,12 +436,11 @@ void CalcVisTrace(void) {
 ==================
 AllocMergePortalVis
 
--mergeflow: the merge flow floods in double on its own and never reads
+The merged-window flow floods in double on its own and never reads
 portalfront or portalflood, so the BasePortalVis pass (O(N^2) time, about
 2 * N^2 / 8 bytes for those two rows) is skipped. All that is needed is the
 final row per portal, which the flow overwrites. portalfront and portalflood
-stay NULL; SortPortals reads only nummightsee (left 0, so the order is
-irrelevant, and the merge flow orders its own work) and ClusterMerge reads only
+stay NULL; SortPortals does not sort for this flow, and ClusterMerge reads only
 portalvis and status.
 ==================
 */
@@ -1010,6 +1016,11 @@ int ParseCommandLine(int argc, char **argv) {
     } else if (!Q_stricmp(argv[i], "-mergeflow")) {
       Msg("mergeflow = true\n");
       g_bMergeFlow = true;
+      s_pszFlowOption = "-mergeflow";
+    } else if (!Q_stricmp(argv[i], "-nomergeflow")) {
+      Msg("mergeflow = false\n");
+      g_bMergeFlow = false;
+      s_pszFlowOption = "-nomergeflow";
     } else if (!Q_stricmp(argv[i], "-mergestates")) {
       g_nMergeStates = atoi(OptionValue(argc, argv, i));
       s_bMergeStatesGiven = true;
@@ -1118,14 +1129,16 @@ void PrintUsage(int argc, char **argv) {
       "\n"
       "  -v (or -verbose): Turn on verbose output.\n"
       "  -fast           : Only do first quick pass on vis calculations.\n"
-      "  -mergeflow      : Compute portal visibility with the merged-window "
-      "flow. Faster on\n"
-      "                    large open maps; the PVS is close to the default "
-      "flow's but not\n"
-      "                    identical to it.\n"
-      "  -mergestates <N>: With -mergeflow, keep at most N window pairs per "
-      "portal\n"
-      "                    (default 4; more is tighter and slower).\n"
+      "  -nomergeflow    : Use the exact portal flow, which follows every chain "
+      "of portals\n"
+      "                    as stock vvis does, instead of the merged-window flow "
+      "(the\n"
+      "                    default, -mergeflow). It marks up to about 1 percent "
+      "less as\n"
+      "                    visible but may never finish on large open maps.\n"
+      "  -mergestates <N>: Merge down to at most N window pairs per portal "
+      "(default 4;\n"
+      "                    more is tighter and slower).\n"
       "  -occluders      : Let drawn opaque detail faces and displacements hide "
       "clusters\n"
       "                    (needs -game for the materials). Experimental.\n"
@@ -1145,9 +1158,9 @@ void PrintUsage(int argc, char **argv) {
       "  -threads <N>    : Control the number of threads vvis uses (defaults "
       "to the\n"
       "                    number of processors on your machine).\n"
-      "  -nosort         : Flow the portals in file order instead of simplest "
-      "first\n"
-      "                    (the sort is an optimization).\n"
+      "  -nosort         : With -nomergeflow, flow the portals in file order "
+      "instead of\n"
+      "                    simplest first (the sort is an optimization).\n"
       "  -tmpin          : Make portals come from \\tmp\\<mapname>.\n"
       "  -trace <start cluster> <end cluster> : Writes a linefile that traces "
       "the vis\n"
@@ -1205,13 +1218,17 @@ int RunVVis(int argc, char **argv) {
 
   // After the log file is set up, so the notes land in it. Each says why a flag
   // the user typed does nothing.
-  if (g_bMergeFlow && fastvis)
-    Warning("VVIS: -mergeflow is ignored: -fast skips the portal flow.\n");
-  if (g_bMergeFlow && g_TraceClusterStart >= 0)
-    Warning("VVIS: -mergeflow is ignored: -trace runs the default portal "
+  if (s_pszFlowOption && fastvis)
+    Warning("VVIS: %s is ignored: -fast skips the portal flow.\n",
+            s_pszFlowOption);
+  if (s_pszFlowOption && g_bMergeFlow && g_TraceClusterStart >= 0)
+    Warning("VVIS: -mergeflow is ignored: -trace runs the exact portal "
             "flow.\n");
-  if (s_bMergeStatesGiven && !g_bMergeFlow)
-    Warning("VVIS: -mergestates is ignored without -mergeflow.\n");
+  if (s_bMergeStatesGiven && !MergeFlowActive())
+    Warning("VVIS: -mergestates is ignored with -nomergeflow, -fast and "
+            "-trace.\n");
+  if (nosort && MergeFlowActive())
+    Warning("VVIS: -nosort is ignored without -nomergeflow.\n");
   if (g_bOccluders && fastvis) {
     Warning("VVIS: -occluders is ignored: -fast skips the portal flow.\n");
     g_bOccluders = false;

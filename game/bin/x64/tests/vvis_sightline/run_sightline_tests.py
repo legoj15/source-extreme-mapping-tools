@@ -6,10 +6,11 @@ run_sightline_tests -- vvis_optix must keep cluster pairs that a straight sight 
     python run_sightline_tests.py --game <dir> --bin <dir containing vvis_optix.exe>
     python run_sightline_tests.py --keep                      # keep the temporary folder
 
-Issue #89: the default (exact) portal flow used to clip with 32-bit float windings and separator
-planes (src/utils/vvis/flow.cpp, ClipToSeperators / ChopWinding).  On long, grazing portal chains
-the rounding decided a side test wrongly and the flow dropped a cluster pair that is plainly
-visible.  The flow's geometry is double now; this harness keeps it from going back.
+Issue #89: the exact portal flow (-nomergeflow) used to clip with 32-bit float windings and
+separator planes (src/utils/vvis/flow.cpp, ClipToSeperators / ChopWinding).  On long, grazing
+portal chains the rounding decided a side test wrongly and the flow dropped a cluster pair that is
+plainly visible.  The geometry of both flows is double now; this harness keeps either from going
+back.
 
 Each fixture is a portal file cut out of a real map (the fightspace ones from gm_fightspace_redux
 without func_viscluster): only the clusters and portals of one portal chain, renumbered, so the
@@ -23,10 +24,11 @@ Per fixture:
             before VVIS runs: the segment crosses the pair's portals in order, each in the
             direction of the chain, each strictly inside the polygon by at least the margin.
             So the pair is truly visible, whatever VVIS says.  A broken proof is an ERROR.
-    A->B    cluster A's PVS row contains cluster B, after one default-flow VVIS run
+    A->B    cluster A's PVS row contains cluster B, after one VVIS run with the default flow
     B->A    cluster B's PVS row contains cluster A
     threads the PVS rows are the same after a second run with -threads 1 (these chains are where
             rounding decides, so they are the ones to show the result does not depend on threads)
+    exact:  the same three checks with the exact flow (-nomergeflow)
 One more case, "options", takes no fixture; it checks how VVIS parses three kinds of option
 (issue #130); every case exits 1, either refused in parsing or, when accepted, at the missing map:
     radius  a -radius_override value that is not a positive number (0, a negative, text, trailing
@@ -52,8 +54,8 @@ behind, a low or translucent ridge) must keep it.  Per fixture:
             proves nothing; a failure here is an ERROR)
     occl    with -occluders, the pair is gone from both rows (closed wall, ridge) or still in both
     threads with -occluders, -threads 1 writes a byte-identical visibility lump
-    merge   with -occluders -mergeflow (the other flow, its own hook), the pair is removed or kept
-            the same way
+    exact   with -occluders -nomergeflow (the other flow, its own hook), the pair is removed or
+            kept the same way; exact:threads, -threads 1 writes that flow's lump byte for byte
     sound   .agents/scripts/vvis_occluder_check.py finds no segment between the clusters of any
             pair -occluders removed that misses every occluder and solid, and no face vvis used
             that its own material table calls see-through (it trusts neither the flow's test nor
@@ -358,7 +360,8 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
     plan = [("plain", []), ("occl", ["-occluders", "-occluderdump", str(work / "occl.txt")]
                             + (["-v"] if fx.why else []))]
     if fx.full:
-        plan += [("threads", ["-occluders", "-threads", "1"]), ("merge", ["-occluders", "-mergeflow"])]
+        plan += [("threads", ["-occluders", "-threads", "1"]), ("exact", ["-occluders", "-nomergeflow"]),
+                 ("exact_threads", ["-occluders", "-nomergeflow", "-threads", "1"])]
     for label, extra in plan:
         bsp = work / label / f"{name}.bsp"
         bsp.parent.mkdir(parents=True)
@@ -378,14 +381,19 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
     checks.append(("occl", ok, f"with -occluders {a}->{b} is {'kept' if kept[0] else 'removed'}, {b}->{a} is "
                                f"{'kept' if kept[1] else 'removed'} (want {'removed' if removed else 'kept'})"))
     if fx.full:
-        same = lump(runs["occl"].read_bytes(), LUMP_VISIBILITY) == lump(runs["threads"].read_bytes(), LUMP_VISIBILITY)
+        vis = {label: lump(runs[label].read_bytes(), LUMP_VISIBILITY)
+               for label in ("occl", "threads", "exact", "exact_threads")}
+        same = vis["occl"] == vis["threads"]
         checks.append(("threads", same, f"the -occluders visibility lump is "
                                         f"{'byte-identical' if same else 'DIFFERENT'} at -threads 1"))
-        merge = read_pvs_rows(runs["merge"])
-        mkept = [bool((merge[x] >> y) & 1) for x, y in ((a, b), (b, a))]
-        ok = (not any(mkept)) if removed else all(mkept)
-        checks.append(("merge", ok, f"with -occluders -mergeflow {a}->{b} is {'kept' if mkept[0] else 'removed'}, "
-                                    f"{b}->{a} is {'kept' if mkept[1] else 'removed'}"))
+        exact = read_pvs_rows(runs["exact"])
+        ekept = [bool((exact[x] >> y) & 1) for x, y in ((a, b), (b, a))]
+        ok = (not any(ekept)) if removed else all(ekept)
+        checks.append(("exact", ok, f"with -occluders -nomergeflow {a}->{b} is {'kept' if ekept[0] else 'removed'}, "
+                                    f"{b}->{a} is {'kept' if ekept[1] else 'removed'}"))
+        same = vis["exact"] == vis["exact_threads"]
+        checks.append(("exact:threads", same, f"the -occluders -nomergeflow visibility lump is "
+                                              f"{'byte-identical' if same else 'DIFFERENT'} at -threads 1"))
     if fx.why:
         line = vvis_material_line(runs["occl"].with_suffix(".vvis.out"), fx.material)
         ok = line is not None and line[0].lower() == "no" and fx.why.lower() in line[1].lower()
@@ -531,31 +539,29 @@ def run_case(prt_src: Path, spec: dict, work: Path, args) -> List[Tuple[str, boo
         least = check_proof(portals, pair)
         checks.append(("proof", True, f"segment {pair['from']}->{pair['to']} crosses {len(pair['portals'])} "
                                       f"portals, each inside by >= {pair['margin']} (least {least:.3f})"))
-    work.mkdir(parents=True)
-    bsp = work / f"{prt_src.stem}.bsp"
-    prepare_bsp(bsp, nclusters)
-    shutil.copyfile(prt_src, bsp.with_suffix(".prt"))         # VVIS finds the portal file by the BSP's name
-    run_vvis(args.bin, args.game, bsp, args.timeout)
-    rows = read_pvs_rows(bsp)
-    if len(rows) != nclusters:
-        raise RunError(f"the PVS has {len(rows)} clusters, the portal file {nclusters}")
-    for pair in spec["pairs"]:
-        a, b = pair["from"], pair["to"]
-        for x, y in ((a, b), (b, a)):
-            seen = bool((rows[x] >> y) & 1)
-            checks.append((f"{x}->{y}", seen, f"cluster {x}'s PVS row {'contains' if seen else 'is MISSING'} "
-                                              f"cluster {y}"))
-    one = work / "threads1" / bsp.name
-    one.parent.mkdir()
-    prepare_bsp(one, nclusters)
-    shutil.copyfile(prt_src, one.with_suffix(".prt"))
-    run_vvis(args.bin, args.game, one, args.timeout, ["-threads", "1"])
-    one_rows = read_pvs_rows(one)
-    if len(one_rows) != len(rows):
-        raise RunError(f"the -threads 1 PVS has {len(one_rows)} clusters, the default run {len(rows)}")
-    differing = sum(a != b for a, b in zip(rows, one_rows))
-    checks.append(("threads", differing == 0, f"{differing} of {len(rows)} PVS rows differ between the default "
-                                              f"thread count and -threads 1"))
+
+    def pvs(folder: str, extra: Sequence[str]) -> List[int]:
+        bsp = work / folder / f"{prt_src.stem}.bsp"
+        bsp.parent.mkdir(parents=True)
+        prepare_bsp(bsp, nclusters)
+        shutil.copyfile(prt_src, bsp.with_suffix(".prt"))     # VVIS finds the portal file by the BSP's name
+        run_vvis(args.bin, args.game, bsp, args.timeout, extra)
+        rows = read_pvs_rows(bsp)
+        if len(rows) != nclusters:
+            raise RunError(f"{folder}: the PVS has {len(rows)} clusters, the portal file {nclusters}")
+        return rows
+
+    for flow, tag, option in (("default", "", []), ("exact", "exact:", ["-nomergeflow"])):
+        rows = pvs(flow, option)
+        for pair in spec["pairs"]:
+            a, b = pair["from"], pair["to"]
+            for x, y in ((a, b), (b, a)):
+                seen = bool((rows[x] >> y) & 1)
+                checks.append((f"{tag}{x}->{y}", seen, f"{flow} flow: cluster {x}'s PVS row "
+                                                       f"{'contains' if seen else 'is MISSING'} cluster {y}"))
+        differing = sum(a != b for a, b in zip(rows, pvs(flow + "_threads1", [*option, "-threads", "1"])))
+        checks.append((tag + "threads", differing == 0, f"{flow} flow: {differing} of {len(rows)} PVS rows differ "
+                                                        f"between the default thread count and -threads 1"))
     return checks
 
 
@@ -627,7 +633,7 @@ def main(argv=None) -> int:
     for name, _, checks in results:
         for check, ok, detail in checks:
             state = "ERROR" if check == "run" else ("PASS" if ok else "FAIL")
-            print(f"{name:<{width}}{check:<8}{state:<6}{detail}")
+            print(f"{name:<{width}}{check:<14}{state:<6}{detail}")
     n_err = sum(s == "ERROR" for _, s, _ in results)
     n_fail = sum(s == "FAIL" for _, s, _ in results)
     print(f"\nTOTALS  cases {len(results)}: {sum(s == 'PASS' for _, s, _ in results)} pass, {n_fail} fail, "
