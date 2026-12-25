@@ -486,6 +486,7 @@ struct alignas( 64 ) VisCounters
 	int confirmHits;			// faces ConfirmPairs found visible
 	int sweptFaces;				// faces a candidate sweep ran for (their candidates, or a mirror's, passed the cap)
 	int sweptVisible;			// ... of which it found a clear ray: the thinned set alone would have hidden them
+	long long mirrorRuledOut;	// (face, mirror) paths the PVS rules out (MirrorRuledOut), not traced
 	int sweptMirror;			// sweeps through a capped mirror (SweepThroughMirror), one per face and mirror
 	// #177: faces marked a player's where the rule does not tell whose eye saw them (FaceMirrorOne):
 	// by the sweep through a capped mirror, by a capped mirror's thinned picks, by a viewpoint in solid.
@@ -7910,6 +7911,54 @@ static bool InFrontOfMirror( const VisFace &f, const VisFace &R )
 	return false;
 }
 
+// Which (face, mirror) paths the PVS rules out (#140). The engine draws a reflection with the PVS of
+// the player's own cluster (viewrender.cpp: the reflection view sets no visibility of its own), so a
+// path eye -> mirror -> face needs an eye cluster whose PVS holds the mirror and the face. The mirror's
+// own PVS alone would not do: VVIS takes a structural nodraw brush for solid, the engine and the rays
+// see through it (f39). A face the mirror's PVS holds is traced whatever the eyes' PVS says, as tier
+// A counts it (f17). So per mirror one row of the clusters a face may lie in: the PVS of the mirror's
+// clusters and of every eye cluster that may see it. No row bit is missing for a mirror that is never
+// ruled out: one with no cluster, a brush entity's (it can move), a displacement's (it shows the
+// reflection about another surface's plane, #78). Empty without vis data. Only the traced paths ask:
+// a bare mirror's rule and the viewpoints in solid, which have no PVS, stay as they were.
+static std::vector<unsigned char> s_MirrorReach;	// s_Reflective.size() rows of s_RowBytes
+
+static void MirrorReachOne( int, int r )
+{
+	const int fi = s_Reflective[r];
+	unsigned char *reach = &s_MirrorReach[(size_t)r * s_RowBytes];
+	if ( s_Faces[fi].disp || s_Faces[fi].model || s_FaceClOfs[fi] == s_FaceClOfs[fi + 1] )
+	{
+		memset( reach, 0xff, s_RowBytes );
+		return;
+	}
+	auto add = [&]( int c ) {
+		reach[c >> 3] |= (unsigned char)( 1 << ( c & 7 ) );
+		for ( int b = 0; b < s_RowBytes; b++ )
+			reach[b] |= s_Pvs[(size_t)c * s_RowBytes + b];
+	};
+	for ( int k = s_FaceClOfs[fi]; k < s_FaceClOfs[fi + 1]; k++ )
+		add( s_FaceCl[k] );
+	for ( int c = 0; c < s_nClusters; c++ )
+	{
+		if ( s_pEyes->clusters[c] && FaceInPvsOf( fi, c ) )
+			add( c );
+	}
+}
+
+static bool MirrorRuledOut( int fi, int r )
+{
+	if ( s_MirrorReach.empty() || s_FaceClOfs[fi] == s_FaceClOfs[fi + 1] )
+		return false;
+	const unsigned char *reach = &s_MirrorReach[(size_t)r * s_RowBytes];
+	for ( int k = s_FaceClOfs[fi]; k < s_FaceClOfs[fi + 1]; k++ )
+	{
+		if ( ( reach[s_FaceCl[k] >> 3] >> ( s_FaceCl[k] & 7 ) ) & 1 )
+			return false;
+	}
+	return true;
+}
+
 //-----------------------------------------------------------------------------
 // Candidate jobs (#39 stage B part 2b). A job is something that needs candidate eyes: a face of
 // the face pass, a mirror's status, or a mirror's eyes. Its buckets are the eye buckets that may
@@ -9362,7 +9411,7 @@ static void GatherMirrorEyes()
 			if ( !s_MirrorStatus[r] )
 				Error( "bspwalk: mirror %d's status read before MirrorStatusPass set it\n", r );
 			// a bare mirror's faces were decided in A (InFrontOfBareMirror)
-			need[r] = s_MirrorBare[r] != MIRROR_BARE;
+			need[r] = s_MirrorBare[r] != MIRROR_BARE && !MirrorRuledOut( p.fi, r );
 		}
 	}
 	s_GatherMirrors.clear();
@@ -9401,6 +9450,13 @@ static void FaceMirrorOne( int iThread, int item )
 		// some part of the face must lie in front of the mirror
 		if ( !InFrontOfMirror( f, R ) )
 			continue;
+		if ( s_MirrorBare[r] != MIRROR_BARE && MirrorRuledOut( fi, (int)r ) )
+		{
+			s_Counters[iThread].mirrorRuledOut++;
+			if ( t.trace >= 0 )
+				TraceF( fi, "  mirror pass: mirror face %d skipped: no PVS holds both it and this face\n", s_Reflective[r] );
+			continue;
+		}
 		if ( s_MirrorBare[r] != MIRROR_BARE && !s_MirrorGathered[r] )
 			Error( "bspwalk: mirror %d's eyes read before they were gathered\n", (int)r );
 		// no gathered eye and nothing else to try: skip the mirror. A capped mirror goes on with an
@@ -9710,7 +9766,7 @@ static void MirrorItemOne( int, int item )
 			for ( size_t i = 0; i < ks.mirrors.size(); i++ )
 			{
 				const int r = ks.mirrors[i];
-				if ( s_Reflective[r] != p.fi && InFrontOfMirror( f, s_MirrorFace[r] ) )
+				if ( s_Reflective[r] != p.fi && InFrontOfMirror( f, s_MirrorFace[r] ) && !MirrorRuledOut( p.fi, r ) )
 				{
 					keys.push_back( (int)k );
 					break;
@@ -11093,6 +11149,9 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 		// thread each: 380 s of fightspace3's face pass). The status marks nothing; the only
 		// trace is capped_faces, which lists every capped mirror it worked out.
 		s_MirrorStatus.assign( s_Reflective.size(), 0 );
+		s_MirrorReach.assign( out.pvs ? s_Reflective.size() * s_RowBytes : 0, 0 );
+		if ( !s_MirrorReach.empty() )
+			RunThreadsBatched( (int)s_Reflective.size(), MirrorReachOne );
 		// the faces still hidden, and the faces only cubemap eyes have marked (#149: searched for a player eye)
 		s_PassFaces.clear();
 		for ( int f = 0; f < nf; f++ )
@@ -11176,6 +11235,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 			st.sweptFaces += c.sweptFaces;
 			st.sweptVisible += c.sweptVisible;
 			st.sweptMirror += c.sweptMirror;
+			st.mirrorRuledOut += c.mirrorRuledOut;
 			st.claimedMirrorSweep += c.claimedMirrorSweep;
 			st.claimedMirrorSweepCube += c.claimedMirrorSweepCube;
 			st.claimedMirrorPicks += c.claimedMirrorPicks;
@@ -11326,6 +11386,8 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 				 "few planes, %d not convex\n",
 				 st.seamContacts - st.occludersSeam, st.seamNoRegion, st.seamNoFit, st.seamNoFitGap, st.seamNoInset,
 				 st.seamFewPlanes, st.seamNoConvex );
+		if ( st.mirrorRuledOut )
+			Msg( "vis: %lld face-mirror paths not traced: no PVS holds both the face and the mirror (#140)\n", st.mirrorRuledOut );
 		Msg( "vis: %d of the ray-visible faces first found by the confirmation (every candidate eye with every sample)\n",
 			 st.visibleConfirm );
 		Msg( "vis: %d faces kept visible with no ray test (%d of the eye clusters the face pass needed hold no eye sample)\n",
@@ -11427,6 +11489,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 	std::vector< std::vector<int> >().swap( s_SolidSkip );
 	std::vector<unsigned char>().swap( s_MirrorBare );
 	std::vector<unsigned char>().swap( s_MirrorCapped );
+	std::vector<unsigned char>().swap( s_MirrorReach );
 	std::vector< std::unique_ptr<MirrorFrontCounts> >().swap( s_FrontCounts );
 	std::vector< std::array<unsigned long long, 8> >().swap( s_FrontKeys );
 	std::vector<int>().swap( s_PassFaces );

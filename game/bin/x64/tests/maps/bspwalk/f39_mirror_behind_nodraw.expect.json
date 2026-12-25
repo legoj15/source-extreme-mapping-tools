@@ -1,0 +1,45 @@
+{
+  "fixture": "f39_mirror_behind_nodraw",
+  "description": "A block seen only in a water reflection through a structural nodraw wall: the water's PVS does not hold it, the player's does, and the engine draws the reflection with the player's.",
+  "must_visible": [
+    {
+      "side": 109,
+      "why": "second camera: the mirrored eye (250,160,-72) sees it off the water at x 590, under the drape and through the nodraw wall"
+    },
+    {
+      "side": 77,
+      "why": "control: the water surface, seen from the player room"
+    },
+    {
+      "side": 102,
+      "why": "control: the drape, seen from the player room"
+    }
+  ],
+  "must_hidden": [
+    {
+      "side": 112,
+      "why": "block top z 128 (+z): every eye that could see over it is below it"
+    }
+  ],
+  "must_reach": [
+    {
+      "point": [
+        128.0,
+        160.0,
+        0.0
+      ],
+      "why": "player room floor"
+    }
+  ],
+  "must_not_reach": [
+    {
+      "point": [
+        900.0,
+        160.0,
+        0.0
+      ],
+      "why": "far room: the playerclip closes the player room"
+    }
+  ],
+  "notes": "Reflection E=(250.0, 160.0, 64.0) -> Q=(590,160,-4) -> B at z 79.6."
+}

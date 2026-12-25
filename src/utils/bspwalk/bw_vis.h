@@ -526,6 +526,7 @@ struct VisStats
 	int sweptFaces;					// faces the tiles left hidden whose candidates (or a mirror's) were all paired with
 									// every confirmation sample (bw_vis.cpp RunSweep, block by block; SweepThroughMirror)
 	int sweptVisible;				// ... of which the sweep found a clear ray: the thinned set alone would have hidden them
+	long long mirrorRuledOut;		// (face, mirror) paths, over the refinement levels, the PVS ruled out (bw_vis.cpp MirrorRuledOut)
 	int sweptMirror;				// sweeps through a capped mirror (one per face and mirror; bw_vis.cpp SweepThroughMirror)
 	// #177: faces the face pass marked a player's by a rule that does not tell whose eye saw them
 	// (bw_vis.cpp FaceMirrorOne): through a capped mirror's sweep (claimedMirrorSweep), by a capped

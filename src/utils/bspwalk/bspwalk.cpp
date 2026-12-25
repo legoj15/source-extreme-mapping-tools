@@ -599,7 +599,7 @@ static void WriteVisJson( FILE *fp, const EyeVolume &e, const VisResult &v, cons
 			 "\"fan_rays\": %lld, \"face_rays\": %lld, \"mirror_rays\": %lld, \"visible_fan\": %d, \"visible_ray\": %d, "
 			 "\"visible_mirror\": %d, \"cubemap_only\": %d, \"visible_confirm\": %d, \"visible_noeye\": %d, \"noeye_clusters\": %d, \"solid_eyes\": %d, "
 			 "\"solid_view_pvs\": %d, \"solid_view_rays\": %d, "
-			 "\"capped_faces\": %d, \"capped_swept\": %d, \"capped_swept_visible\": %d, \"capped_swept_mirror\": %d, "
+			 "\"capped_faces\": %d, \"capped_swept\": %d, \"capped_swept_visible\": %d, \"capped_swept_mirror\": %d, \"mirror_paths_ruled_out\": %lld, "
 			 "\"claimed_mirror_sweep\": %d, \"claimed_mirror_sweep_cube\": %d, \"claimed_mirror_picks\": %d, "
 			 "\"claimed_mirror_picks_cube\": %d, \"claimed_solid_view\": %d, \"claimed_solid_view_cube\": %d, "
 			 "\"capped_sweep_eyes\": %lld, \"fan_rays_per_eye\": %d, \"fan_spacing\": %g, \"face_spacing\": %g, "
@@ -619,7 +619,7 @@ static void WriteVisJson( FILE *fp, const EyeVolume &e, const VisResult &v, cons
 			 s.seamNoRegion, s.seamNoFit, s.seamNoFitGap, s.seamNoInset, s.seamFewPlanes, s.seamNoConvex, s.faceNoLeaf,
 			 s.fanRays, s.faceRays, s.mirrorRays, s.visibleFan, s.visibleFace, s.visibleMirror, s.cubemapOnly, s.visibleConfirm, s.visibleNoEye,
 			 s.noEyeClusters, s.solidEyes, s.solidViewPvs, s.solidViewRays, s.cappedFaces, s.sweptFaces, s.sweptVisible,
-			 s.sweptMirror, s.claimedMirrorSweep, s.claimedMirrorSweepCube, s.claimedMirrorPicks, s.claimedMirrorPicksCube,
+			 s.sweptMirror, s.mirrorRuledOut, s.claimedMirrorSweep, s.claimedMirrorSweepCube, s.claimedMirrorPicks, s.claimedMirrorPicksCube,
 			 s.claimedSolidView, s.claimedSolidViewCube, s.sweepEyes,
 			 vo.fanRays, vo.fanSpacing, vo.faceSpacing, s.facesWidened ? s.faceSpacingMax : vo.faceSpacing,
 			 s.facesWidened, vo.bins, vo.binLevels,
