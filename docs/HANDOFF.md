@@ -8,7 +8,7 @@
 - Traps: d1_canals_02 and fightspace3 at `-eyespacing 64` keep every face visible with no ray, so equal tiers there prove nothing: look at `mirror_rays`.
 
 ## Delegation log
-- #140 PVS gate: Hard, written by the orchestrator (about 45 lines of code; the brief would have cost more). reviewer (Haiku) pass with nits (log wording, fixed); review_fast: glm-flash approve, shop26 (for gemini-fast, out of quota) request-changes on one false finding (func_detail is world geometry after VBSP; the mutant fails f39).
+- #140 PVS gate: Hard, written by the orchestrator (about 45 lines of code; the brief would have cost more). reviewer (Haiku) pass with nits (log wording, fixed); review_fast: glm-flash approve, shop26 (for gemini-fast, out of quota) request-changes on one false finding (func_detail is world geometry after VBSP; the mutant fails f39). review_final: glm, dgx and qwen-max approve (gemini-deep out of quota). Lows left as they are: the per-mirror PVS rows are not shared (matters only far past real map sizes), and `mirror_paths_ruled_out` also counts mirrors with no eye.
 
 # Handoff, 2026-12-25 (#204, VRAD's visibility matrix on the GPU, built once for -both)
 
