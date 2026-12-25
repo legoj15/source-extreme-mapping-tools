@@ -209,7 +209,7 @@ static Bvh s_OccBvh, s_FaceBvh;
 // (its other sides face away); one entering through a drawn side from open space meets a
 // drawn face (DirSegmentBlocks decides where). Their planes are shrunk like s_OccPlanes;
 // s_DirDrawn says per plane whether its brush side is drawn. Not on the GPU face-pass mesh: a
-// clear GPU segment is checked against them on the CPU (GpuAnyFree, SweepChunk); the GPU
+// clear GPU segment is checked against them on the CPU (GpuAnyFree, SweepPairs); the GPU
 // fan has them on a mesh of their own, decided per hit as NearestOccluder decides (FanOneWayMesh).
 static std::vector<DPlane> s_DirPlanes;
 static std::vector<unsigned char> s_DirDrawn;
@@ -505,7 +505,7 @@ struct alignas( 64 ) VisCounters
 	long long sweepEyes;		// eyes the candidate sweeps paired, and the kept eyes of the paired runs of a sweep through a capped mirror (some left unpaired by MirrorEyeMayPass)
 	long long fanCheck[2];		// -vischeck with the GPU fan: rays compared, rays the GPU stopped short on
 	double fanShort;			// the largest such shortfall
-	long long sweepListed;		// clear pairs the sweep kernel listed for the CPU re-check (#114)
+	long long sweepListed;		// clear pairs the sweep kernel listed for the CPU re-check (#114; stage D's too, #176)
 	long long sweepDropped;		// ... and those its one-way filter dropped instead (#141)
 
 	VisCounters() { memset( this, 0, sizeof( *this ) ); }
@@ -5434,6 +5434,7 @@ struct TileEye
 	double dist2;
 	dvec3 viaEye;	// mirror: the real eye
 	long long id;	// the (real) eye's id in the store (-traceface)
+	int at;			// its place in the list binned (the sweep kernel's eye index, #176)
 };
 
 // One eye per angular bin from c (the nearest not used yet); every unused one
@@ -5456,6 +5457,7 @@ static int BinEyes( const dvec3 &c, const std::vector<dvec3> &pts, const std::ve
 			te.dist2 = DDot( d, d );
 			te.viaEye = via ? ( *via )[i] : pts[i];
 			te.id = ids[i];
+			te.at = (int)i;
 			out.push_back( te );
 		}
 		unused = 0;
@@ -5488,12 +5490,23 @@ static int BinEyes( const dvec3 &c, const std::vector<dvec3> &pts, const std::ve
 			te.dist2 = bestD[b];
 			te.viaEye = via ? ( *via )[best[b]] : pts[best[b]];
 			te.id = ids[best[b]];
+			te.at = best[b];
 			out.push_back( te );
 		}
 	}
 	std::sort( out.begin(), out.end(), []( const TileEye &a, const TileEye &b ) { return a.dist2 < b.dist2; } );
 	return unused;
 }
+
+// FaceThread::stageSlot (#176): whether the face pass's stage D may send the face's pairs through the
+// sweep kernel, and the state of the face's slot.
+enum
+{
+	SLOT_OFF,		// not in stage D (FaceTraceOne)
+	SLOT_WANTED,	// in stage D, nothing uploaded yet
+	SLOT_UP,		// the face's eyes and samples are in slot iThread
+	SLOT_FAILED		// the upload failed: the arc kernel for this face
+};
 
 struct FaceThread
 {
@@ -5513,6 +5526,8 @@ struct FaceThread
 	std::vector<const float *> chunkEye;
 	std::vector<long long> chunkId;
 	std::vector<unsigned long long> sweepPairs;	// the sweep kernel's clear pairs (#114)
+	int stageSlot = SLOT_OFF;				// stage D's use of the sweep kernel (#176, SLOT_*)
+	std::vector<unsigned int> stageIdx;		// ... a launch's eyes, indices into pts
 	MirrorSweepScratch window;				// SweepThroughWindow: its buffers
 	std::vector<size_t> dirGroups;		// DirFreeGroups: the groups clear on the GPU
 	std::vector<dvec3> pts, via;		// the eyes a pass traces to (mirrored: the image, via the real eye)
@@ -5547,6 +5562,12 @@ static void TraceSeenEye( FaceThread &t, const char *pass, long long id, const s
 	TraceSeen( t.trace, pass, info, &path );
 }
 static FaceThread s_FaceThreads[MAX_TOOL_THREADS + 1];
+
+// #149: an env_cubemap eye, which the search for a player eye passes over.
+static inline bool PlayerSkips( const FaceThread &t, long long id )
+{
+	return t.playerPass && std::binary_search( t.cubeIds.begin(), t.cubeIds.end(), id );
+}
 
 static long long TileKey( const dvec3 &p )
 {
@@ -5976,7 +5997,7 @@ int BwVis_DispMirrorPairs( const dvec3 &mins, const dvec3 &maxs, double tol, con
 static int TestPair( int iThread, FaceThread &t, const FaceSample &s, const dvec3 &eye, const dvec3 &viaEye,
 					 const VisFace *pR, long long id )
 {
-	if ( t.playerPass && std::binary_search( t.cubeIds.begin(), t.cubeIds.end(), id ) )
+	if ( PlayerSkips( t, id ) )
 		return -1;	// #149: a cubemap eye, in the search for a player eye
 	if ( pR && DDot( pR->n, s.p ) <= pR->d )
 		return -1;	// behind the mirror: not in its reflection
@@ -6131,6 +6152,48 @@ void BwVis_ConfirmOrder( size_t nS, std::vector<int> &order, size_t &first )
 	}
 }
 
+void BwVis_SweepSlotSamples( const std::vector<FaceSample> &samples, const std::vector<int> &order,
+							 const std::vector< std::pair<long long, int> > &tiles, std::vector<double> &out )
+{
+	const size_t n = order.size() + tiles.size();
+	out.resize( n * 6 );
+	for ( size_t j = 0; j < n; j++ )
+	{
+		const FaceSample &s = samples[BwVis_SweepPlaceSample( j, order, tiles )];
+		double *o = &out[j * 6];
+		o[0] = s.p.x, o[1] = s.p.y, o[2] = s.p.z, o[3] = s.n.x, o[4] = s.n.y, o[5] = s.n.z;
+	}
+}
+
+int BwVis_SweepRange( int iThread, int slot, const unsigned int *idx, size_t n, size_t place0, size_t place1, size_t maxPairs,
+					  bool twoSided, unsigned long long key, std::vector<unsigned long long> *list,
+					  const std::function<bool( const BwSweepLaunch & )> &launched )
+{
+	for ( size_t r0 = place0; r0 < place1; r0 += maxPairs )
+	{
+		BwSweepLaunch l;
+		l.place = r0;
+		l.places = MIN( maxPairs, place1 - r0 );
+		const size_t piece = MAX( (size_t)1, maxPairs / l.places );
+		for ( size_t off = 0; off < n; off += piece )
+		{
+			l.at = off;
+			l.eyes = MIN( piece, n - off );
+			l.clear = l.overflow = false;
+			l.dropped = 0;
+			{
+				GpuLaunchLock lock( iThread );
+				if ( !BwOptix_SweepTrace( slot, idx + off, (unsigned int)l.eyes, (unsigned int)l.place, (unsigned int)l.places, twoSided,
+										  key, l.clear, list, &l.overflow, &l.dropped ) )
+					return BW_SWEEP_FAILED;
+			}
+			if ( launched( l ) )
+				return BW_SWEEP_STOPPED;
+		}
+	}
+	return BW_SWEEP_ALL;
+}
+
 // The samples a confirmation pairs eyes with (t.confirm): every sample of the
 // face, or for a mirror pass those in front of the mirror; and their order (t.order, t.orderFirst).
 static void ConfirmSamples( FaceThread &t, int mirror )
@@ -6157,9 +6220,9 @@ static void ConfirmSamples( FaceThread &t, int mirror )
 // where a seen face stops. True at the first clear ray.
 // -vischeck compares the two paths on the first part only (the volume the confirmation had before
 // #196: every pair past it would have it trace the whole confirmation on the CPU as well, as slow as
-// -cpuvis); the rest is traced as without -vischeck (t.checkOff). 'firstOnly' (SweepChunk with
-// -vischeck, whose kernel takes the rest): the first part alone, its pairs added to *pTraced and not
-// counted here.
+// -cpuvis); the rest is traced as without -vischeck (t.checkOff). 'firstOnly' (SweepChunk and
+// ConfirmStage with -vischeck, whose sweep kernel takes the rest): the first part alone, its pairs added
+// to *pTraced and not counted here.
 static bool ConfirmPairs( int iThread, FaceThread &t, int mirror, int fi, bool firstOnly = false, long long *pTraced = NULL )
 {
 	const VisFace *pR = mirror >= 0 ? &s_MirrorFace[mirror] : NULL;
@@ -6204,12 +6267,247 @@ static bool ConfirmPairs( int iThread, FaceThread &t, int mirror, int fi, bool f
 	return seen;
 }
 
+//-----------------------------------------------------------------------------
+// The sweep kernel's pairs (__raygen__sweep, #35, #176): the candidate sweep's chunks (SweepChunk) and
+// the face pass's stage D, its binned tile levels and its confirmation (FaceTraceOne's direct pass;
+// mirror passes stay on the arc kernel). The kernel makes each pair's back-face test and segment as
+// TestPair and the arc kernel do, and drops only pairs the CPU re-check surely blocks (#141), so the
+// verdicts are theirs.
+//-----------------------------------------------------------------------------
+// The kernel's listed clear pairs are checked against the one-way occluders this many at a time.
+static const size_t SWEEP_PAIR_WINDOW = 1 << 18;
+// The most pairs (eyes x rays) one sweep kernel launch makes: within OptiX's launch size (2^30) and,
+// with the CPU re-check on, under BW_SWEEP_OUT_CAP, so a launch's list of clear pairs is always whole.
+static const size_t SWEEP_LAUNCH_PAIRS = (size_t)BW_SWEEP_OUT_CAP - 1;
+// #176, BSPWALK_DEBUG with BSPWALK_DROP_AUDIT=N: about one in N of the pairs the sweep filter drops
+// (BwOptix_SweepAudit) re-checked on the CPU without DirBlocked's fast path; one found free is a bug
+// in the filter's proof (bw_sweepdir.h) and is named in a Warning
+static unsigned int s_AuditEvery = 0;
+static std::atomic<long long> s_AuditChecked( 0 ), s_AuditFree( 0 );
+static std::atomic<int> s_AuditWarned( 0 );
+static std::atomic<bool> s_bSlotWarned;		// a stage D slot upload failed: warned once a run
+
+// The sample at a place of the slot a launch reads (BwVis_SweepPlaceSample). A direct pass's
+// confirmation samples are every sample of the face, so t.order indexes t.samples.
+static inline const FaceSample &SweepPlaceSample( const FaceThread &t, size_t place )
+{
+	return t.samples[BwVis_SweepPlaceSample( place, t.order, t.tiles )];
+}
+
+// #176, BSPWALK_DROP_AUDIT: re-checks the dropped pairs launch l listed (BW_SWEEP_AUDIT_BIT) as
+// SweepPairs re-checks a listed pair, but with the real rule alone (no DirBlocked fast path, which takes
+// the filter's word), and leaves only the other pairs in the list. eyeAt( i ): where the eye idx[i] is.
+template <class EyeAt>
+static void SweepAudit( int fi, FaceThread &t, const BwSweepLaunch &l, const EyeAt &eyeAt )
+{
+	size_t w = 0;
+	long long checked = 0, found = 0;
+	for ( size_t q = 0; q < t.sweepPairs.size(); q++ )
+	{
+		const unsigned long long pr = t.sweepPairs[q];
+		if ( !( pr & BW_SWEEP_AUDIT_BIT ) )
+		{
+			t.sweepPairs[w++] = pr;
+			continue;
+		}
+		size_t i, place;
+		l.Decode( pr, i, place );
+		const dvec3 a = SweepPlaceSample( t, place ).p, b = eyeAt( i );
+		checked++;
+		if ( !DirBlocked( b, a, false ) && !RealBlocked( a, b ) )
+		{
+			found++;
+			if ( s_AuditWarned.fetch_add( 1 ) < 10 )
+				Warning( "bspwalk: BSPWALK_DROP_AUDIT: face %d: a pair the sweep's one-way filter dropped is free on the CPU: eye "
+						 "(%.6f %.6f %.6f), sample (%.6f %.6f %.6f) (#176)\n", fi, b.x, b.y, b.z, a.x, a.y, a.z );
+		}
+	}
+	t.sweepPairs.resize( w );
+	s_AuditChecked += checked;
+	s_AuditFree += found;
+}
+
+enum { SWEEP_NONE, SWEEP_SEEN, SWEEP_UNDONE };
+// The kernel over the places [j0, j1) of 'slot' with the eyes idx[0, n), eyeAt( i ) the position of
+// idx[i] (BwVis_SweepRange). With something to re-check (HasClearRecheck: the one-way occluders, the
+// real brushes at their margin) a launch lists its clear pairs and only they can be free.
+// SWEEP_SEEN: a clear pair. SWEEP_NONE: every pair launched and none clear. SWEEP_UNDONE: a launch
+// failed (the GPU is latched off) or a list overflowed, so not every pair is tested: the caller tests
+// the same pairs another way. Adds the pairs launched to 'traced', and each eye of idx once to *pEyes
+// (unless NULL), as its first launch reaches it.
+template <class EyeAt>
+static int SweepPairs( int iThread, FaceThread &t, int fi, int slot, const unsigned int *idx, size_t n, size_t j0, size_t j1,
+					   const EyeAt &eyeAt, long long &traced, long long *pEyes )
+{
+	// The one-way filter (SweepDirSetup) leaves out of the list, and out of 'clear', only pairs the
+	// re-check below surely blocks, and the answer is an OR over the pairs: the same with or without them,
+	// in any order.
+	const bool listing = HasClearRecheck();
+	bool seen = false, overflow = false;
+	const int ran = BwVis_SweepRange(
+		iThread, slot, idx, n, j0, j1, SWEEP_LAUNCH_PAIRS, t.twoSided, (unsigned long long)fi << 32, listing ? &t.sweepPairs : NULL,
+		[&]( const BwSweepLaunch &l ) -> bool {
+			// not reached: a launch lists at most SWEEP_LAUNCH_PAIRS pairs, under the cap
+			if ( l.overflow )
+			{
+				overflow = true;
+				return true;
+			}
+			if ( listing && s_AuditEvery && !t.sweepPairs.empty() )
+				SweepAudit( fi, t, l, eyeAt );
+			const long long pairs = (long long)l.eyes * (long long)l.places;
+			traced += pairs;
+			s_Counters[iThread].rays[1] += pairs;
+			if ( pEyes && l.place == j0 )
+				*pEyes += (long long)l.eyes;
+			s_Counters[iThread].sweepDropped += (long long)l.dropped;
+			LiveAdd( Live( iThread ).sweepPairs, pairs );
+			LiveAdd( Live( iThread ).sweepDropped, (long long)l.dropped );
+			seen = l.clear;
+			if ( !listing || !l.clear )
+				return seen;
+			s_Counters[iThread].sweepListed += (long long)t.sweepPairs.size();
+			LiveAdd( Live( iThread ).sweepListed, (long long)t.sweepPairs.size() );
+			// #114: the kernel listed its clear pairs; only they can be free, and only those the one-way
+			// occluders let through are. A listed pair is an eye of the launch with a place of the slot, its
+			// segment the one TestPair queues. A window at a time: the segments stay small and the first free
+			// one ends the face. An OR over the pairs, so the windows give the answer the whole list does.
+			seen = false;
+			for ( size_t w = 0; w < t.sweepPairs.size() && !seen; w += SWEEP_PAIR_WINDOW )
+			{
+				const size_t wEnd = MIN( t.sweepPairs.size(), w + SWEEP_PAIR_WINDOW );
+				t.segs.clear();
+				for ( size_t q = w; q < wEnd; q++ )
+				{
+					size_t i, place;
+					l.Decode( t.sweepPairs[q], i, place );
+					VisSegment seg = { SweepPlaceSample( t, place ).p, eyeAt( i ) };
+					t.segs.push_back( seg );
+				}
+				t.blocked.assign( t.segs.size(), 0 );
+				seen = DirFreeGroups( iThread, t, 1 );
+			}
+			t.segs.clear();
+			// FaceThread storage is static: a long list must not keep its memory for the run
+			if ( t.sweepPairs.capacity() > SWEEP_PAIR_WINDOW )
+				std::vector<unsigned long long>().swap( t.sweepPairs );
+			return seen;
+		} );
+	if ( ran == BW_SWEEP_FAILED )
+	{
+		GpuLaunchFailed( iThread );
+		return SWEEP_UNDONE;
+	}
+	return overflow ? SWEEP_UNDONE : seen ? SWEEP_SEEN : SWEEP_NONE;
+}
+
+// A direct pass's confirmation through the kernel, in BwVis_ConfirmEach's order: every eye with the
+// first part of the samples, then every eye with the rest. With -vischeck the first part went through
+// ConfirmPairs (compared): the rest only. *pEyes: the eyes of the first part's launches (SweepPairs).
+template <class EyeAt>
+static int SweepConfirmation( int iThread, FaceThread &t, int fi, int slot, const unsigned int *idx, size_t n, const EyeAt &eyeAt,
+							  long long &traced, long long *pEyes )
+{
+	int r = SWEEP_NONE;
+	for ( int part = s_bVisCheck ? 1 : 0; part < 2 && r == SWEEP_NONE; part++ )
+	{
+		r = SweepPairs( iThread, t, fi, slot, idx, n, part ? t.orderFirst : 0, part ? t.confirm.size() : t.orderFirst, eyeAt, traced,
+						part ? NULL : pEyes );
+	}
+	return r;
+}
+
+// #176: may stage D send this face's pairs through the kernel now? On the face's first use it fills slot
+// iThread: the candidate eyes (t.pts, float store positions, so the cast is exact) and the samples twice,
+// in the confirmation order and then in tile order (BwVis_SweepSlotSamples). No outside FaceTraceOne, in
+// the -traceface replay, under -cpuvis or -visgpusim, with the GPU latched off, and for a face whose
+// slot cannot be uploaded: that one stays on the arc kernel (the GPU is not latched off).
+static bool StageSlotReady( int iThread, FaceThread &t )
+{
+	if ( t.stageSlot == SLOT_OFF || t.cpuReplay || !VisGpuQueue() || s_bVisSim )
+		return false;
+	if ( t.stageSlot == SLOT_WANTED )
+	{
+		ConfirmSamples( t, -1 );
+		std::vector<double> samples;
+		BwVis_SweepSlotSamples( t.samples, t.order, t.tiles, samples );
+		std::vector<float> eyes( t.pts.size() * 3 );
+		for ( size_t i = 0; i < t.pts.size(); i++ )
+		{
+			for ( int a = 0; a < 3; a++ )
+				eyes[i * 3 + a] = (float)t.pts[i][a];
+		}
+		bool ok;
+		{
+			GpuLaunchLock lock( iThread );
+			ok = BwOptix_SweepSamples( iThread, samples.data(), (unsigned int)( samples.size() / 6 ) ) &&
+				 BwOptix_SweepSlotEyes( iThread, eyes.data(), (unsigned int)t.pts.size() );
+		}
+		t.stageSlot = ok ? SLOT_UP : SLOT_FAILED;
+		if ( !ok && !s_bSlotWarned.exchange( true ) )
+			Warning( "bspwalk: the GPU cannot hold a face's eyes and samples; such faces trace through the arc kernel (slower)\n" );
+	}
+	return t.stageSlot == SLOT_UP;
+}
+
+// #176: the binned tile level t.tileEyes over the samples t.tiles[a .. b) through the kernel: the slot's
+// tile places, with the level's eyes less the cubemap eyes of a search for a player eye (#149).
+static int SweepTileLevel( int iThread, FaceThread &t, int fi, size_t a, size_t b )
+{
+	t.stageIdx.clear();
+	for ( size_t e = 0; e < t.tileEyes.size(); e++ )
+	{
+		if ( !PlayerSkips( t, t.tileEyes[e].id ) )
+			t.stageIdx.push_back( (unsigned int)t.tileEyes[e].at );
+	}
+	const size_t nS = t.samples.size();
+	long long traced = 0;
+	return SweepPairs( iThread, t, fi, iThread, t.stageIdx.data(), t.stageIdx.size(), BwVis_SweepTilePlace( nS, a ),
+					   BwVis_SweepTilePlace( nS, b ), [&t]( size_t i ) { return t.pts[t.stageIdx[i]]; }, traced, NULL );
+}
+
+// #176: a direct pass's confirmation (ConfirmPairs' pairs): through the kernel when the face's slot is
+// up (with -vischeck its first part through ConfirmPairs, compared, and the rest through the kernel, as
+// SweepChunk does), else, or when a launch fails, ConfirmPairs. Neither path touches t.pts or t.ids.
+static bool ConfirmStage( int iThread, FaceThread &t, int fi )
+{
+	if ( t.pts.empty() || !StageSlotReady( iThread, t ) )
+		return ConfirmPairs( iThread, t, -1, fi );
+	long long traced = 0;
+	if ( s_bVisCheck && ConfirmPairs( iThread, t, -1, fi, true, &traced ) )
+		return true;
+	// every candidate, less the cubemap eyes in a search for a player eye (#149)
+	t.stageIdx.clear();
+	long long skipped = 0;
+	for ( size_t i = 0; i < t.pts.size(); i++ )
+	{
+		if ( PlayerSkips( t, t.ids[i] ) )
+			skipped++;
+		else
+			t.stageIdx.push_back( (unsigned int)i );
+	}
+	const int r = SweepConfirmation( iThread, t, fi, iThread, t.stageIdx.data(), t.stageIdx.size(),
+									 [&t]( size_t i ) { return t.pts[t.stageIdx[i]]; }, traced, NULL );
+	if ( r == SWEEP_UNDONE )
+		return ConfirmPairs( iThread, t, -1, fi );
+	if ( r == SWEEP_NONE )
+	{
+		// #196: the skipped eyes' pairs count as handed out, as ConfirmPairs counts them (its walk, or the
+		// first part above, has counted theirs up to where the kernel starts)
+		const size_t nS = t.confirm.size(), from = s_bVisCheck ? t.orderFirst : 0;
+		PairStatsAdd( fi, -1, (long long)t.pts.size(), (long long)nS, traced + skipped * (long long)( nS - from ) );
+	}
+	return r == SWEEP_SEEN;
+}
+
 // Tests the samples tile by tile against the binned points; true at the first
 // clear ray. A tile that finds none tries again with twice the bins over the
-// eyes it has not tried, up to binLevels times. Then ConfirmPairs, unless
+// eyes it has not tried, up to binLevels times. Then the confirmation, unless
 // 'confirm' is false: t.pts is then a thinned set and the candidate sweep
 // (RunSweep, SweepThroughMirror) confirms over every candidate instead. mirror >= 0: points are mirrored eyes behind
-// s_Reflective[mirror].
+// s_Reflective[mirror], and the pairs go through the arc kernel (ConfirmPairs); else both the tile levels
+// and the confirmation go through the sweep kernel (SweepTileLevel, ConfirmStage, #176) when
+// StageSlotReady; with -vischeck the levels stay on the arc path.
 static bool TraceTiles( int iThread, FaceThread &t, int mirror, int fi, bool confirm )
 {
 	// bspwalk.cpp clamps both options; the limits are repeated here because the shift below is
@@ -6241,6 +6539,16 @@ static bool TraceTiles( int iThread, FaceThread &t, int mirror, int fi, bool con
 			t.segs.clear();
 			if ( pR )
 				LiveAdd( Live( iThread ).mirrorPairs, (long long)( b - a ) * (long long)t.tileEyes.size() );
+			// #176: a direct pass's level through the sweep kernel; with -vischeck it stays on the arc path,
+			// which compares. A level the kernel leaves undone (a failed launch) is tested below, pair for pair.
+			if ( mirror < 0 && !s_bVisCheck && StageSlotReady( iThread, t ) )
+			{
+				const int r = SweepTileLevel( iThread, t, fi, a, b );
+				if ( r == SWEEP_SEEN )
+					return true;
+				if ( r == SWEEP_NONE )
+					continue;
+			}
 			for ( size_t k = a; k < b; k++ )
 			{
 				const FaceSample &s = t.samples[t.tiles[k].second];
@@ -6259,7 +6567,7 @@ static bool TraceTiles( int iThread, FaceThread &t, int mirror, int fi, bool con
 		return false;
 	t.phase = "confirmation pairs";
 	ConfirmSamples( t, mirror );
-	if ( !ConfirmPairs( iThread, t, mirror, fi ) )
+	if ( !( mirror < 0 ? ConfirmStage( iThread, t, fi ) : ConfirmPairs( iThread, t, mirror, fi ) ) )
 		return false;
 	if ( !t.cpuReplay && !t.playerPass )
 		s_Counters[iThread].confirmHits++;
@@ -8579,7 +8887,8 @@ static bool InFrontOfBareMirror( int fi )
 //   B (RunCount, tile-major): the passing eyes of every (face, side-2 run); per face then the
 //     untestable-region rule (its exact point hull, #155), n, the thinning picks;
 //   C (RunGather, tile-major): each face's candidate list, every passing eye or the picks;
-//   D (FaceTraceOne, per face): the binned tiles, with the confirmation pairs unless thinned;
+//   D (FaceTraceOne, per face): the binned tiles, with the confirmation pairs unless thinned, on the
+//     GPU through the sweep kernel with a slot of the face's eyes and samples per thread (#176);
 //   E (RunSweep, block-major): the thinned faces D left hidden, every candidate paired;
 //   F (GatherMirrorEyes, then FaceMirrorOne per face): the mirror loop and the viewpoints in solid;
 //     then (#155) the untestable faces the rays left hidden, no_eye at the last refinement level
@@ -8619,6 +8928,17 @@ struct FaceSamples
 	~FaceSamples() { t.samples.swap( p.samples ); }
 	FaceSamples( const FaceSamples & ) = delete;
 	FaceSamples &operator=( const FaceSamples & ) = delete;
+};
+
+// #176: stage D's face may use the sweep kernel while this lives (StageSlotReady fills the thread's
+// slot on the first use); a later face fills it anew.
+struct FaceStageSlot
+{
+	FaceThread &t;
+	explicit FaceStageSlot( FaceThread &ft ) : t( ft ) { t.stageSlot = SLOT_WANTED; }
+	~FaceStageSlot() { t.stageSlot = SLOT_OFF; }
+	FaceStageSlot( const FaceStageSlot & ) = delete;
+	FaceStageSlot &operator=( const FaceStageSlot & ) = delete;
 };
 
 // The face's verdict. Every caller's reason is a player's (#149): a clear pair the search for a player
@@ -8763,6 +9083,7 @@ static void FaceTraceOne( int iThread, int item )
 	const int fi = p.fi;
 	FaceThread &t = s_FaceThreads[iThread];
 	FaceSamples hold( t, p );
+	FaceStageSlot stageSlot( t );
 	LiveFace live( iThread, fi, (long long)p.job.ids.size() );
 	t.trace = Traced( fi ) ? fi : -1;
 	t.phase = "";
@@ -8847,9 +9168,10 @@ static void FaceTraceOne( int iThread, int item )
 // candidate order (JobRun::first and on). The verdict is an OR over a fixed set of pairs, so the
 // order changes only where a face stops: at its first clear pair. Blocks in tile order and each
 // face's work in a block on one thread keep the ray counters the same at any thread count. On the
-// GPU path the sweep kernel (__raygen__sweep) pairs on the device, 4 B an eye instead of 48 B a
-// segment; -cpuvis, -vischeck, -visgpusim, a failed launch or a device that cannot hold a block take
-// the same blocks through ConfirmPairs (-vischeck: their first part only, the rest through the kernel, #196).
+// GPU path the sweep kernel (__raygen__sweep, SweepPairs) pairs on the device, 4 B an eye instead of
+// 48 B a segment, as stage D's pairs do (#176); -cpuvis, -vischeck, -visgpusim, a failed launch or a device
+// that cannot hold a block take the same blocks through ConfirmPairs (-vischeck: their first part only,
+// the rest through the kernel, #196).
 // #149: a face's eyes of a block go in two lots, the player eyes and then the env_cubemap eyes. A
 // clear pair of the first lot is a player's and ends the face. A
 // clear pair of the second makes a hidden face visible (FaceSeenByAny) and the sweep goes on through
@@ -8859,15 +9181,7 @@ static void FaceTraceOne( int iThread, int item )
 //-----------------------------------------------------------------------------
 // Samples per block: 48 MB of float positions to upload, the most the pinned block holds.
 static const size_t SWEEP_BLOCK_EYES = (size_t)1 << 22;
-// The kernel's listed clear pairs are checked against the one-way occluders this many at a time.
-static const size_t SWEEP_PAIR_WINDOW = 1 << 18;
 static std::vector<PassFace *> s_Pending;
-// #176, BSPWALK_DEBUG with BSPWALK_DROP_AUDIT=N: about one in N of the pairs the sweep filter drops
-// (BwOptix_SweepAudit) re-checked on the CPU without DirBlocked's fast path; one found free is a bug
-// in the filter's proof (bw_sweepdir.h) and is named in a Warning
-static unsigned int s_AuditEvery = 0;
-static std::atomic<long long> s_AuditChecked( 0 ), s_AuditFree( 0 );
-static std::atomic<int> s_AuditWarned( 0 );
 static std::vector<int> s_BlockTiles;		// the block's tiles, ascending (pinned by the main thread)
 static std::vector<size_t> s_BlockOfs;		// ... each one's first sample in the block's upload (+ the total)
 static bool s_BlockGpu;						// the block's eyes are on the device
@@ -8892,52 +9206,6 @@ static void BlockEyeFill( void *, size_t first, size_t count, float *out )
 	}
 }
 
-// The sweep kernel's ray r of a launch with ray base r0 is place r0 + r of the face's confirmation
-// order (its slot holds the samples in that order, RunSweep): this is that place's sample.
-static inline const FaceSample &SweepOrderSample( const FaceThread &t, size_t place )
-{
-	return t.samples[t.confirm[t.order[place]]];
-}
-
-// #176, BSPWALK_DROP_AUDIT: re-checks the dropped pairs a launch (eyes from 'off', rays from place r0
-// of the order, 'rays' of them) listed (BW_SWEEP_AUDIT_BIT) as SweepChunk re-checks a listed pair, but
-// with the real rule alone (no DirBlocked fast path, which takes the filter's word), and leaves only
-// the other pairs in the list.
-static void SweepAudit( int fi, FaceThread &t, size_t off, size_t r0, size_t rays )
-{
-	size_t w = 0;
-	long long checked = 0, found = 0;
-	for ( size_t q = 0; q < t.sweepPairs.size(); q++ )
-	{
-		const unsigned long long pr = t.sweepPairs[q];
-		if ( !( pr & BW_SWEEP_AUDIT_BIT ) )
-		{
-			t.sweepPairs[w++] = pr;
-			continue;
-		}
-		const unsigned long long pair = pr & ~BW_SWEEP_AUDIT_BIT;
-		const size_t i = off + (size_t)( pair / (unsigned long long)rays );
-		const size_t place = r0 + (size_t)( pair % (unsigned long long)rays );
-		const float *e = t.chunkEye[i];
-		const dvec3 a = SweepOrderSample( t, place ).p, b( e[0], e[1], e[2] );
-		checked++;
-		if ( !DirBlocked( b, a, false ) && !RealBlocked( a, b ) )
-		{
-			found++;
-			if ( s_AuditWarned.fetch_add( 1 ) < 10 )
-				Warning( "bspwalk: BSPWALK_DROP_AUDIT: face %d: a pair the sweep's one-way filter dropped is free on the CPU: eye "
-						 "(%.6f %.6f %.6f), sample (%.6f %.6f %.6f) (#176)\n", fi, b.x, b.y, b.z, a.x, a.y, a.z );
-		}
-	}
-	t.sweepPairs.resize( w );
-	s_AuditChecked += checked;
-	s_AuditFree += found;
-}
-
-// The most pairs (eyes x rays) one sweep kernel launch makes: within OptiX's launch size (2^30) and,
-// with the CPU re-check on, under BW_SWEEP_OUT_CAP, so a launch's list of clear pairs is always whole.
-static const size_t SWEEP_LAUNCH_PAIRS = (size_t)BW_SWEEP_OUT_CAP - 1;
-
 // One chunk of a face's sweep (t.chunkIdx, chunkEye, chunkId: each eye's index in the block's upload,
 // its position and its id): every eye with every confirm sample (#196). True at a clear pair the CPU
 // re-check (ClearRecheckBlocked: the one-way occluders, the real brushes at their margin) lets through.
@@ -8948,20 +9216,16 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 		return false;
 	const int fi = p.fi;
 	const size_t nS = t.confirm.size();
-	const unsigned long long key = (unsigned long long)fi << 32;
 	if ( s_BlockGpu && p.slot >= 0 && !s_bVisGpuOff.load( std::memory_order_relaxed ) )
 	{
-		// The pairs go in the confirmation order (BwVis_ConfirmEach): the places [0, orderFirst) of the
-		// face's order with every eye of the chunk, then the rest. A launch takes a range of places
-		// [r0, r0 + rays) (the kernel's ray r is place r0 + r) and a piece of the chunk's eyes, with
-		// eyes x rays (64-bit) at most SWEEP_LAUNCH_PAIRS. #141: with the re-check on, a launch lists its
-		// clear pairs, and the list is whole because a launch makes fewer pairs than BW_SWEEP_OUT_CAP; a
-		// longer list once sent the whole chunk through ConfirmPairs below, whose re-check of every
-		// GPU-clear group has no device filter. The answer is an OR over the pairs: the launches in
-		// order, up to the first one seen, give the chunk's, however the chunk is cut.
-		bool ok = true, fallback = false, seen = false;
+		// The pairs go in the confirmation order (SweepConfirmation): the places [0, orderFirst) of the
+		// face's order with every eye of the chunk, then the rest, cut into launches of at most
+		// SWEEP_LAUNCH_PAIRS pairs. #141: with the re-check on, a launch lists its clear pairs, and the list
+		// is whole because a launch makes fewer pairs than BW_SWEEP_OUT_CAP; a longer list once sent the
+		// whole chunk through ConfirmPairs below, whose re-check of every GPU-clear group has no device
+		// filter. The answer is an OR over the pairs: the launches in order, up to the first one seen, give
+		// the chunk's, however the chunk is cut.
 		long long traced = 0;
-		int partFrom = 0;
 		if ( s_bVisCheck )
 		{
 			// -vischeck compares the two paths on the first part (ConfirmPairs, through the arc kernel and
@@ -8973,85 +9237,14 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 			s_Counters[iThread].sweepEyes += (long long)n;
 			if ( ConfirmPairs( iThread, t, -1, fi, true, &traced ) )
 				return true;
-			partFrom = 1;
 		}
-		for ( int part = partFrom; part < 2 && ok && !fallback && !seen; part++ )
+		// each eye counted once per chunk, at the first part's launches (above with -vischeck)
+		const int r = SweepConfirmation( iThread, t, fi, p.slot, t.chunkIdx.data(), n,
+										 [&t]( size_t i ) { return dvec3( t.chunkEye[i][0], t.chunkEye[i][1], t.chunkEye[i][2] ); },
+										 traced, &s_Counters[iThread].sweepEyes );
+		if ( r != SWEEP_UNDONE )
 		{
-			const size_t j0 = part ? t.orderFirst : 0, j1 = part ? nS : t.orderFirst;
-			for ( size_t r0 = j0; r0 < j1 && ok && !fallback && !seen; r0 += SWEEP_LAUNCH_PAIRS )
-			{
-				const size_t rays = MIN( SWEEP_LAUNCH_PAIRS, j1 - r0 );
-				const size_t piece = MAX( (size_t)1, SWEEP_LAUNCH_PAIRS / rays );
-				for ( size_t off = 0; off < n && !seen; off += piece )
-				{
-					const size_t cnt = MIN( piece, n - off );
-					bool clear = false, overflow = false;
-					unsigned long long dropped = 0;
-					{
-						GpuLaunchLock lock( iThread );
-						ok = BwOptix_SweepTrace( p.slot, t.chunkIdx.data() + off, (unsigned int)cnt, (unsigned int)r0, (unsigned int)rays,
-												 t.twoSided, key, clear, HasClearRecheck() ? &t.sweepPairs : NULL, &overflow, &dropped );
-					}
-					if ( !ok )
-						break;
-					if ( s_AuditEvery && !t.sweepPairs.empty() )
-						SweepAudit( fi, t, off, r0, rays );
-					// a clear pair to re-check and an overflowing list: the chunk goes through ConfirmPairs
-					// below, whose GPU groups GpuAnyFree re-checks (ClearRecheckBlocked). Not reached: a launch
-					// lists at most SWEEP_LAUNCH_PAIRS pairs, under the cap; if it were, the earlier launches'
-					// rays and eyes would be counted again there (the verdict would not change). The one-way
-					// filter (SweepDirSetup) leaves out of the list, and out of 'clear', only pairs the re-check
-					// below surely blocks, and the answer is an OR over the pairs: the same with or without
-					// them, in any order.
-					if ( HasClearRecheck() && overflow )
-					{
-						fallback = true;
-						break;
-					}
-					const long long pairs = (long long)cnt * (long long)rays;
-					traced += pairs;
-					s_Counters[iThread].rays[1] += pairs;
-					if ( part == 0 && r0 == j0 )
-						s_Counters[iThread].sweepEyes += (long long)cnt;	// each eye once per chunk (above with -vischeck)
-					s_Counters[iThread].sweepDropped += (long long)dropped;
-					LiveAdd( Live( iThread ).sweepPairs, pairs );
-					LiveAdd( Live( iThread ).sweepDropped, (long long)dropped );
-					seen = clear;
-					if ( clear && HasClearRecheck() )
-					{
-						s_Counters[iThread].sweepListed += (long long)t.sweepPairs.size();
-						LiveAdd( Live( iThread ).sweepListed, (long long)t.sweepPairs.size() );
-						// #114: the kernel listed its clear pairs; only they can be free, and only those the
-						// one-way occluders let through are. A listed pair (i * rays + r) is eye off + i with the
-						// sample at place r0 + r of the order, its segment the one TestPair queues. A window at a
-						// time: the segments stay small and the first free one ends the face. An OR over the
-						// pairs, so the windows give the answer the whole list does.
-						seen = false;
-						for ( size_t w = 0; w < t.sweepPairs.size() && !seen; w += SWEEP_PAIR_WINDOW )
-						{
-							const size_t wEnd = MIN( t.sweepPairs.size(), w + SWEEP_PAIR_WINDOW );
-							t.segs.clear();
-							for ( size_t q = w; q < wEnd; q++ )
-							{
-								const size_t i = off + (size_t)( t.sweepPairs[q] / (unsigned long long)rays );
-								const size_t place = r0 + (size_t)( t.sweepPairs[q] % (unsigned long long)rays );
-								const float *e = t.chunkEye[i];
-								VisSegment seg = { SweepOrderSample( t, place ).p, dvec3( e[0], e[1], e[2] ) };
-								t.segs.push_back( seg );
-							}
-							t.blocked.assign( t.segs.size(), 0 );
-							seen = DirFreeGroups( iThread, t, 1 );
-						}
-						t.segs.clear();
-						// FaceThread storage is static: a long list must not keep its memory for the run
-						if ( t.sweepPairs.capacity() > SWEEP_PAIR_WINDOW )
-							std::vector<unsigned long long>().swap( t.sweepPairs );
-					}
-				}
-			}
-		}
-		if ( ok && !fallback )
-		{
+			const bool seen = r == SWEEP_SEEN;
 			if ( !seen )
 				PairStatsAdd( fi, -1, (long long)n, (long long)nS, traced );	// #196: the chunk, as ConfirmPairs counts its own
 			if ( seen && t.trace >= 0 )
@@ -9073,8 +9266,7 @@ static bool SweepChunk( int iThread, FaceThread &t, PassFace &p )
 			}
 			return seen;
 		}
-		if ( !ok )
-			GpuLaunchFailed( iThread );	// this chunk and the rest go through ConfirmPairs (on the CPU from now on)
+		// this chunk goes through ConfirmPairs (after a failed launch, it and the rest on the CPU)
 	}
 	t.pts.resize( n );
 	t.ids.assign( t.chunkId.begin(), t.chunkId.end() );
@@ -9228,17 +9420,11 @@ static void RunSweep()
 		if ( kernel )
 		{
 			// the confirmation samples of a direct sweep are every sample of the face (ConfirmSamples),
-			// uploaded in the confirmation order (#196): the kernel's ray r of a launch with ray base r0 is
-			// place r0 + r of it, as SweepChunk reads its listed pairs (SweepOrderSample)
+			// uploaded in the confirmation order (#196), no tile order: the kernel's ray r of a launch with
+			// ray base r0 is place r0 + r of it, as SweepPairs reads its listed pairs (SweepPlaceSample)
 			size_t first = 0;
 			BwVis_ConfirmOrder( p.samples.size(), order, first );
-			host.resize( p.samples.size() * 6 );
-			for ( size_t k = 0; k < p.samples.size(); k++ )
-			{
-				const FaceSample &s = p.samples[order[k]];
-				double *o = &host[k * 6];
-				o[0] = s.p.x, o[1] = s.p.y, o[2] = s.p.z, o[3] = s.n.x, o[4] = s.n.y, o[5] = s.n.z;
-			}
+			BwVis_SweepSlotSamples( p.samples, order, std::vector< std::pair<long long, int> >(), host );
 			std::lock_guard<std::mutex> lock( s_GpuMutex );
 			if ( BwOptix_SweepSamples( (int)q, host.data(), (unsigned int)p.samples.size() ) )
 				p.slot = (int)q;
@@ -10260,6 +10446,12 @@ static void RunFacePass()
 		setup.End( "%d faces, %d decided by the rules that need no ray", (int)s_Batch.size(), (int)s_Batch.size() - BatchOpen() );
 		RunBatch();
 	}
+	// #176: stage D's slots and the list buffers (RunSweep frees them only after a batch it swept)
+	if ( s_bVisGpu && !s_bVisSim )
+	{
+		std::lock_guard<std::mutex> lock( s_GpuMutex );
+		BwOptix_SweepFree();
+	}
 	std::vector<PassFace>().swap( s_Batch );
 	std::vector<unsigned char>().swap( s_MirrorGathered );
 	if ( nPass )
@@ -10823,6 +11015,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 		s_bVisGpu = s_bVisCheck = false;
 		s_bVisSim = opts.gpuSim;
 		s_bVisGpuOff = false;
+		s_bSlotWarned = false;
 		s_CheckReported = 0;
 		s_VisG = (float)profile.gravity;
 		bool wantCheck = opts.check;
@@ -11409,8 +11602,9 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 			 st.claimedMirrorSweep, st.claimedMirrorSweepCube, st.claimedMirrorPicks, st.claimedMirrorPicksCube,
 			 st.claimedSolidView, st.claimedSolidViewCube );
 		if ( st.sweepListed || st.sweepDropped )
-			Msg( "vis: candidate sweep kernel: %lld clear pairs listed for the CPU re-check, %lld more dropped on the device as "
-				 "surely blocked by a one-way occluder (#141)\n", st.sweepListed, st.sweepDropped );
+			Msg( "vis: sweep kernel (binned tiles, confirmation and candidate sweep): %lld clear pairs listed for the CPU re-check, "
+				 "%lld more dropped on the device as surely blocked by a one-way occluder (#141, #176)\n", st.sweepListed,
+				 st.sweepDropped );
 		if ( s_AuditEvery )
 		{
 			Msg( "vis: BSPWALK_DROP_AUDIT (#176): %lld of the pairs the sweep filter dropped re-checked on the CPU (about one in %u, "

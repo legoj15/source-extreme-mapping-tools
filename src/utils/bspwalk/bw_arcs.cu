@@ -99,17 +99,18 @@ static __forceinline__ __device__ unsigned long long Mix64( unsigned long long x
 	return x ^ ( x >> 31 );
 }
 
-// The face sample of ray r of a launch: place sweepRayBase + r of the face's confirmation order,
-// which is how the slot holds them (bw_vis.cpp BwVis_ConfirmOrder, RunSweep), so ray index = sample
-// index and every launch eye meets every sample once over the launches of a chunk (#196). No hash.
+// The face sample of ray r of a launch: place sweepRayBase + r of the slot, which holds the face's
+// samples in its confirmation order (bw_vis.cpp BwVis_ConfirmOrder; a stage D slot then in tile
+// order, #176, BwVis_SweepPlaceSample), so ray index = place and every launch eye meets every place
+// of the range once over the range's launches (#196). No hash.
 static __forceinline__ __device__ const double *SweepSample( unsigned int r )
 {
 	return params.sweepSamples + 6ull * ( (unsigned long long)params.sweepRayBase + r );
 }
 
 // The #35 sweep: launch (rays, eyes). Thread (r, i) makes the pair bw_vis.cpp's
-// ConfirmPairs makes for eye i and the sample at place sweepRayBase + r of the
-// confirmation order (SweepSample, the same back-face test in double, without FMA
+// TestPair makes for eye i and the sample at place sweepRayBase + r of the slot
+// (SweepSample, the same back-face test in double, without FMA
 // contraction so it rounds as the host does) and traces it as __raygen__arcs traces the zero-gravity one-chord arc
 // BwVis_EncodeSegment makes of it: the same float origin and direction, so
 // both paths answer alike. A clear pair sets *sweepClear; threads that start
