@@ -433,14 +433,19 @@ def test_proplm_rebake_writes_a_non_overlapping_copy():
     # Lower-LOD corners that span islands get vertex copies (#67), so the
     # copy's vertex list may grow and be renumbered; LOD0 is compared triangle
     # by triangle in VTX order instead.
-    tris = _lod0_triangles(files['.dx80.vtx'], mdl)
-    src_tris = _lod0_triangles(_read_game_file(MODEL[:-4] + '.dx80.vtx'), src_mdl)
-    check("the copy has the source's LOD0 triangles, same materials, same order",
-          [m for m, _ in tris] == [m for m, _ in src_tris],
-          f"copy {len(tris)} source {len(src_tris)}")
-    check("LOD0 vertex positions are untouched",
-          all(vvd['raw'][vvd['flat'][i]][0] == src_vvd['raw'][src_vvd['flat'][j]][0]
-              for (_, t), (_, s) in zip(tris, src_tris) for i, j in zip(t, s)))
+    # Most stock content has no .dx80.vtx since Steam updates of December 2026
+    # (#205); VBSP then writes the copy's from the .dx90.vtx, and the reverse.
+    src_vtx = {ext: _read_game_file(MODEL[:-4] + ext) for ext in ('.dx90.vtx', '.dx80.vtx')}
+    check("the source has a .dx90.vtx or a .dx80.vtx", any(src_vtx.values()))
+    for ext, other in (('.dx80.vtx', '.dx90.vtx'), ('.dx90.vtx', '.dx80.vtx')):
+        tris = _lod0_triangles(files[ext], mdl)
+        src_tris = _lod0_triangles(src_vtx[ext] or src_vtx[other], src_mdl)
+        check(f"the copy's {ext} has the source's LOD0 triangles, same materials, same order",
+              [m for m, _ in tris] == [m for m, _ in src_tris],
+              f"copy {len(tris)} source {len(src_tris)}")
+        check(f"LOD0 vertex positions are untouched ({ext})",
+              all(vvd['raw'][vvd['flat'][i]][0] == src_vvd['raw'][src_vvd['flat'][j]][0]
+                  for (_, t), (_, s) in zip(tris, src_tris) for i, j in zip(t, s)))
 
     # -- (b) the new UV space ---------------------------------------------
     island_of = _islands(vvd, tris)

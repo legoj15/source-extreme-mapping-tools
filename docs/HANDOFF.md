@@ -1,3 +1,12 @@
+# Handoff, 2026-12-25 (#205, the proplm suite without dx80 VTX files)
+
+- Only the test was wrong: `test_proplm_rebake.py` read the source model's `.dx80.vtx`, which Steam removed from Half-Life 2 Deathmatch and SDK Base 2013 MP. It now checks both VTX files of the copy, each against the source's own or the one the source has. The suite passes (7 of 7) on the default content, SDK Base 2013 MP `hl2mp` and Half-Life 2 `hl2`; a wrong triangle in either file fails it.
+- VBSP's rebake is right for a model with no dx80 file: it writes the copy's from the dx90 one. 12 stock models on HL2DM (no dx80) against Half-Life 2 (both): the same 4 are rebaked on both, with every pak file but the `.dx80.vtx` byte-identical. In the Half-Life 2 content those files do differ from the dx90 ones, unlike a comment in `proplm_rebake.cpp` says; the log's counts of lower-LOD triangles are then the sum over both files.
+- `proplm_rebake_ab.py` exits 1 and says so when VBSP wrote no BSP (more than about three props leave the fixture's room: a leak, which VBSP reports with exit 0).
+
+## Delegation log
+- #205: Direct, written by the orchestrator (a test and a script message; the suite on three contents and two mutants decide it). No reviewer.
+
 # Handoff, 2026-12-25 (#206, a supersampling batch is limited to what the card holds)
 
 - `AllocSSSubPosBuffers` also caps the batch at free GPU memory less `RayTraceOptiX::VRAM_HEADROOM_MB` (1,536 MB, now shared with the bounce buffers), 248 bytes per sub-position, not below 1M entries. On the 24 GB card: about 91M entries instead of 120M. `DownloadDirectLightingOutput` now frees the output on the card: until now the last one stayed there and counted against the next batch and the bounce buffers, whose check could refuse GPU bounces because of it.

@@ -106,6 +106,9 @@ def main():
         rc, log, pak, raw = run(vbsp, a.game, a.models, a.lmres, a.keep)
         results.append((pak, raw))
         print(f'== {vbsp}: exit {rc}')
+        if not raw:  # a leak exits 0: too many models for the small room, say
+            print('  NO BSP WRITTEN, nothing was checked; the end of the log:\n' + log[-400:])
+            return 1
         for line in log.splitlines():
             if 'proplm rebake' in line or ('Warning' in line and 'proplm' in line):
                 print('  ' + line.strip())
