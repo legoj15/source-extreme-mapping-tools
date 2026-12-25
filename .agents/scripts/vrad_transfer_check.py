@@ -43,7 +43,7 @@ def run(args, label, bindir, extra, bsp, game, opts, tag, sample):
     folder.mkdir(parents=True, exist_ok=True)
     copy = folder / bsp.name
     shutil.copyfile(bsp, copy)
-    cmd = [str(pathlib.Path(bindir) / "vrad_rtx.exe"), "-cuda", *opts, *extra,
+    cmd = [str(pathlib.Path(bindir) / "vrad_rtx.exe"), *([] if args.cpu else ["-cuda"]), *opts, *extra,
            "-binroot", str(SDK), "-game", str(game), str(copy)]
     env = dict(os.environ, VRAD_TRANSFER_HASH="1")
     t0 = time.time()
@@ -73,6 +73,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--build", action="append", required=True)
     ap.add_argument("--suite", action="store_true")
+    ap.add_argument("--cpu", action="store_true", help="light on the CPU path (no -cuda)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--both", action="store_true", help="run the named maps with -both")
     ap.add_argument("--timing", action="store_true", help="named maps: only the options given, nothing cut short")
