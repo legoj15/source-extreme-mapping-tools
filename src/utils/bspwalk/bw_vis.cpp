@@ -11069,7 +11069,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 		if ( wantCheck && !s_bVisGpu )
 			Warning( "bspwalk: -vischeck did not run: there is no GPU visibility path to compare against; tier B is traced "
 					 "on the CPU only\n" );
-		// the sweep kernel's one-way filter (#141); the kernel runs only without -vischeck and -visgpusim.
+		// the sweep kernel's one-way filter (#141); the kernel does not run under -visgpusim.
 		// A filter an earlier run in this process uploaded holds that map's hulls: it goes first, so a
 		// map without one-way occluders (no setup) traces none.
 		if ( s_bVisGpu )
