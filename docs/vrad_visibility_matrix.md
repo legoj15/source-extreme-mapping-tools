@@ -76,6 +76,25 @@ and otherwise builds its own.
   `VRAD_NO_VIS_REUSE=1` never keeps them. Either changes the time, never the result. Kept lists stay in RAM through
   the HDR pass's direct lighting.
 
+## Result (2026-12-25, RTX 3090, 5950X)
+
+Owner's preset (`-both -final` with texture shadows and prop lighting), d1_trainstation_02_hrcs, builds in turn, no
+other GPU job. Other processes (Godot, a compiler, one vvis on one core) took 1 to 21 of the 32 threads, most in the
+first leg. All four lit BSPs are identical in every lump.
+
+| Leg | Matrix, LDR + HDR | Whole run |
+|---|---|---|
+| before (2913f175), first (loaded) | 79.0 + 59.1 s | 369 s |
+| after, first | 11.2 + 0.1 s | 202 s |
+| before, second | 57.7 + 57.0 s | 303 s |
+| after, second | 10.4 + 0.1 s | 197 s |
+
+On the CPU path (no `-cuda`) the packed walk and the smaller work items help too: 58.5 to 9.6 s on
+supersampling_indoors, fixtures only, on a loaded box.
+
+With few slots the matrix can be slower than before (one slot: 11.8 to 23.6 s on supersampling_indoors), so a run
+short of GPU memory pays in time, never in the result.
+
 ## Checking a change
 
 `VRAD_TRANSFER_HASH=1` prints a digest of every transfer list, bit for bit and in order.

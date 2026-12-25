@@ -1,3 +1,16 @@
+# Handoff, 2026-12-25 (#204, VRAD's visibility matrix on the GPU, built once for -both)
+
+- Rays are made on the device from patch pairs (`__raygen__patch_visibility`, one buffer slot and pipeline per worker, no global lock); the walk and the form factors stay on the host, because `MakeTransfer`'s `rsqrtss` step cannot be reproduced on the GPU. The HDR pass of `-both` takes the LDR pass's lists when a fingerprint of every input is equal. Design, exactness and times: `docs/vrad_visibility_matrix.md`.
+- Owner's preset, builds in turn, no other GPU job: 303 to 197 s (first, more loaded pair 369 to 202 s); matrix 115 to 10.4 s over both passes; the lit BSPs are identical in every lump.
+- Checked on the final build with `.agents/scripts/vrad_transfer_check.py` (new; bit-for-bit digest of the transfer lists): every fixture with vis data at the default slots, 0 and 1, and on the CPU path; four real BSPs with `-both`, two of them with texture shadows. `run_compare_tests.ps1 -Tool vrad -All -SkipVisualCheck`: 19 of 19, `real_coast` included.
+- Known limit: a hit at exactly the ray's end counts as blocked in the slots and visible on the host-ray fallback. Three maps counted, none has such a ray.
+- Not tested: a real shortage of GPU memory or RAM (only forced through `VRAD_VIS_SLOTS` and by injected faults).
+- Removed: `src/utils/vrad/vismat.h` (included by nothing), `src/raytrace/optix_kernels.ptx` (stale; the build writes its own).
+- Follow-ups: #203 also covers a failed `BuildScene` (noted there). `-gpuraybatch` is parsed and read by nothing; `vrad_rtx.redirect` applies only to the first pass of `-both`; `FlushShadowBatch` and `TraceShadowBatch` have no caller.
+
+## Delegation log
+- #204 GPU rays: Hard, `impl-opus`, one attempt, accepted; 32-patch work items and the digest by the orchestrator. `-both` reuse: Hard, `impl` (Sonnet), one attempt, accepted; redirect guard by the orchestrator. Review rounds 1 to 3: `reviewer` (pass with nits) and `review_fast` (glm-flash, shop26, deepseek-flash; gemini-fast over its usage limit each time). Real defects found and fixed: the fallback path used stale results after a failed trace, kept lists could starve the HDR pass of commit, a half-built scene passed for a built one. Round 3 left only the #203 finding.
+
 # Handoff, 2026-12-24 (VRAD: the fixes the status report recommended)
 
 ## Tracker
