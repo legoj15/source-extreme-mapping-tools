@@ -7,7 +7,7 @@
 - Follow-up filed: a supersampling batch is sized by host memory only (#206: a full batch needs about 25 GB on the GPU).
 
 ## Delegation log
-- #203: Hard, written by the orchestrator (about 65 changed lines, mostly the two macros; the code had been read for the issue triage). reviewer (Haiku): pass with nits. review_fast: glm-flash approve (3 lows), shop26 (for gemini-fast, over its usage limit) request-changes on two mediums that cannot happen today: `TraceShadowBatch` has no caller in the repository, and the missing NORETURN changes nothing, since `Error()` ended the process in every forced failure, the ones under `s_Mutex` included. Lows left: `GPULightingFailed` is not marked NORETURN, the wording of one comment, `TraceShadowBatch` ignores a failed trace (no caller).
+- #203: Hard, written by the orchestrator (about 65 changed lines, mostly the two macros; the code had been read for the issue triage). reviewer (Haiku): pass with nits. review_fast: glm-flash approve (3 lows), shop26 (for gemini-fast, over its usage limit) request-changes on two mediums that cannot happen today: `TraceShadowBatch` has no caller in the repository, and the missing NORETURN changes nothing, since `Error()` ended the process in every forced failure, the ones under `s_Mutex` included. Lows left: `GPULightingFailed` is not marked NORETURN, the wording of one comment, `TraceShadowBatch` ignores a failed trace (no caller). review_final after the merge: glm and dgx (for gemini-deep, over its usage limit) approve; one low left: a supersampling upload with no room prints "UploadGPUSceneData: no room", the error line after it names the right step.
 
 # Handoff, 2026-12-25 (#140, bspwalk's mirror loop skips the paths the PVS rules out)
 
