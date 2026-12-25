@@ -7912,7 +7912,7 @@ static bool InFrontOfMirror( const VisFace &f, const VisFace &R )
 }
 
 // Which (face, mirror) paths the PVS rules out (#140). The engine draws a reflection with the PVS of
-// the player's own cluster (viewrender.cpp: the reflection view sets no visibility of its own), so a
+// the player's own cluster (the SDK client's viewrender.cpp: the reflection view sets no visibility of its own), so a
 // path eye -> mirror -> face needs an eye cluster whose PVS holds the mirror and the face. The mirror's
 // own PVS alone would not do: VVIS takes a structural nodraw brush for solid, the engine and the rays
 // see through it (f39). A face the mirror's PVS holds is traced whatever the eyes' PVS says, as tier
@@ -9454,7 +9454,7 @@ static void FaceMirrorOne( int iThread, int item )
 		{
 			s_Counters[iThread].mirrorRuledOut++;
 			if ( t.trace >= 0 )
-				TraceF( fi, "  mirror pass: mirror face %d skipped: no PVS holds both it and this face\n", s_Reflective[r] );
+				TraceF( fi, "  mirror pass: mirror face %d skipped: neither its PVS nor that of an eye that may see it holds this face\n", s_Reflective[r] );
 			continue;
 		}
 		if ( s_MirrorBare[r] != MIRROR_BARE && !s_MirrorGathered[r] )
@@ -11387,7 +11387,7 @@ void RunVisibility( const CollisionWorld &world, const PlayerProfile &profile, c
 				 st.seamContacts - st.occludersSeam, st.seamNoRegion, st.seamNoFit, st.seamNoFitGap, st.seamNoInset,
 				 st.seamFewPlanes, st.seamNoConvex );
 		if ( st.mirrorRuledOut )
-			Msg( "vis: %lld face-mirror paths not traced: no PVS holds both the face and the mirror (#140)\n", st.mirrorRuledOut );
+			Msg( "vis: %lld face-mirror paths not traced: neither the mirror's PVS nor that of an eye that may see it holds the face (#140)\n", st.mirrorRuledOut );
 		Msg( "vis: %d of the ray-visible faces first found by the confirmation (every candidate eye with every sample)\n",
 			 st.visibleConfirm );
 		Msg( "vis: %d faces kept visible with no ray test (%d of the eye clusters the face pass needed hold no eye sample)\n",

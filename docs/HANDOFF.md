@@ -1,3 +1,14 @@
+# Handoff, 2026-12-25 (#140, bspwalk's mirror loop skips the paths the PVS rules out)
+
+- A (face, mirror) path is skipped when no cluster of the face is in the PVS of the mirror's clusters nor of any eye cluster that may see the mirror (`MirrorRuledOut`, `bw_vis.cpp`). The proposal on #140 (the mirror's PVS alone) is wrong: the engine draws the reflection with the player's PVS and VVIS takes structural nodraw for solid. Fixture f39 fails with it.
+- fightspace3 with vis data: 408 of 450 mirrors skipped for each of the six stuck floor tiles (17589 to 17594); over all 690 faces that enter the face pass 23,664 of 311,397 paths. Faces in the PVS of an eye that sees the water gain nothing, so the full run was not repeated and still needs the mirror pairs built on the device.
+- Checked: 39 fixtures with `-vischeck`, selftest, cache suite 46/46. d1_trainstation_02 is identical but has no mirror, so it says nothing here. HL2 `d1_canals_01` at `-eyespacing 16 -eyerefine 0`: tiers identical, 240 M mirror segments before, 0 after.
+- Audit (throwaway build that traces only the skipped paths, the no-ray rules off): d1_canals_02 850 M segments, no sight line; d1_canals_01 2 faces, one traced: its line runs through three brushes with nodraw sides, from an eye whose PVS does not hold the face (the engine does not draw it). fightspace3 and d1_canals_01a did not finish.
+- Traps: d1_canals_02 and fightspace3 at `-eyespacing 64` keep every face visible with no ray, so equal tiers there prove nothing: look at `mirror_rays`.
+
+## Delegation log
+- #140 PVS gate: Hard, written by the orchestrator (about 45 lines of code; the brief would have cost more). reviewer (Haiku) pass with nits (log wording, fixed); review_fast: glm-flash approve, shop26 (for gemini-fast, out of quota) request-changes on one false finding (func_detail is world geometry after VBSP; the mutant fails f39).
+
 # Handoff, 2026-12-25 (#204, VRAD's visibility matrix on the GPU, built once for -both)
 
 - Rays are made on the device from patch pairs (`__raygen__patch_visibility`, one buffer slot and pipeline per worker, no global lock); the walk and the form factors stay on the host, because `MakeTransfer`'s `rsqrtss` step cannot be reproduced on the GPU. The HDR pass of `-both` takes the LDR pass's lists when a fingerprint of every input is equal. Design, exactness and times: `docs/vrad_visibility_matrix.md`.
