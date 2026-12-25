@@ -6,10 +6,11 @@
 - Known limit: a hit at exactly the ray's end counts as blocked in the slots and visible on the host-ray fallback. Three maps counted, none has such a ray.
 - Not tested: a real shortage of GPU memory or RAM (only forced through `VRAD_VIS_SLOTS` and by injected faults).
 - Removed: `src/utils/vrad/vismat.h` (included by nothing), `src/raytrace/optix_kernels.ptx` (stale; the build writes its own).
+- #205 filed: the `proplm` suite fails on its default content since Steam removed the dx80 VTX files (all 7 tests pass on `Half-Life 2/hl2`). The other quick suites pass.
 - Follow-ups: #203 also covers a failed `BuildScene` (noted there). `-gpuraybatch` is parsed and read by nothing; `vrad_rtx.redirect` applies only to the first pass of `-both`; `FlushShadowBatch` and `TraceShadowBatch` have no caller.
 
 ## Delegation log
-- #204 GPU rays: Hard, `impl-opus`, one attempt, accepted; 32-patch work items and the digest by the orchestrator. `-both` reuse: Hard, `impl` (Sonnet), one attempt, accepted; redirect guard by the orchestrator. Review rounds 1 to 3: `reviewer` (pass with nits) and `review_fast` (glm-flash, shop26, deepseek-flash; gemini-fast over its usage limit each time). Real defects found and fixed: the fallback path used stale results after a failed trace, kept lists could starve the HDR pass of commit, a half-built scene passed for a built one. Round 3 left only the #203 finding.
+- #204 GPU rays: Hard, `impl-opus`, one attempt, accepted; 32-patch work items and the digest by the orchestrator. `-both` reuse: Hard, `impl` (Sonnet), one attempt, accepted; redirect guard by the orchestrator. Review rounds 1 to 3: `reviewer` (pass with nits) and `review_fast` (glm-flash, shop26, deepseek-flash; gemini-fast over its usage limit each time). Real defects found and fixed: the fallback path used stale results after a failed trace, kept lists could starve the HDR pass of commit, a half-built scene passed for a built one. Round 3 left only the #203 finding. `review_final` after the merge: glm approve (5 lows) and qwen-max approve (1 low, the hedge, $0.99); dgx died on an API error, gemini-deep over its limit. No low acted on: a missing log text, a hash length and vis offsets that cannot matter for one BSP, a fixed 65 MB per worker on the no-slot path.
 
 # Handoff, 2026-12-25 (VVIS: the merged-window flow is the default)
 
