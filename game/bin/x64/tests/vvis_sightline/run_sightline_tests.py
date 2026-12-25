@@ -55,7 +55,7 @@ behind, a low or translucent ridge) must keep it.  Per fixture:
     occl    with -occluders, the pair is gone from both rows (closed wall, ridge) or still in both
     threads with -occluders, -threads 1 writes a byte-identical visibility lump
     exact   with -occluders -nomergeflow (the other flow, its own hook), the pair is removed or
-            kept the same way
+            kept the same way; exact:threads, -threads 1 writes that flow's lump byte for byte
     sound   .agents/scripts/vvis_occluder_check.py finds no segment between the clusters of any
             pair -occluders removed that misses every occluder and solid, and no face vvis used
             that its own material table calls see-through (it trusts neither the flow's test nor
@@ -360,7 +360,8 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
     plan = [("plain", []), ("occl", ["-occluders", "-occluderdump", str(work / "occl.txt")]
                             + (["-v"] if fx.why else []))]
     if fx.full:
-        plan += [("threads", ["-occluders", "-threads", "1"]), ("exact", ["-occluders", "-nomergeflow"])]
+        plan += [("threads", ["-occluders", "-threads", "1"]), ("exact", ["-occluders", "-nomergeflow"]),
+                 ("exact_threads", ["-occluders", "-nomergeflow", "-threads", "1"])]
     for label, extra in plan:
         bsp = work / label / f"{name}.bsp"
         bsp.parent.mkdir(parents=True)
@@ -380,7 +381,9 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
     checks.append(("occl", ok, f"with -occluders {a}->{b} is {'kept' if kept[0] else 'removed'}, {b}->{a} is "
                                f"{'kept' if kept[1] else 'removed'} (want {'removed' if removed else 'kept'})"))
     if fx.full:
-        same = lump(runs["occl"].read_bytes(), LUMP_VISIBILITY) == lump(runs["threads"].read_bytes(), LUMP_VISIBILITY)
+        vis = {label: lump(runs[label].read_bytes(), LUMP_VISIBILITY)
+               for label in ("occl", "threads", "exact", "exact_threads")}
+        same = vis["occl"] == vis["threads"]
         checks.append(("threads", same, f"the -occluders visibility lump is "
                                         f"{'byte-identical' if same else 'DIFFERENT'} at -threads 1"))
         exact = read_pvs_rows(runs["exact"])
@@ -388,6 +391,9 @@ def run_occluder_case(fx, vmf: Path, work: Path, args) -> List[Tuple[str, bool, 
         ok = (not any(ekept)) if removed else all(ekept)
         checks.append(("exact", ok, f"with -occluders -nomergeflow {a}->{b} is {'kept' if ekept[0] else 'removed'}, "
                                     f"{b}->{a} is {'kept' if ekept[1] else 'removed'}"))
+        same = vis["exact"] == vis["exact_threads"]
+        checks.append(("exact:threads", same, f"the -occluders -nomergeflow visibility lump is "
+                                              f"{'byte-identical' if same else 'DIFFERENT'} at -threads 1"))
     if fx.why:
         line = vvis_material_line(runs["occl"].with_suffix(".vvis.out"), fx.material)
         ok = line is not None and line[0].lower() == "no" and fx.why.lower() in line[1].lower()

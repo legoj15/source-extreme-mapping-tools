@@ -318,7 +318,7 @@ class Fixture:
     material: str = ""
     why: str = ""
     full: bool = True               # False: no -threads 1 and -nomergeflow runs (a material rule does not
-                                    # touch the flow hooks; those two runs cost the most)
+                                    # touch the flow hooks; those runs cost the most)
     visible: bool = True            # a kept pair a straight line connects, which the checker must find
                                     # (--kept); False where the pair is kept only because a slit is too
                                     # thin to prove (valley_disp_step)

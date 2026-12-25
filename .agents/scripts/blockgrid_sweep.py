@@ -9,7 +9,7 @@ being the reference the percentages are against.
 Usage:
   python -I .agents/scripts/blockgrid_sweep.py --game <dir> --out <workdir> \
       --variant 1024= --variant "2048=-blocksize 2048" [--variant label=args ...] \
-      [--vis=-nomergeflow] [--bin <dir>] [--strip-visclusters] [--strip-hints] \
+      [--vis="<vvis arguments>"] [--bin <dir>] [--strip-visclusters] [--strip-hints] \
       [--reuse | --remeasure] \
       [--json <file>] map.vmf [map.vmf ...]
 
