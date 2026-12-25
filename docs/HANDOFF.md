@@ -1,3 +1,14 @@
+# Handoff, 2026-12-25 (#203, a failed GPU step of the lighting stops the compile)
+
+- `CUDA_CHECK_VOID` / `OPTIX_CHECK_VOID` (`raytrace_optix.cpp`) and the uploads in `direct_lighting_gpu.cpp` call `GPULightingFailed`, which is `Error()` with the step's name: direct lighting, supersampling, `BuildScene`, the texture shadow upload and `GatherLightGPU` (not in the issue; it checked nothing). Use those macros only where no CPU fallback stands behind the call. The fallbacks are unchanged: `Initialize`, the bounce buffers, the supersampling host buffer, the visibility slots.
+- Checked with a throwaway build that fails one chosen CUDA or OptiX call (every call site of the two files, on three fixture maps): the old code exited 0 with a wrong map in 20 cases, the new one in none; it stops with the BSP untouched or takes a fallback. Without a fault the BSPs are byte-identical to master's on 13 fixture maps.
+- Not forced: a real shortage of VRAM, a failure in the HDR pass of `-both` (the DLL is loaded again for it, so the injector's count starts over), a failed launch of the bounce kernels.
+- Trap: the texture shadow fixtures upload nothing without `-lights E:\lights_custom.rad` (as in `vrad_tests.psd1`); a run without it says "No texture shadow material entries to upload" and tests nothing.
+- Follow-up filed: a supersampling batch is sized by host memory only (#206: a full batch needs about 25 GB on the GPU).
+
+## Delegation log
+- #203: Hard, written by the orchestrator (about 65 changed lines, mostly the two macros; the code had been read for the issue triage). reviewer (Haiku): pass with nits. review_fast: glm-flash approve (3 lows), shop26 (for gemini-fast, over its usage limit) request-changes on two mediums that cannot happen today: `TraceShadowBatch` has no caller in the repository, and the missing NORETURN changes nothing, since `Error()` ended the process in every forced failure, the ones under `s_Mutex` included. Lows left: `GPULightingFailed` is not marked NORETURN, the wording of one comment, `TraceShadowBatch` ignores a failed trace (no caller).
+
 # Handoff, 2026-12-25 (#140, bspwalk's mirror loop skips the paths the PVS rules out)
 
 - A (face, mirror) path is skipped when no cluster of the face is in the PVS of the mirror's clusters nor of any eye cluster that may see the mirror (`MirrorRuledOut`, `bw_vis.cpp`). The proposal on #140 (the mirror's PVS alone) is wrong: the engine draws the reflection with the player's PVS and VVIS takes structural nodraw for solid. Fixture f39 fails with it.
